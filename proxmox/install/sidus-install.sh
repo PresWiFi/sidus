@@ -41,6 +41,8 @@ SIDUS_WORKSPACES=/root/claude
 SIDUS_DATA_DIR=/opt/sidus_data
 SIDUS_AUTORESTORE=true
 EOF
+# sidus-run, for tracking cron jobs on the Agents page
+(set -a && . /opt/sidus_data/sidus.env && set +a && $STD /opt/sidus/.venv/bin/python -m sidus install-sidus-run)
 # Skips Claude Code's first-run screens and its folder-trust prompt for the workspace.
 cat <<EOF >/root/.claude.json
 {

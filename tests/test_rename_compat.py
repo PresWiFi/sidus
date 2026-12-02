@@ -5,7 +5,6 @@ from fastapi.testclient import TestClient
 
 from sidus import auth, config, tmux
 from sidus.app import app
-from sidus.ideas import mcp
 
 
 def test_env_prefers_sidus_then_hangar(monkeypatch):
@@ -35,15 +34,6 @@ def test_default_data_dir_keeps_old_folder(monkeypatch, tmp_path):
     assert config._default_data_dir() == share / "hangar"
     (share / "sidus").mkdir()
     assert config._default_data_dir() == share / "sidus"
-
-
-def test_mcp_reads_old_env(monkeypatch):
-    monkeypatch.delenv("SIDUS_URL", raising=False)
-    monkeypatch.delenv("SIDUS_IDEAS_TOKEN", raising=False)
-    monkeypatch.setenv("HANGAR_URL", "http://old:7878/")
-    monkeypatch.setenv("HANGAR_IDEAS_TOKEN", "tok")
-    assert mcp._url() == "http://old:7878"
-    assert mcp._token() == "tok"
 
 
 def test_old_cookie_and_header_still_work():

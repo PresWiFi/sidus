@@ -3,6 +3,7 @@
     python -m sidus                    start the server
     python -m sidus reset-password     give the owner a new random password (signs every device out)
                                         and turn password sign-in back on
+    python -m sidus install-sidus-run  put the sidus-run command (Agents page) on PATH, in /usr/local/bin
 """
 import argparse
 import secrets
@@ -14,7 +15,13 @@ def main() -> None:
     sub = parser.add_subparsers(dest="command")
     reset = sub.add_parser("reset-password", help="set a new random owner password and print it")
     reset.add_argument("--username", help="also rename the owner account")
+    inst = sub.add_parser("install-sidus-run", help="link sidus-run into a folder on PATH")
+    inst.add_argument("--dir", default="/usr/local/bin")
     args = parser.parse_args()
+
+    if args.command == "install-sidus-run":
+        install_sidus_run(args.dir)
+        return
 
     if args.command == "reset-password":
         reset_password(args.username)
@@ -25,6 +32,23 @@ def main() -> None:
     from .config import settings
     uvicorn.run("sidus.app:app", host=settings.host, port=settings.port, proxy_headers=True,
                 forwarded_allow_ips="*", ws_ping_interval=20, log_level="warning")
+
+
+def install_sidus_run(folder: str) -> None:
+    from pathlib import Path
+    from .agents import api
+    shim = api.write_shim()
+    link = Path(folder) / "sidus-run"
+    try:
+        if link.is_symlink() or link.exists():
+            if link.resolve() == shim.resolve():
+                print(f"{link} is already set up.")
+                return
+            link.unlink()
+        link.symlink_to(shim)
+    except OSError as e:
+        sys.exit(f"Couldn't link {link} to {shim}: {e}. Run it as root, or use the full path {shim} in your crontab.")
+    print(f"{link} -> {shim}")
 
 
 def reset_password(username: str | None) -> None:

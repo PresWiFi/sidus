@@ -14,11 +14,11 @@ If Sidus is useful to you, [star the repository](https://github.com/PresWiFi/sid
 - **Resume or fork** any past Claude Code or Codex conversation. Running sessions come back after a restart.
 - **Usage dashboard**: your Claude and ChatGPT plan limits, when they reset, and daily token activity.
 - **Works on phones**, with a key bar (Esc, Shift+Tab, arrows, Ctrl+C) and a compose box.
-- **Team** (optional): give it a goal or a runbook; a manager (Claude or Codex) splits it into phases, you approve them once, and Claude Code and Codex work through the tasks by plan usage. See [docs/team.md](docs/team.md).
+- **Agents**: see what your cron jobs and agents are doing: each run's result and output, what they report having done, and what needs you. Run now and pause from the page. Uses no tokens. See [docs/agents.md](docs/agents.md).
 - **Scheduled tasks**: send a prompt to a session every hour, day, week, or on a cron schedule.
 - **GitHub without SSH keys**: sign in once, then clone, pull, and push from any session.
 - **File uploads and downloads** for each session's folder.
-- **File viewer**: file paths the agents mention in transcripts and Team reports open in Sidus. Markdown is formatted, HTML pages run in a sandbox, and images, PDFs, CSV tables and code are shown as they are.
+- **File viewer**: file paths the agents mention in transcripts open in Sidus. Markdown is formatted, HTML pages run in a sandbox, and images, PDFs, CSV tables and code are shown as they are.
 - **One owner account**, with optional SSO (Authentik, Microsoft, Google, Keycloak, Duo, or any OpenID Connect provider).
 
 | Session terminal | Transcript | Phone |
@@ -76,7 +76,6 @@ Sidus was called Hangar until November 2026. Existing installs keep their data, 
   If your clone isn't in a folder named `hangar`, also set `HANGAR_PROJECT=<folder name>` in `.env` (see `docker volume ls`).
 - **Proxmox:** run `update` in the container. It moves `/opt/hangar` to `/opt/sidus` and the `hangar` service to `sidus`.
 - **Without Docker:** the old data folder (`~/.local/share/hangar`) is used if there's no `~/.local/share/sidus`. Start it with `python -m sidus`.
-- **Ideas in Claude Code sessions started outside Sidus:** run `claude mcp remove hangar-ideas --scope user`, then connect again from Ideas.
 
 ## Connect your accounts
 
@@ -143,6 +142,7 @@ For other agents, copy a folder from [`skills/`](skills) into the agent's skills
 ## More
 
 - [How it works](docs/how-it-works.md): sessions, scheduled tasks, Codex and local models, tools in the container, all settings, limits.
+- [Agents](docs/agents.md): track cron jobs and what they report.
 - [Sign in with SSO](docs/sso.md)
 - [Security](docs/security.md)
 

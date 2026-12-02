@@ -282,6 +282,7 @@ async function loadSessions() {
 async function loadOverview() {
   state.overview = await api("/api/overview");
   renderSideFoot();
+  renderSideNav();
   state.view?.onOverview?.();
 }
 
@@ -499,8 +500,8 @@ function route() {
   hideTip();
   const h = location.hash || "#/";
   let m;
-  const plugin = pluginRoutes.find((r) => r.pattern.test(h));
-  if (plugin) state.view = plugin.view(h.match(plugin.pattern));
+  const page = pageRoutes.find((r) => r.pattern.test(h));
+  if (page) state.view = page.view(h.match(page.pattern));
   else if ((m = h.match(/^#\/s\/([\w-]+)/))) state.view = sessionView({ id: m[1] });
   else if ((m = h.match(/^#\/t\/([\w-]+)/))) state.view = sessionView({ tmuxName: m[1] });
   else if (h.startsWith("#/view?")) state.view = viewerView(new URLSearchParams(h.slice(7)));
@@ -1965,7 +1966,7 @@ function openTaskDialog(task, done) {
 
 /* Agents link to files by path (/root/x/report.md, docs/a.md:12, file:///…). Those open in the file viewer
    (#/view?path=…), which shows the file the way Claude shows an artifact: markdown formatted, HTML pages run in a
-   sandbox, images, PDFs, tables, code. `goal` lets a Team goal's own folder be read too. */
+   sandbox, images, PDFs, tables, code. */
 function localPath(href, base = "") {
   if (!href) return null;
   if (/^file:\/\//i.test(href)) href = href.slice(7);
@@ -1986,20 +1987,18 @@ function localPath(href, base = "") {
   return href;
 }
 
-function viewHref(path, goal = "") {
-  const q = new URLSearchParams({ path });
-  if (goal) q.set("goal", goal);
-  return "#/view?" + q.toString();
+function viewHref(path) {
+  return "#/view?" + new URLSearchParams({ path }).toString();
 }
 
 /* Point every file link in sanitized HTML at the viewer. `base` resolves relative links (else they're left alone). */
-function fileLinks(html, { base = "", goal = "" } = {}) {
+function fileLinks(html, { base = "" } = {}) {
   const tpl = document.createElement("template");
   tpl.innerHTML = html;
   for (const a of tpl.content.querySelectorAll("a[href]")) {
     const path = localPath(a.getAttribute("href"), base);
     if (!path) continue;
-    a.setAttribute("href", viewHref(path, goal));
+    a.setAttribute("href", viewHref(path));
     a.removeAttribute("target");
     a.classList.add("file-link");
   }
@@ -2020,7 +2019,7 @@ function fileLinks(html, { base = "", goal = "" } = {}) {
       frag.append(n.nodeValue.slice(last, start));
       const a = document.createElement("a");
       a.className = "file-link";
-      a.href = viewHref(path, goal);
+      a.href = viewHref(path);
       a.textContent = path;
       frag.append(a);
       last = start + path.length;
@@ -2042,15 +2041,13 @@ const VIEW_MAX = 5 * 1024 * 1024;
 
 function viewerView(params) {
   const path = params.get("path") || "";
-  const goal = params.get("goal") || "";
   const name = path.split("/").pop() || path;
   const dir = path.slice(0, path.length - name.length);
   const kind = (VIEW_KINDS.find(([, re]) => re.test(name)) || ["text"])[0];
   const src = (extra = {}) => {
     const q = new URLSearchParams({ path, ...extra });
-    return goal ? `/api/team/goals/${encodeURIComponent(goal)}/file?${q}` : `/api/files/view?${q}`;
+    return `/api/files/view?${q}`;
   };
-  const back = goal ? `#/team/g/${encodeURIComponent(goal)}` : "";
   let disposed = false, source = false, text = null;
 
   setMain(`${topbar(name)}<div class="viewer">
@@ -2132,11 +2129,11 @@ function viewerView(params) {
       if (kind === "markdown") {
         const html = DOMPurify.sanitize(marked.parse(text, { gfm: true }), { FORBID_TAGS: ["style", "form", "iframe", "object", "embed"] });
         const tpl = document.createElement("template");
-        tpl.innerHTML = fileLinks(html, { base: dir, goal });
+        tpl.innerHTML = fileLinks(html, { base: dir });
         // Pictures next to the file load through the same route.
         for (const img of tpl.content.querySelectorAll("img[src]")) {
           const p = localPath(img.getAttribute("src"), dir);
-          if (p) img.setAttribute("src", goal ? `/api/team/goals/${encodeURIComponent(goal)}/file?path=${encodeURIComponent(p)}` : `/api/files/view?path=${encodeURIComponent(p)}`);
+          if (p) img.setAttribute("src", `/api/files/view?path=${encodeURIComponent(p)}`);
         }
         body().innerHTML = `<article class="viewer-doc">${tpl.innerHTML}</article>`;
       } else if (kind === "table") {
@@ -2159,7 +2156,7 @@ function viewerView(params) {
     const b = e.target.closest("[data-v]");
     if (!b) return;
     const v = b.dataset.v;
-    if (v === "back") { if (history.length > 1) history.back(); else location.hash = back || "#/"; }
+    if (v === "back") { if (history.length > 1) history.back(); else location.hash = "#/"; }
     else if (v === "copy") copyWithToast(path, "Path copied");
     else if (v === "reload") load();
     else if (v === "source") {
@@ -2173,42 +2170,36 @@ function viewerView(params) {
   return { dispose() { disposed = true; } };
 }
 
-/* ---------------- plugins ---------------- */
+/* ---------------- pages in their own scripts ---------------- */
 
-// Optional plugins (SIDUS_PLUGINS) add a sidebar link, a script, and hash routes through window.sidus.
-const pluginRoutes = [];
+// Pages kept in their own file (agents.js) add hash routes through window.sidus.
+const pageRoutes = [];
 window.sidus = {
-  api, esc, toast, fmt, state, topbar, setMain, toggleSide, loadSessions, localPath, viewHref, fileLinks,
-  registerRoute(pattern, view) { pluginRoutes.push({ pattern, view }); },
+  api, esc, toast, fmt, state, topbar, setMain, toggleSide, loadSessions, loadOverview, copyWithToast,
+  localPath, viewHref, fileLinks,
+  registerRoute(pattern, view) { pageRoutes.push({ pattern, view }); },
 };
 
 function renderSideNav() {
   const nav = $("#side-nav");
-  const links = [{ href: "#/scheduled", label: "Scheduled tasks" },
-    ...(state.me?.plugins || []).filter((p) => p.nav).map((p) => p.nav)];
-  nav.hidden = !links.length;
+  const a = state.overview?.agents;
+  const alert = a ? a.attention + a.failing : 0;
+  const links = [{ href: "#/agents", label: "Agents", badge: alert, badgeTip: a ? agentsBadgeTip(a) : "" },
+    { href: "#/scheduled", label: "Scheduled tasks" }];
+  nav.hidden = false;
   nav.innerHTML = links.map((l) => {
     const active = location.hash === l.href || location.hash.startsWith(l.href + "/");
-    return `<a class="side-link${active ? " active" : ""}" href="${esc(l.href)}">${esc(l.label)}</a>`;
+    return `<a class="side-link${active ? " active" : ""}" href="${esc(l.href)}">${esc(l.label)}${l.badge
+      ? `<span class="side-badge" title="${esc(l.badgeTip)}">${l.badge}</span>` : ""}</a>`;
   }).join("");
 }
-$("#side-nav").addEventListener("click", (e) => { if (e.target.closest("a")) toggleSide(false); });
-
-const loadedPlugins = new Set();
-async function loadPlugins() {
-  await Promise.all((state.me?.plugins || []).filter((p) => !loadedPlugins.has(p.name)).map((p) => {
-    loadedPlugins.add(p.name);
-    if (p.style) document.head.insertAdjacentHTML("beforeend", `<link rel="stylesheet" href="${esc(p.style)}">`);
-    if (!p.script) return null;
-    return new Promise((resolve) => {
-      const el = document.createElement("script");
-      el.src = p.script;
-      el.onload = resolve;
-      el.onerror = () => { toast(`Couldn't load the ${p.name} plugin`); resolve(); };
-      document.body.appendChild(el);
-    });
-  }));
+function agentsBadgeTip(a) {
+  const parts = [];
+  if (a.attention) parts.push(`${a.attention} need${a.attention === 1 ? "s" : ""} you`);
+  if (a.failing) parts.push(`${a.failing} failing`);
+  return parts.join(", ");
 }
+$("#side-nav").addEventListener("click", (e) => { if (e.target.closest("a")) toggleSide(false); });
 
 /* ---------------- boot ---------------- */
 
@@ -2221,7 +2212,6 @@ async function boot() {
   if (takeQuery("oidc") === "linked") toast("Sign-in provider linked");
   const err = takeQuery("oidc_error");
   if (err) toast(err, 6000);
-  await loadPlugins();
   startPolling();
   if (state.me.onboarding && location.hash !== "#/welcome") location.hash = "#/welcome";
   else route();
