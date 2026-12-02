@@ -8,7 +8,7 @@ import time
 from pathlib import Path
 
 NAME_RE = re.compile(r"[a-z0-9][a-z0-9._-]{0,63}")
-RESERVED = {"event", "help"}
+RESERVED = {"event", "help", "replies"}
 LEVELS = ("info", "done", "attention", "error")
 KEEP_DAYS = 30          # runs and events older than this are deleted
 OUTPUT_CAP = 256 * 1024  # a run's saved output is cut to its first 32 KB and last ~224 KB past this
@@ -50,11 +50,22 @@ CREATE TABLE IF NOT EXISTS events (
     level TEXT NOT NULL,                  -- info, done, attention, error
     text TEXT NOT NULL,
     link TEXT,
-    dismissed REAL
+    dismissed REAL,
+    reply INTEGER NOT NULL DEFAULT 0      -- 1: the agent asks for an answer; Sidus shows a reply box
 );
 CREATE INDEX IF NOT EXISTS events_ts ON events (ts);
 CREATE INDEX IF NOT EXISTS events_agent ON events (agent, ts);
+CREATE TABLE IF NOT EXISTS replies (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts REAL NOT NULL,
+    agent TEXT NOT NULL,
+    event_id INTEGER,                     -- the event answered, or NULL for a message sent from the agent's page
+    text TEXT NOT NULL,
+    taken REAL                            -- when the agent read it
+);
+CREATE INDEX IF NOT EXISTS replies_agent ON replies (agent, taken);
 """
+REPLY_MAX = 4000
 
 
 def db_path(data_dir: str | os.PathLike) -> Path:
@@ -74,6 +85,9 @@ def connect(path: str | os.PathLike, shared: bool = False) -> sqlite3.Connection
     db.execute("PRAGMA busy_timeout = 10000")
     if db.execute("PRAGMA journal_mode").fetchone()[0] != "wal":
         db.execute("PRAGMA journal_mode = WAL")
+    if db.execute("SELECT 1 FROM sqlite_master WHERE name = 'events'").fetchone() and \
+            "reply" not in {r[1] for r in db.execute("PRAGMA table_info(events)")}:
+        db.execute("ALTER TABLE events ADD COLUMN reply INTEGER NOT NULL DEFAULT 0")  # databases from 0.10.x
     db.executescript(SCHEMA)
     return db
 
@@ -86,17 +100,44 @@ def check_name(name: str) -> str:
 
 
 def add_event(db: sqlite3.Connection, agent: str, text: str, level: str = "info", link: str | None = None,
-              run_id: int | None = None) -> int:
+              run_id: int | None = None, reply: bool = False) -> int:
     if level not in LEVELS:
         raise ValueError(f"Level is one of {', '.join(LEVELS)}.")
     text = " ".join((text or "").split())[:500]
     if not text:
         raise ValueError("An event needs text.")
-    cur = db.execute("INSERT INTO events (ts, agent, run_id, level, text, link) VALUES (?, ?, ?, ?, ?, ?)",
-                     (time.time(), agent, run_id, level, text, (link or None) and link[:1000]))
+    if reply and level not in ("attention", "error"):
+        level = "attention"  # a question waits under "Needs you" until it's answered
+    cur = db.execute("INSERT INTO events (ts, agent, run_id, level, text, link, reply) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                     (time.time(), agent, run_id, level, text, (link or None) and link[:1000], 1 if reply else 0))
     if run_id:
         db.execute("UPDATE runs SET events = events + 1 WHERE id = ?", (run_id,))
     return cur.lastrowid
+
+
+def add_reply(db: sqlite3.Connection, agent: str, text: str, event_id: int | None = None) -> int:
+    text = (text or "").strip()[:REPLY_MAX]
+    if not text:
+        raise ValueError("A reply needs text.")
+    return db.execute("INSERT INTO replies (ts, agent, event_id, text) VALUES (?, ?, ?, ?)",
+                      (time.time(), agent, event_id, text)).lastrowid
+
+
+def take_replies(db: sqlite3.Connection, agent: str) -> list[dict]:
+    """Replies the agent hasn't read yet, oldest first; marks them read."""
+    db.execute("BEGIN IMMEDIATE")
+    try:
+        rows = db.execute("""SELECT r.id, r.ts, r.event_id, r.text, e.text AS question FROM replies r
+                             LEFT JOIN events e ON e.id = r.event_id
+                             WHERE r.agent = ? AND r.taken IS NULL ORDER BY r.ts""", (agent,)).fetchall()
+        if rows:
+            db.execute(f"UPDATE replies SET taken = ? WHERE id IN ({','.join('?' * len(rows))})",
+                       (time.time(), *[r[0] for r in rows]))
+        db.execute("COMMIT")
+    except BaseException:
+        db.execute("ROLLBACK")
+        raise
+    return [dict(zip(("id", "ts", "event_id", "text", "question"), r)) for r in rows]
 
 
 def prune(db: sqlite3.Connection, data_dir: str | os.PathLike, now: float | None = None) -> int:
@@ -110,4 +151,5 @@ def prune(db: sqlite3.Connection, data_dir: str | os.PathLike, now: float | None
             pass
     db.execute("DELETE FROM runs WHERE started < ? AND status != 'running'", (cutoff,))
     db.execute("DELETE FROM events WHERE ts < ?", (cutoff,))
+    db.execute("DELETE FROM replies WHERE ts < ? AND taken IS NOT NULL", (cutoff,))
     return len(old)

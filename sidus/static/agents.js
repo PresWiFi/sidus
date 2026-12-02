@@ -5,7 +5,13 @@
 
   const STATE_TEXT = { running: "Running", ok: "OK", failed: "Failing", paused: "Paused", new: "Not run yet" };
   const RUN_TEXT = { running: "Running", ok: "OK", failed: "Failed", lost: "Lost" };
-  const LEVEL_TEXT = { info: "Info", done: "Done", attention: "Needs you", error: "Error" };
+  const LEVEL_TEXT = { info: "Info", done: "Done", attention: "Needs you", error: "Error", reply: "You" };
+  const WAKE_TEXT = { started: "started to read it", running: "is running and reads it on its next step", queued: "reads it on its next run" };
+
+  /* A reply box (under a question) or a message box (on an agent's page). Drafts survive the 10 s refresh. */
+  const replyForm = (key, agent, placeholder) => `<form class="ag-replybox" data-reply="${esc(key)}" data-to="${esc(agent)}">
+    <textarea rows="2" maxlength="4000" placeholder="${esc(placeholder)}" aria-label="${esc(placeholder)}"></textarea>
+    <div class="ag-replybox-foot"><span class="muted">Ctrl+Enter to send</span><button class="btn small" type="submit">Send</button></div></form>`;
 
   function dur(a, b) {
     if (!a) return "";
@@ -69,11 +75,12 @@
           <span class="muted">${esc(fmt.ago(i.ts))}</span>
           <span class="ag-needs-act"><a href="${agentHref(i.agent)}?run=${i.run_id}">View run</a></span></li>`;
       }
-      return `<li data-event="${i.id}">${pill(i.level)}
+      return `<li data-event="${i.id}" data-agent="${esc(i.agent)}"${i.reply ? ` class="ag-ask"` : ""}>${pill(i.level)}
         <span class="ag-needs-text">${showAgent ? `<a href="${agentHref(i.agent)}"><b>${esc(i.agent)}</b></a> ` : ""}${esc(i.text)}</span>
         <span class="muted">${esc(fmt.ago(i.ts))}</span>
         <span class="ag-needs-act">${safeLink(i.link)}${i.run_id ? ` <a href="${agentHref(i.agent)}?run=${i.run_id}">Run</a>` : ""}
-          <button class="btn small ghost" data-aa="dismiss">Dismiss</button></span></li>`;
+          <button class="btn small ghost" data-aa="dismiss">Dismiss</button></span>
+        ${i.reply ? replyForm(`e${i.id}`, i.agent, `Reply to ${i.agent}…`) : ""}</li>`;
     }).join("")}</ul>`;
   }
 
@@ -85,6 +92,11 @@
       const head = d !== day ? `<li class="ag-day">${esc((day = d))}</li>` : "";
       const time = new Date(i.ts * 1000).toLocaleTimeString(undefined, { hour: "numeric", minute: "2-digit" });
       const who = showAgent ? `<a class="ag-who" href="${agentHref(i.agent)}">${esc(i.agent)}</a>` : "";
+      if (i.kind === "reply") {
+        const what = i.event_id ? "Replied" : "Message";
+        return `${head}<li class="ag-item ag-mine"><span class="ag-time">${esc(time)}</span>${pill("reply")}${who}
+          <span class="ag-text"><span class="muted">${what}${i.taken ? "" : " · not read yet"}:</span> ${esc(i.text)}</span></li>`;
+      }
       if (i.kind === "run") {
         const r = i.run;
         const what = r.status === "lost" ? "Run stopped without finishing" : `Run failed (exit ${r.exit_code}) after ${dur(r.started, r.ended)}`;
@@ -173,6 +185,7 @@
       }
       return false;
     }));
+    onReply(load);
     load();
     const timer = setInterval(() => !document.hidden && load(), 10000);
     return { dispose() { disposed = true; clearInterval(timer); } };
@@ -258,6 +271,9 @@
         </div>
         ${needs.length ? `<section class="ag-card ag-needs-card"><h2>Needs you
           <button class="btn small ghost" data-aa="dismiss-all"${needs.some((i) => i.kind === "event") ? "" : " hidden"}>Dismiss all</button></h2>${needsList(needs, { showAgent: false })}</section>` : ""}
+        ${a.accepts_replies ? `<section class="ag-card"><h2>Message ${esc(a.name)}</h2>
+          <p class="muted">The agent reads it on its next step${a.running ? "" : "; sending starts it"}.</p>
+          ${replyForm(`m:${a.name}`, a.name, `Message ${a.name}…`)}</section>` : ""}
         <section class="ag-card"><h2>Runs <span class="muted">${a.runs_24h} today${a.failed_24h ? `, ${a.failed_24h} failed` : ""}</span>
           ${runs.quiet_count ? `<label class="check"><input type="checkbox" data-aa-quiet${showQuiet ? " checked" : ""}> Show quiet runs (${runs.quiet_count})</label>` : ""}</h2>
           ${shownRuns().length ? `<div class="ag-runs">${shownRuns().map(runRow).join("")}</div>` : `<p class="empty">${runs.quiet_count ? "Every run so far finished OK without output or events. Tick “Show quiet runs” to see them." : "No runs yet."}</p>`}
@@ -370,11 +386,42 @@
       }
       return false;
     }));
+    onReply(load);
     load();
     if (openRun) loadRun(openRun);
     const timer = setInterval(() => !document.hidden && load(), 10000);
     return { dispose() { disposed = true; clearInterval(timer); } };
   }
+
+  function onReply(reload) {
+    const root = $("#ag");
+    async function send(form) {
+      const ta = form.querySelector("textarea"), btn = form.querySelector("button");
+      const text = ta.value.trim();
+      if (!text || btn.disabled) return;
+      const key = form.dataset.reply, agent = form.dataset.to;
+      btn.disabled = true;
+      try {
+        const url = key.startsWith("e") ? `/api/agents/events/${key.slice(1)}/reply` : `/api/agents/a/${encodeURIComponent(agent)}/message`;
+        const r = await api(url, { method: "POST", body: { text } });
+        drafts.delete(key);
+        ta.value = "";
+        toast(`Sent. ${agent} ${WAKE_TEXT[r.status] || ""}`.trim(), 4000);
+        await reload();
+        window.sidus.loadOverview();
+      } catch (ex) { toast(ex.message, 6000); }
+      finally { btn.disabled = false; }
+    }
+    root.addEventListener("submit", (e) => { e.preventDefault(); send(e.target.closest("form.ag-replybox")); });
+    root.addEventListener("keydown", (e) => {
+      if (e.key === "Enter" && (e.ctrlKey || e.metaKey) && e.target.matches("form.ag-replybox textarea")) { e.preventDefault(); send(e.target.form); }
+    });
+    root.addEventListener("input", (e) => {
+      const f = e.target.closest("form.ag-replybox");
+      if (f) drafts.set(f.dataset.reply, e.target.value);
+    });
+  }
+  const drafts = new Map();  // form key -> text typed so far
 
   function $(sel) { return document.querySelector(sel); }
 
@@ -382,8 +429,15 @@
   function keepOpen(paint) {
     const opened = new Set([...document.querySelectorAll("#ag details[data-k]")].filter((d) => d.open).map((d) => d.dataset.k));
     const scrolls = new Map([...document.querySelectorAll("#ag .ag-run[data-run] .ag-out")].map((p) => [p.closest("[data-run]").dataset.run, p.scrollTop]));
+    const active = document.activeElement?.closest?.("#ag form.ag-replybox") && document.activeElement;
+    const focus = active ? { key: active.form.dataset.reply, start: active.selectionStart, end: active.selectionEnd } : null;
     paint();
     for (const d of document.querySelectorAll("#ag details[data-k]")) if (opened.has(d.dataset.k)) d.open = true;
+    for (const f of document.querySelectorAll("#ag form.ag-replybox")) {
+      const ta = f.querySelector("textarea");
+      if (drafts.has(f.dataset.reply)) ta.value = drafts.get(f.dataset.reply);
+      if (focus && focus.key === f.dataset.reply) { ta.focus(); ta.setSelectionRange(focus.start, focus.end); }
+    }
     keepOpen.scrolls = scrolls;
   }
 

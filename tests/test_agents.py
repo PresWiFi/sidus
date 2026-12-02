@@ -1,4 +1,5 @@
 """Agents: the sidus-run wrapper, crontab reading, and /api/agents."""
+import json
 import os
 import subprocess
 import sys
@@ -24,7 +25,7 @@ def sidus_run(*args, cwd=None, extra_env=None):
 
 @pytest.fixture(autouse=True)
 def clean_db(monkeypatch):
-    for t in ("runs", "events", "agents"):
+    for t in ("runs", "events", "agents", "replies"):
         api.x(f"DELETE FROM {t}")
     cron.clear_cache()
     # Never read the machine's real crontab; tests that need one use the crontab fixture.
@@ -282,3 +283,64 @@ def test_shim_runs_the_wrapper(tmp_path):
 def test_needs_sign_in(anon):
     assert anon.get("/api/agents").status_code == 401
     assert anon.post("/api/agents/a/x/run").status_code == 401
+
+
+# ---------- replies ----------
+
+ASK = ("from sidus.agents.report import report, replies; import json; "
+       "print(json.dumps([(r['text'], r['question']) for r in replies()])); "
+       "report('GTM ready. Approve or say what to change.', reply=True, link='/tmp/gtm.md')")
+
+
+def test_reply_to_a_question_wakes_the_agent_and_is_read_once(client, monkeypatch, tmp_path):
+    started = []
+    monkeypatch.setattr(cron, "start", lambda command, env=None, cwd=None: started.append(command) or 1)
+    r = sidus_run("startup", "--", PY, "-c", ASK, cwd=tmp_path)
+    assert r.returncode == 0 and r.stdout.strip() == "[]"
+    ask = client.get("/api/agents").json()["needs"][0]
+    assert ask["reply"] == 1 and ask["level"] == "attention" and ask["link"] == "/tmp/gtm.md"
+    assert next(a for a in client.get("/api/agents").json()["agents"] if a["name"] == "startup")["accepts_replies"]
+
+    assert client.post(f"/api/agents/events/{ask['id']}/reply", json={"text": "  "}).status_code == 409
+    out = client.post(f"/api/agents/events/{ask['id']}/reply", json={"text": "Drop Reddit."}).json()
+    assert out == {"agent": "startup", "status": "started"}
+    assert started and "sidus-run startup" in started[0]
+    assert client.get("/api/agents").json()["needs"] == []           # answered = no longer waiting
+    assert client.post(f"/api/agents/events/{ask['id']}/reply", json={"text": "again"}).status_code == 409
+    items = client.get("/api/agents/activity?agent=startup").json()["items"]
+    assert items[0]["kind"] == "reply" and items[0]["text"] == "Drop Reddit." and items[0]["taken"] is None
+
+    r = sidus_run("startup", "--", PY, "-c", ASK, cwd=tmp_path)       # the next run reads it, once
+    assert json.loads(r.stdout.splitlines()[0]) == [["Drop Reddit.", "GTM ready. Approve or say what to change."]]
+    r = sidus_run("startup", "--", PY, "-c", ASK, cwd=tmp_path)
+    assert r.stdout.strip() == "[]"
+
+
+def test_plain_events_take_no_reply_and_messages_need_opt_in(client, monkeypatch, tmp_path):
+    monkeypatch.setattr(cron, "start", lambda command, env=None, cwd=None: 1)
+    sidus_run("event", "--agent", "plain", "--level", "attention", "Refund request")
+    ev = client.get("/api/agents").json()["needs"][0]
+    assert client.post(f"/api/agents/events/{ev['id']}/reply", json={"text": "hi"}).status_code == 409
+    assert client.post("/api/agents/a/plain/message", json={"text": "hi"}).status_code == 409
+    assert client.post("/api/agents/events/999999/reply", json={"text": "hi"}).status_code == 404
+
+    sidus_run("event", "--agent", "talker", "--reply", "Which niche?")
+    api.con().execute("INSERT INTO runs (agent, started, status, pid) VALUES ('talker', ?, 'running', ?)", (time.time(), os.getpid()))
+    assert client.post("/api/agents/a/talker/message", json={"text": "Keep going"}).json()["status"] == "running"
+    r = sidus_run("replies", "--agent", "talker")
+    assert [json.loads(line)["text"] for line in r.stdout.splitlines()] == ["Keep going"]
+    assert sidus_run("replies", "--agent", "talker").stdout == ""
+
+
+def test_old_database_gains_the_reply_column(tmp_path):
+    import sqlite3
+    path = tmp_path / "agents.db"
+    old = sqlite3.connect(path)
+    old.executescript("""CREATE TABLE events (id INTEGER PRIMARY KEY AUTOINCREMENT, ts REAL NOT NULL, agent TEXT NOT NULL,
+                         run_id INTEGER, level TEXT NOT NULL, text TEXT NOT NULL, link TEXT, dismissed REAL);
+                         INSERT INTO events (ts, agent, level, text) VALUES (1, 'a', 'info', 'old');""")
+    old.close()
+    db = adb.connect(path)
+    assert db.execute("SELECT reply FROM events").fetchone()[0] == 0
+    adb.add_event(db, "a", "new?", reply=True)
+    assert tuple(db.execute("SELECT level, reply FROM events WHERE text = 'new?'").fetchone()) == ("attention", 1)
