@@ -53,7 +53,6 @@ class Settings:
     secure_cookies: bool = False      # set when served over HTTPS only
     max_upload_mb: int = 512
     public_url: str = ""              # address people open Sidus at, e.g. https://sidus.example.ts.net (SSO redirect)
-    plugins: list[str] = field(default_factory=list)  # optional plugins to turn on, e.g. ["ideas"]
 
     @classmethod
     def from_env(cls) -> "Settings":
@@ -77,7 +76,6 @@ class Settings:
         s.secure_cookies = _bool(env("SECURE_COOKIES"))
         s.max_upload_mb = max(1, int(env("MAX_UPLOAD_MB") or s.max_upload_mb))
         s.public_url = (env("PUBLIC_URL") or "").strip().rstrip("/")
-        s.plugins = [p.lower() for p in _list(env("PLUGINS", ""))]
         s.data_dir.mkdir(parents=True, exist_ok=True)
         return s
 

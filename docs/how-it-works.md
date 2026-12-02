@@ -83,6 +83,10 @@ Each task has its own session, in the sidebar tagged *Scheduled*, and keeps one 
 
 Tasks run unattended: Claude Code in bypass-permissions mode (Sidus also skips its confirmation screen for these sessions), Codex with full access. Each task card shows the last runs, the session's state, and **Run now**. Changing a task's folder or agent starts a new conversation on the next run; deleting a task leaves its session and conversation in place.
 
+## Agents
+
+**Agents** in the sidebar tracks jobs that run on their own, such as cron jobs run through `sidus-run`: each run, its output, what the job reports doing, and what needs you. See [agents.md](agents.md).
+
 ## Tools inside the container
 
 Claude runs inside the container, so its commands use what's installed there. The image starts with git, curl, ripgrep, jq, Python 3.12, and a few basics. There are three ways to get more:
@@ -137,4 +141,4 @@ Each `SIDUS_*` variable can also be given under its old name, `HANGAR_*`. The `S
 
 ## Code layout
 
-The backend is FastAPI (`sidus/app.py`), with modules for tmux (`tmux.py`), Claude and Codex session logs (`sessions.py`, `codex_sessions.py`), usage (`usage.py`), the terminal bridge (`terminal.py`), the owner account (`auth.py`), SSO (`oidc.py`), and linking Claude, ChatGPT, and Ollama (`providers/`). The front end is plain JavaScript with no build step (`sidus/static/`). xterm.js, marked, and DOMPurify are vendored in `sidus/static/vendor`, so the UI works offline.
+The backend is FastAPI (`sidus/app.py`), with modules for tmux (`tmux.py`), Claude and Codex session logs (`sessions.py`, `codex_sessions.py`), usage (`usage.py`), the Agents page (`agents/`), the terminal bridge (`terminal.py`), the owner account (`auth.py`), SSO (`oidc.py`), and linking Claude, ChatGPT, and Ollama (`providers/`). The front end is plain JavaScript with no build step (`sidus/static/`). xterm.js, marked, and DOMPurify are vendored in `sidus/static/vendor`, so the UI works offline.

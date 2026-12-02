@@ -13,9 +13,10 @@ from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Redirect
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
-from . import __version__, auth, files, oidc, plugins, store, tmux
+from . import __version__, auth, files, oidc, store, tmux
 from .providers.api import router as providers_router
 from .schedule_api import router as schedules_router
+from .agents import api as agents
 from . import schedules
 from .config import settings
 from .codex_sessions import codex_index
@@ -33,9 +34,7 @@ PUBLIC_API = {"/api/login", "/api/me", "/api/auth/state", "/api/setup", "/api/au
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    for plugin in PLUGINS:
-        if plugin.startup:
-            await asyncio.to_thread(plugin.startup)
+    await asyncio.to_thread(agents.startup)
     poller.start()
     codex_poller.start()
     await asyncio.to_thread(index.refresh, 0)
@@ -85,12 +84,9 @@ def _find(sid: str):
 
 
 app = FastAPI(title="Sidus", version=__version__, lifespan=lifespan, docs_url=None, redoc_url=None)
-PLUGINS = plugins.load(settings.plugins)
-plugins.active[:] = PLUGINS
 app.include_router(providers_router)
 app.include_router(schedules_router)
-for _plugin in PLUGINS:
-    app.include_router(_plugin.router)
+app.include_router(agents.router)
 
 
 def _authed(request_or_ws) -> bool:
@@ -100,7 +96,7 @@ def _authed(request_or_ws) -> bool:
 @app.middleware("http")
 async def guard(request: Request, call_next):
     path = request.url.path
-    if path.startswith("/api/") and path not in PUBLIC_API and not _plugin_authorized(request, path):
+    if path.startswith("/api/") and path not in PUBLIC_API:
         if not _authed(request):
             return JSONResponse({"detail": "Sign in required"}, status_code=401)
         # Custom header blocks cross-site form posts (browsers can't add it without a CORS preflight).
@@ -113,11 +109,6 @@ async def guard(request: Request, call_next):
         response.headers["X-Frame-Options"] = "DENY"
     response.headers["Referrer-Policy"] = "no-referrer"
     return response
-
-
-def _plugin_authorized(request: Request, path: str) -> bool:
-    """A plugin's own sign-in (e.g. a bearer token), valid only under that plugin's /api/<name>/ prefix."""
-    return any(p.authorize and path.startswith(p.prefix) and p.authorize(request) for p in PLUGINS)
 
 
 def _err(e: Exception, code: int = 400):
@@ -408,8 +399,7 @@ async def me(request: Request):
     return {"authed": True, "version": __version__, "hostname": settings.hostname, "user": auth.owner()["username"],
             "onboarding": bool(store.kv_get("onboarding_pending")),
             "workspaces": settings.workspaces,
-            "claude_dir": str(settings.claude_dir), "tmux_socket": settings.tmux_socket or None,
-            "plugins": [p.public() for p in PLUGINS]}
+            "claude_dir": str(settings.claude_dir), "tmux_socket": settings.tmux_socket or None}
 
 
 # ---------- sessions ----------
@@ -698,11 +688,13 @@ async def files_upload(request: Request, dir: str, name: str, overwrite: bool = 
 async def overview():
     codex_records, codex_usage = await asyncio.gather(asyncio.to_thread(codex_index.token_records),
                                                       asyncio.to_thread(codex_index.usage))
-    stats = await asyncio.to_thread(index.stats, 14, codex_records)
+    stats, agent_counts = await asyncio.gather(asyncio.to_thread(index.stats, 14, codex_records),
+                                               asyncio.to_thread(agents.counts))
     # Which plans are signed in decides which usage sections the sidebar and dashboard show.
     linked = {"claude": bool(claude_credentials()), "chatgpt": bool(codex_chatgpt_auth())}
     return {**poller.snapshot(), "stats": stats, "codex_usage": newest_codex_usage(codex_poller.usage, codex_usage),
-            "codex_usage_error": codex_poller.error, "linked": linked}
+            "codex_usage_error": codex_poller.error, "linked": linked,
+            "agents": agent_counts}
 
 
 @app.post("/api/usage/refresh")
@@ -765,14 +757,9 @@ _FILE_PATH = re.compile(r"^/(?!api/|static/)[^?#]*[^/]\.[A-Za-z0-9]{1,8}$")
 @app.exception_handler(404)
 async def not_found(request: Request, exc):
     """A link an agent wrote as a bare path (https://sidus/root/x/report.md) lands here: send it to the file
-    viewer instead of a JSON 404. Files in a Team goal's folder carry the goal so the viewer can read them."""
+    viewer instead of a JSON 404."""
     path = request.url.path
     if request.method == "GET" and _FILE_PATH.match(path):
-        q = {"path": path}
-        team = os.path.realpath(settings.data_dir / "team")
-        m = re.match(re.escape(team) + r"/([0-9a-f]{6,32})/", os.path.realpath(path))
-        if m:
-            q["goal"] = m.group(1)
-        return RedirectResponse("/#/view?" + urlencode(q), status_code=302)
+        return RedirectResponse("/#/view?" + urlencode({"path": path}), status_code=302)
     detail = getattr(exc, "detail", None) or "Not Found"
     return JSONResponse({"detail": detail}, status_code=404, headers=getattr(exc, "headers", None))

@@ -77,6 +77,7 @@ function update_script() {
     cd /opt/sidus
     $STD uv venv /opt/sidus/.venv
     $STD uv pip install -p /opt/sidus/.venv/bin/python -r requirements.txt
+    (set -a && . /opt/sidus_data/sidus.env && set +a && $STD /opt/sidus/.venv/bin/python -m sidus install-sidus-run)
     msg_ok "Installed Sidus Dependencies"
 
     msg_info "Starting Sidus"
