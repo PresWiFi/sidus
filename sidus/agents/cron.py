@@ -168,7 +168,8 @@ def describe(expr: str) -> str:
 def _clean_env(job_env: dict) -> dict:
     """The environment cron would give the job, not Sidus's own (which holds its settings and secrets)."""
     keep = {k: os.environ[k] for k in ("HOME", "USER", "LOGNAME", "LANG", "LC_ALL", "TZ") if k in os.environ}
-    return {"PATH": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", "SHELL": "/bin/sh",
+    # Cron's own default PATH, so a line that works from Run now also works on schedule.
+    return {"PATH": "/usr/bin:/bin", "SHELL": "/bin/sh",
             **keep, **job_env}
 
 
