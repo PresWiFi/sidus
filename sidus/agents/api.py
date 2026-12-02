@@ -152,6 +152,8 @@ def agents_view() -> dict:
                 break
             streak += 1
         last_event = q("SELECT ts, level, text, link FROM events WHERE agent = ? ORDER BY ts DESC LIMIT 1", (name,))
+        talks = bool(q("""SELECT 1 FROM events WHERE agent = ? AND reply = 1
+                          UNION ALL SELECT 1 FROM replies WHERE agent = ? LIMIT 1""", (name, name)))
         state = ("running" if running else "paused" if a.get("paused") else
                  "failed" if streak else "ok" if finished else "new")
         c = counts.get(name) or {}
@@ -164,7 +166,7 @@ def agents_view() -> dict:
             "failing": streak, "runs_24h": c.get("runs") or 0, "failed_24h": c.get("failed") or 0,
             "skipped": a.get("skipped") or 0, "last_skipped": a.get("last_skipped"),
             "last_event": last_event[0] if last_event else None,
-            "seen": bool(a),
+            "seen": bool(a), "accepts_replies": talks,
         })
     other = [{**j.view(), "suggest": _suggest(j)} for j in jobs if not j.agent]
     return {"agents": out, "needs": needs_view(out), "other_jobs": other, "setup": setup_view(),
@@ -201,7 +203,7 @@ def _run_brief(r: dict) -> dict:
 
 def needs_view(agents: list[dict] | None = None) -> list[dict]:
     items = [{"kind": "event", **e} for e in
-             q("""SELECT id, ts, agent, run_id, level, text, link FROM events
+             q("""SELECT id, ts, agent, run_id, level, text, link, reply FROM events
                   WHERE level IN ('attention','error') AND dismissed IS NULL ORDER BY ts DESC LIMIT 100""")]
     for a in agents or []:
         if a["failing"] and not a["running"]:
@@ -232,12 +234,15 @@ def activity(agent: str | None, before: float | None, limit: int) -> dict:
     if agent:
         where += " AND agent = ?"
         args.append(agent)
-    events = q(f"SELECT id, ts, agent, run_id, level, text, link, dismissed FROM events WHERE {where} "
+    events = q(f"SELECT id, ts, agent, run_id, level, text, link, dismissed, reply FROM events WHERE {where} "
                f"ORDER BY ts DESC LIMIT ?", (*args, limit))
+    sent = q(f"SELECT id, ts, agent, event_id, text, taken FROM replies WHERE {where} ORDER BY ts DESC LIMIT ?",
+             (*args, limit))
     rwhere = "started < ? AND status IN ('failed','lost')" + (" AND agent = ?" if agent else "")
     runs = q(f"SELECT * FROM runs WHERE {rwhere} ORDER BY started DESC LIMIT ?", (*args, limit))
     items = [{"kind": "event", **e} for e in events] + \
-            [{"kind": "run", "ts": r["started"], "agent": r["agent"], "run": _run_brief(r)} for r in runs]
+            [{"kind": "run", "ts": r["started"], "agent": r["agent"], "run": _run_brief(r)} for r in runs] + \
+            [{"kind": "reply", **r} for r in sent]
     items.sort(key=lambda i: -i["ts"])
     items = items[:limit]
     return {"items": items, "more": len(items) == limit}
@@ -261,7 +266,7 @@ def run_detail(run_id: int) -> dict:
     if not rows:
         raise KeyError(run_id)
     r = rows[0]
-    events = q("SELECT id, ts, level, text, link, dismissed FROM events WHERE run_id = ? ORDER BY ts", (run_id,))
+    events = q("SELECT id, ts, level, text, link, dismissed, reply FROM events WHERE run_id = ? ORDER BY ts", (run_id,))
     path = OUT_DIR / f"{run_id}.log"
     try:
         output = _ANSI.sub("", path.read_bytes().decode("utf-8", "replace"))
@@ -302,6 +307,43 @@ def run_now(name: str) -> dict:
     return {"started": True, "how": "last command"}
 
 
+def _wake(name: str) -> str:
+    """After a reply: start the agent so it can read it, unless it's running (it reads replies itself)."""
+    _settle_running()
+    if q("SELECT 1 FROM runs WHERE agent = ? AND status = 'running'", (name,)):
+        return "running"
+    try:
+        run_now(name)
+        return "started"
+    except (KeyError, ValueError):
+        return "queued"  # nothing Sidus can start; the agent reads it on its next run
+
+
+def reply(event_id: int, text: str) -> dict:
+    rows = q("SELECT agent, reply, dismissed FROM events WHERE id = ?", (event_id,))
+    if not rows:
+        raise KeyError(event_id)
+    e = rows[0]
+    if not e["reply"]:
+        raise ValueError("This event doesn't take a reply.")
+    if e["dismissed"]:
+        raise ValueError("This question was already answered or dismissed.")
+    with _lock:
+        c = con()
+        adb.add_reply(c, e["agent"], text, event_id)
+        c.execute("UPDATE events SET dismissed = ? WHERE id = ?", (time.time(), event_id))
+    return {"agent": e["agent"], "status": _wake(e["agent"])}
+
+
+def message(name: str, text: str) -> dict:
+    if not q("""SELECT 1 FROM events WHERE agent = ? AND reply = 1 UNION ALL
+                SELECT 1 FROM replies WHERE agent = ? LIMIT 1""", (name, name)):
+        raise ValueError(f"{name} doesn't read messages. An agent opts in by asking a question (reply=True).")
+    with _lock:
+        adb.add_reply(con(), name, text)
+    return {"agent": name, "status": _wake(name)}
+
+
 def set_paused(name: str, paused: bool) -> None:
     now = time.time()
     with _lock:
@@ -328,6 +370,7 @@ def forget(name: str) -> None:
     ids = [r["id"] for r in q("SELECT id FROM runs WHERE agent = ?", (name,))]
     with _lock:
         c = con()
+        c.execute("DELETE FROM replies WHERE agent = ?", (name,))
         c.execute("DELETE FROM runs WHERE agent = ?", (name,))
         c.execute("DELETE FROM events WHERE agent = ?", (name,))
         c.execute("DELETE FROM agents WHERE name = ?", (name,))
@@ -361,6 +404,10 @@ class DismissIn(BaseModel):
     agent: str = ""
 
 
+class ReplyIn(BaseModel):
+    text: str
+
+
 @router.get("")
 async def list_agents():
     return await _call(agents_view)
@@ -381,6 +428,11 @@ async def dismiss_event(event_id: int):
     return {"dismissed": await _call(dismiss, event_id)}
 
 
+@router.post("/events/{event_id}/reply")
+async def reply_event(event_id: int, body: ReplyIn):
+    return await _call(reply, event_id, body.text)
+
+
 @router.post("/events/dismiss")
 async def dismiss_events(body: DismissIn):
     return {"dismissed": await _call(dismiss, None, _name(body.agent) if body.agent else None)}
@@ -394,6 +446,11 @@ async def get_runs(name: str, before: float | None = None, limit: int = Query(30
 @router.post("/a/{name}/run")
 async def post_run(name: str):
     return await _call(run_now, _name(name))
+
+
+@router.post("/a/{name}/message")
+async def post_message(name: str, body: ReplyIn):
+    return await _call(message, _name(name), body.text)
 
 
 @router.post("/a/{name}/pause")

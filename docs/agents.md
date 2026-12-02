@@ -49,6 +49,28 @@ Levels:
 - `attention`: shown under **Needs you** until you dismiss it
 - `error`: shown under **Needs you** until you dismiss it
 
+`reply=True` (or `--reply`) makes an `attention` event that you can answer. See below.
+
+## Ask a question and read the answer
+
+An agent can ask you something and wait for your answer, typed on the Agents page:
+
+```python
+from report import report, replies
+report("GTM draft ready. Approve, or say what to change.", reply=True, link="/path/to/gtm.md")
+...
+for r in replies():   # what you typed since the last call, oldest first; marked read
+    print(r["text"], r["question"])
+```
+
+From a shell: `sidus-run event --reply "Which niche?"` and `sidus-run replies` (one JSON object per line).
+
+- A question (`reply=True`) shows under **Needs you** with a reply box. Ctrl+Enter or **Send** stores your answer and clears the question.
+- If the agent isn't running, Sidus starts it (the same as **Run now**) so it can read the answer. If it's running, it reads the answer on its next `replies()` call.
+- Once an agent has asked a question, its page also has a **Message** box, so you can tell it something without waiting to be asked.
+- Your replies show in **Activity**, marked "not read yet" until the agent reads them.
+- Sidus only stores and delivers the text. The agent decides what to do with it.
+
 ## What the page shows
 
 - **Needs you**: undismissed `attention` and `error` events, and agents whose last run failed. A failing agent leaves the list after its next successful run.

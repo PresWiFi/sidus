@@ -106,3 +106,12 @@ details.ag-card[open] > summary { margin-bottom: 10px; }
   .ag-suggest > .muted { grid-column: 1 / -1; }
 }
 .ag-card h2 > .muted { margin-right: auto; font-weight: 400; }
+
+/* Replies: answer a question or message an agent */
+.ag-replybox { grid-column: 1 / -1; display: flex; flex-direction: column; gap: 6px; margin-top: 2px; }
+.ag-replybox textarea { width: 100%; box-sizing: border-box; resize: vertical; min-height: 3.4em; font: inherit; font-size: 13.5px;
+  padding: 8px 10px; border-radius: 8px; border: 1px solid var(--border); background: var(--surface-2); color: var(--text); }
+.ag-replybox textarea:focus { outline: none; border-color: var(--accent); }
+.ag-replybox-foot { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 12px; }
+.ag-pill.ag-reply { background: var(--accent-soft); color: var(--accent-ink); }
+.ag-item.ag-mine .ag-text { color: var(--text-2); }
