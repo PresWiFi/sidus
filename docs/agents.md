@@ -12,14 +12,16 @@ Run the job through `sidus-run` and give it a short name (a-z, 0-9, `.`, `_`, `-
 # before
 */15 * * * * cd /root/shop && flock -n data/p.lock .venv/bin/python personalizer.py >> data/p.log 2>&1
 # after
-*/15 * * * * cd /root/shop && flock -n data/p.lock sidus-run personalizer -- .venv/bin/python personalizer.py >> data/p.log 2>&1
+*/15 * * * * cd /root/shop && flock -n data/p.lock /usr/local/bin/sidus-run personalizer -- .venv/bin/python personalizer.py >> data/p.log 2>&1
 ```
 
 `sidus-run` runs the command and records the start time, end time, exit code and output. The output is also passed through, so an existing log file keeps filling, and the job's exit code is passed back to cron. Put `sidus-run` inside `flock`. That way, a run skipped because the previous one is still going isn't recorded as a failure.
 
 The page lists the other jobs in your crontab under **Other cron jobs**, each with a suggested line you can copy.
 
-`sidus-run` is a small script that Sidus writes to `<data>/bin/sidus-run` each time it starts. The Proxmox install links it into `/usr/local/bin`. On other installs, run `python -m sidus install-sidus-run` once as root, or use the full path in the crontab.
+`sidus-run` is a small script that Sidus writes to `<data>/bin/sidus-run` each time it starts. The Proxmox install links it to `/usr/local/bin/sidus-run`. On other installs, run `python -m sidus install-sidus-run` once as root, or use `<data>/bin/sidus-run`.
+
+Write the full path in crontab lines. Cron runs user crontabs with `PATH=/usr/bin:/bin`, so a bare `sidus-run` isn't found. **Run now** uses the same PATH, so a line that works from Run now also works on schedule.
 
 ## Report what a job did
 

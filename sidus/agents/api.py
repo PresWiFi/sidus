@@ -82,6 +82,12 @@ def on_path() -> str | None:
     return None
 
 
+def command_path() -> str:
+    """The path to write in crontab lines. Always absolute: user crontabs run with PATH=/usr/bin:/bin, so a bare
+    `sidus-run` in /usr/local/bin isn't found."""
+    return on_path() or str(SHIM)
+
+
 def startup() -> None:
     try:
         write_shim()
@@ -174,7 +180,7 @@ def _suggest(job: cron.Job) -> str:
     if lock:
         prefix, rest = prefix + lock.group(1), lock.group(2)
     name = _guess_name(rest)
-    return f"{job.schedule} {prefix}sidus-run {name} -- {rest}"
+    return f"{job.schedule} {prefix}{command_path()} {name} -- {rest}"
 
 
 def _guess_name(command: str) -> str:
@@ -216,7 +222,7 @@ def counts() -> dict:
 
 
 def setup_view() -> dict:
-    return {"shim": str(SHIM), "on_path": on_path(), "cron": shutil.which("crontab") is not None}
+    return {"shim": str(SHIM), "on_path": on_path(), "cmd": command_path(), "cron": shutil.which("crontab") is not None}
 
 
 def activity(agent: str | None, before: float | None, limit: int) -> dict:

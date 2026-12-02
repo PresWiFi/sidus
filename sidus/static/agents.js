@@ -186,7 +186,7 @@
   }
 
   function emptyState(setup) {
-    const cmd = setup.on_path ? "sidus-run" : setup.shim;
+    const cmd = setup.cmd;
     return `<section class="ag-card ag-empty"><h2>Track a job</h2>
       <p>Agents shows jobs that run on their own: what ran, when, whether it worked, its output, and what it reports doing. It reads a small database the jobs write to, so it uses no tokens and runs nothing in the background.</p>
       <ol>
@@ -199,7 +199,7 @@
       </ol>
       ${setup.on_path ? "" : setupText(setup)}</section>`;
   }
-  const setupText = (setup) => `<p class="muted">Short name: to type <code>sidus-run</code> instead of the full path, run <code>python -m sidus install-sidus-run</code> once as root on this machine (the Proxmox install does this for you). Until then use <code>${esc(setup.shim)}</code>.</p>`;
+  const setupText = (setup) => `<p class="muted">Use the full path in crontab lines: cron's PATH is only <code>/usr/bin:/bin</code>. For a shorter, stable path (<code>/usr/local/bin/sidus-run</code>), run <code>python -m sidus install-sidus-run</code> once as root on this machine (the Proxmox install does this for you). Until then use <code>${esc(setup.shim)}</code>.</p>`;
   const setupNote = (setup) => `<section class="ag-card">${setupText(setup)}</section>`;
 
   /* Shared buttons: run now, pause/resume, dismiss, copy. `extra` handles page-specific ones; returns true if it did. */

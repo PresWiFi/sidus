@@ -23,10 +23,12 @@ def sidus_run(*args, cwd=None, extra_env=None):
 
 
 @pytest.fixture(autouse=True)
-def clean_db():
+def clean_db(monkeypatch):
     for t in ("runs", "events", "agents"):
         api.x(f"DELETE FROM {t}")
     cron.clear_cache()
+    # Never read the machine's real crontab; tests that need one use the crontab fixture.
+    monkeypatch.setattr(cron, "jobs", lambda max_age=0: [])
     yield
 
 
@@ -161,10 +163,11 @@ def test_describe(expr, text):
     assert cron.describe(expr) == text
 
 
-def test_suggested_line_keeps_cd_and_flock_outside():
+def test_suggested_line_keeps_cd_and_flock_outside(monkeypatch):
+    monkeypatch.setattr(api, "on_path", lambda: "/usr/local/bin/sidus-run")
     foreman = cron.parse(CRONTAB, "crontab")[2]
     assert api._suggest(foreman) == ("0 7 * * 1 cd /root/claude/etsy/cardshop && flock -n data/foreman.lock "
-                                     "sidus-run foreman -- .venv/bin/python foreman.py >> data/foreman.log 2>&1")
+                                     "/usr/local/bin/sidus-run foreman -- .venv/bin/python foreman.py >> data/foreman.log 2>&1")
     sync = cron.parse(CRONTAB, "crontab")[0]
     assert "sidus-run context-sync -- /root/claude/scripts/context-sync.sh" in api._suggest(sync)
 
