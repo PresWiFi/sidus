@@ -30,6 +30,7 @@ class Job:
     user: str | None = None
     agent: str | None = None   # set when the line runs `sidus-run <agent>`
     env: dict = field(default_factory=dict)  # VAR=value lines above it
+    line: str = ""         # the whole line as written (stripped), to find it again when editing the crontab
 
     def describe(self) -> str:
         return describe(self.schedule)
@@ -44,7 +45,8 @@ class Job:
 
     def view(self) -> dict:
         return {"schedule": self.schedule, "summary": self.describe(), "command": self.command, "source": self.source,
-                "user": self.user, "agent": self.agent, "next_run": self.next_run()}
+                "user": self.user, "agent": self.agent, "next_run": self.next_run(), "line": self.line,
+                "editable": self.source == "crontab"}
 
 
 def parse(text: str, source: str, system: bool = False) -> list[Job]:
@@ -76,7 +78,7 @@ def parse(text: str, source: str, system: bool = False) -> list[Job]:
             if len(bits) < 2:
                 continue
             user, rest = bits
-        job = Job(schedule=schedule, command=rest, source=source, user=user, env=dict(env))
+        job = Job(schedule=schedule, command=rest, source=source, user=user, env=dict(env), line=line)
         w = _WRAP.search(rest)
         if w and w.group(1) not in RESERVED and NAME_RE.fullmatch(w.group(1)):
             job.agent = w.group(1)

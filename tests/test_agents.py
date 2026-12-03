@@ -344,3 +344,108 @@ def test_old_database_gains_the_reply_column(tmp_path):
     assert db.execute("SELECT reply FROM events").fetchone()[0] == 0
     adb.add_event(db, "a", "new?", reply=True)
     assert tuple(db.execute("SELECT level, reply FROM events WHERE text = 'new?'").fetchone()) == ("attention", 1)
+
+
+# ---------- editing the crontab ----------
+
+@pytest.fixture
+def fake_crontab(tmp_path, monkeypatch):
+    """A `crontab` command on PATH that keeps the crontab in a file, and cron.jobs reading it."""
+    store = tmp_path / "crontab.txt"
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    (bin_dir / "crontab").write_text(f"""#!/bin/sh
+if [ "$1" = "-l" ]; then [ -f {store} ] && cat {store} && exit 0; echo "no crontab for test" >&2; exit 1; fi
+if [ "$1" = "-" ]; then cat > {store}; exit 0; fi
+exit 2
+""")
+    (bin_dir / "crontab").chmod(0o755)
+    monkeypatch.setenv("PATH", f"{bin_dir}:{os.environ['PATH']}")
+    monkeypatch.setattr(cron, "jobs", lambda max_age=0: cron.parse(store.read_text() if store.exists() else "", "crontab"))
+    monkeypatch.setattr(api, "on_path", lambda: "/usr/local/bin/sidus-run")
+    return store
+
+
+def test_add_edit_remove_job(client, fake_crontab, workspace):
+    fake_crontab.write_text("MAILTO=\"\"\n0 1 * * * /usr/bin/other\n")
+    r = client.post("/api/agents/jobs", json={"name": "nightly", "schedule": {"type": "daily", "time": "02:30"},
+                                              "cwd": str(workspace), "command": "python job.py --all"})
+    assert r.status_code == 200, r.text
+    line = r.json()["line"]
+    assert line.startswith(f"30 2 * * * cd {workspace} && ") and "/usr/local/bin/sidus-run nightly -- python job.py --all >/dev/null 2>&1" in line
+    text = fake_crontab.read_text()
+    assert text.startswith('MAILTO=""\n0 1 * * * /usr/bin/other\n') and text.endswith(line + "\n")
+    job = cron.for_agent("nightly")
+    assert job and job.describe() == "Every day at 02:30"
+
+    # the same name twice is refused
+    again = client.post("/api/agents/jobs", json={"name": "nightly", "schedule": {"type": "minutes", "every": 15},
+                                                  "cwd": str(workspace), "command": "x"})
+    assert again.status_code == 409
+
+    r = client.put("/api/agents/a/nightly/job", json={"line": line, "schedule": {"type": "minutes", "every": 15}})
+    assert r.status_code == 200, r.text
+    line2 = r.json()["line"]
+    assert line2.startswith("*/15 * * * * cd ") and cron.for_agent("nightly").line == line2
+
+    # a stale line (page loaded before the change) is refused
+    assert client.put("/api/agents/a/nightly/job", json={"line": line, "schedule": {"type": "hourly", "minute": 5}}).status_code == 409
+    # the command must keep sidus-run <name>
+    bad = client.put("/api/agents/a/nightly/job", json={"line": line2, "command": "python job.py"})
+    assert bad.status_code == 409 and "sidus-run nightly" in bad.json()["detail"]
+
+    assert client.post("/api/agents/a/nightly/job/remove", json={"line": line2}).status_code == 200
+    assert fake_crontab.read_text() == 'MAILTO=""\n0 1 * * * /usr/bin/other\n'
+    backups = sorted((settings.data_dir / "agents" / "crontab-backups").iterdir())
+    assert backups and backups[-1].read_text().endswith(line2 + "\n")
+
+
+def test_add_job_checks_input(client, fake_crontab, workspace, tmp_path):
+    def add(**kw):
+        body = {"name": "j", "schedule": {"type": "hourly", "minute": 0}, "cwd": str(workspace), "command": "true", **kw}
+        return client.post("/api/agents/jobs", json=body)
+    assert add(name="Bad Name").status_code == 400
+    assert add(cwd=str(tmp_path)).status_code == 400            # outside the workspaces
+    assert add(command="a\nb").status_code == 409
+    assert add(schedule={"type": "once", "at": "2030-01-01T00:00"}).status_code == 409
+    assert add(schedule={"type": "cron", "expr": "61 * * * *"}).status_code == 409
+    assert add(schedule={"type": "minutes", "every": 7}).status_code == 409
+    assert not fake_crontab.exists()
+    assert add().status_code == 200 and fake_crontab.read_text().count("\n") == 1
+
+
+def test_track_existing_line(client, fake_crontab):
+    fake_crontab.write_text("*/10 * * * * /root/scripts/sync.sh go >/dev/null 2>&1\n")
+    other = client.get("/api/agents").json()["other_jobs"]
+    assert other[0]["name"] == "sync" and other[0]["editable"]
+    r = client.post("/api/agents/track", json={"line": other[0]["line"], "name": "sync"})
+    assert r.status_code == 200, r.text
+    assert fake_crontab.read_text() == "*/10 * * * * /usr/local/bin/sidus-run sync -- /root/scripts/sync.sh go >/dev/null 2>&1\n"
+    assert client.post("/api/agents/track", json={"line": other[0]["line"], "name": "sync"}).status_code == 409
+
+
+def test_suggestion_tracks_compound_system_lines(monkeypatch):
+    monkeypatch.setattr(api, "on_path", lambda: "/usr/local/bin/sidus-run")
+    jobs = cron.parse("13 6 * * * root test -x /usr/sbin/anacron || { cd / && run-parts --report /etc/cron.daily; }\n"
+                      "7 * * * * root cd / && run-parts --report /etc/cron.hourly\n"
+                      "9 3 * * 0 root test -e /run/systemd/system || SERVICE_MODE=1 /sbin/e2scrub_all_cron\n",
+                      "/etc/crontab", system=True)
+    assert api._suggest(jobs[0]) == ("13 6 * * * root /usr/local/bin/sidus-run cron.daily -- /bin/sh -c "
+                                     "'test -x /usr/sbin/anacron || { cd / && run-parts --report /etc/cron.daily; }'")
+    assert api._suggest(jobs[1]) == "7 * * * * root cd / && /usr/local/bin/sidus-run cron.hourly -- run-parts --report /etc/cron.hourly"
+    assert api._job_name(jobs[2]) == "e2scrub_all_cron"
+    assert not cron.parse("x", "f")  # (sanity) a junk line is ignored
+
+
+def test_scheduled_tasks_show_on_the_page(client, monkeypatch):
+    from sidus import schedules
+    task = {"id": "t1", "name": "Nightly tests", "agent": "codex", "enabled": True, "cwd": "/x",
+            "schedule": {"type": "daily", "time": "09:00"}, "next_run": time.time() + 3600}
+    monkeypatch.setattr(schedules, "tasks", lambda: [task])
+    monkeypatch.setattr(schedules, "runs", lambda tid: [{"at": time.time() - 60, "result": "error", "detail": "Folder not found: /x"}])
+    d = client.get("/api/agents").json()
+    assert d["tasks"][0]["summary"] == "Every day at 09:00" and d["tasks"][0]["agent"] == "codex"
+    assert [i for i in d["needs"] if i["kind"] == "task"][0]["text"] == "Folder not found: /x"
+    assert api.counts()["failing"] == 1
+    task["enabled"] = False
+    assert api.counts()["failing"] == 0

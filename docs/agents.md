@@ -4,7 +4,17 @@ The **Agents** page shows jobs that run on their own, usually from cron: what ra
 
 Agents uses no tokens and runs nothing in the background. Jobs write to a small SQLite database (`<data>/agents.db`). Sidus reads that database and the crontab only while the page is open (every 10 seconds), plus two small counts for the sidebar badge.
 
-## Track a job
+## Add a job
+
+**New job** on the Agents page asks for a name, a folder, a command and a schedule (every few minutes, hourly, daily, weekly, or a cron expression). It adds a line to your crontab that runs the command in that folder through `sidus-run`, inside `flock` so a run is skipped while the previous one is still going.
+
+On an agent's page, **Edit** changes its schedule or command, and **Remove from crontab** stops it running. Its run history stays until you **Forget** it.
+
+Under **Other cron jobs**, **Track** puts an existing line of your crontab under `sidus-run` with a name you choose. A line made of several commands (`a || b`, `{ ...; }`) is wrapped in `/bin/sh -c '...'` so all of it is tracked.
+
+Sidus edits only the crontab of the user it runs as. `/etc/crontab` and `/etc/cron.d` are shown but not changed. Before each change, the current crontab is saved in `<data>/agents/crontab-backups` (the last 20 are kept). If the crontab changed since the page loaded, the change is refused; reload and try again.
+
+## Track a job by hand
 
 Run the job through `sidus-run` and give it a short name (a-z, 0-9, `.`, `_`, `-`):
 
@@ -80,6 +90,7 @@ From a shell: `sidus-run event --reply "Which niche?"` and `sidus-run replies` (
   - its last run, and how many runs and failures it had today
   - the last thing it reported
 - **Activity**: events from all agents and failed runs, newest first.
+- **Scheduled tasks**: Sidus's own tasks (a prompt sent to an agent session on a schedule) with their last result. A task whose last run failed is listed under **Needs you** until a run succeeds. They're managed on the Scheduled tasks page.
 - **An agent's page**:
   - its runs, with output, events, and any Claude Code or Codex sessions that started in its folder during the run (for example `claude -p`), with their token counts
   - Quiet runs (finished OK with no output and no events) are hidden until you tick **Show quiet runs**.

@@ -1,7 +1,7 @@
 /* Agents page: jobs that run on their own (cron through sidus-run), what they did, and what needs you.
    Reads /api/agents; polls only while the page is open and visible. */
 (() => {
-  const { api, esc, toast, fmt, topbar, setMain, viewHref } = window.sidus;
+  const { api, esc, toast, fmt, topbar, setMain, viewHref, state } = window.sidus;
 
   const STATE_TEXT = { running: "Running", ok: "OK", failed: "Failing", paused: "Paused", new: "Not run yet" };
   const RUN_TEXT = { running: "Running", ok: "OK", failed: "Failed", lost: "Lost" };
@@ -75,6 +75,12 @@
           <span class="muted">${esc(fmt.ago(i.ts))}</span>
           <span class="ag-needs-act"><a href="${agentHref(i.agent)}?run=${i.run_id}">View run</a></span></li>`;
       }
+      if (i.kind === "task") {
+        return `<li>${pill("error")}
+          <span class="ag-needs-text"><a href="#/schedules"><b>${esc(i.agent)}</b></a> <span class="muted">scheduled task:</span> ${esc(i.text)}</span>
+          <span class="muted">${esc(fmt.ago(i.ts))}</span>
+          <span class="ag-needs-act"><a href="#/schedules">Open task</a></span></li>`;
+      }
       return `<li data-event="${i.id}" data-agent="${esc(i.agent)}"${i.reply ? ` class="ag-ask"` : ""}>${pill(i.level)}
         <span class="ag-needs-text">${showAgent ? `<a href="${agentHref(i.agent)}"><b>${esc(i.agent)}</b></a> ` : ""}${esc(i.text)}</span>
         <span class="muted">${esc(fmt.ago(i.ts))}</span>
@@ -108,17 +114,160 @@
     }).join("")}</ol>`;
   }
 
+  /* ---------------- adding and editing crontab jobs ---------------- */
+
+  const DAYS = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+  const EVERY = [1, 2, 3, 4, 5, 6, 10, 12, 15, 20, 30];
+
+  /* A cron expression as the form's fields, so an existing schedule opens the way it would have been entered. */
+  function schedFromCron(expr) {
+    let m;
+    if (expr === "* * * * *") return { type: "minutes", every: 1 };
+    if ((m = expr.match(/^\*\/(\d+) \* \* \* \*$/)) && EVERY.includes(+m[1])) return { type: "minutes", every: +m[1] };
+    if ((m = expr.match(/^(\d+) \* \* \* \*$/))) return { type: "hourly", minute: +m[1] };
+    const hhmm = (h, mi) => `${String(h).padStart(2, "0")}:${String(mi).padStart(2, "0")}`;
+    if ((m = expr.match(/^(\d+) (\d+) \* \* \*$/))) return { type: "daily", time: hhmm(m[2], m[1]) };
+    if ((m = expr.match(/^(\d+) (\d+) \* \* ([0-7](?:,[0-7])*)$/))) return { type: "weekly", time: hhmm(m[2], m[1]), days: [...new Set(m[3].split(",").map((d) => +d % 7))] };
+    if ((m = expr.match(/^(\d+) (\d+) \* \* 1-5$/))) return { type: "weekly", time: hhmm(m[2], m[1]), days: [1, 2, 3, 4, 5] };
+    return { type: "cron", expr };
+  }
+
+  function schedFields(sc) {
+    return `<div class="row2">
+      <label class="field"><span>Repeat</span><select id="jf-type">
+        ${[["minutes", "Every few minutes"], ["hourly", "Every hour"], ["daily", "Every day"], ["weekly", "Every week"], ["cron", "Custom (cron)"]]
+          .map(([v, l]) => `<option value="${v}"${sc.type === v ? " selected" : ""}>${l}</option>`).join("")}</select></label>
+      <label class="field" data-for="minutes"><span>Every</span><select id="jf-every">${EVERY.map((n) => `<option value="${n}"${(sc.every || 15) === n ? " selected" : ""}>${n} min</option>`).join("")}</select></label>
+      <label class="field" data-for="hourly"><span>Minutes past the hour</span><input type="number" id="jf-minute" min="0" max="59" value="${sc.minute ?? 0}"></label>
+      <label class="field" data-for="daily weekly"><span>Time</span><input type="time" id="jf-time" value="${esc(sc.time || "07:00")}"></label>
+      <label class="field" data-for="cron"><span>Cron expression</span><input type="text" id="jf-cron" spellcheck="false" placeholder="0 9 * * 1-5" value="${esc(sc.expr || "")}"></label>
+    </div>
+    <fieldset class="field agent-pick" data-for="weekly"><legend>Days</legend>
+      ${DAYS.map((d, i) => `<label class="seg"><input type="checkbox" name="jf-day" value="${i}"${(sc.days || [1]).includes(i) ? " checked" : ""}><span>${d}</span></label>`).join("")}
+    </fieldset>
+    <p class="hint" data-for="cron">Minute, hour, day of month, month, day of week. <code>0 9 * * 1-5</code> is 09:00 on weekdays.</p>`;
+  }
+
+  function readSched(dlg) {
+    const type = dlg.querySelector("#jf-type").value;
+    const sc = { type };
+    if (type === "minutes") sc.every = parseInt(dlg.querySelector("#jf-every").value, 10);
+    if (type === "hourly") sc.minute = parseInt(dlg.querySelector("#jf-minute").value, 10);
+    if (type === "daily" || type === "weekly") sc.time = dlg.querySelector("#jf-time").value;
+    if (type === "weekly") sc.days = [...dlg.querySelectorAll("[name=jf-day]:checked")].map((c) => +c.value);
+    if (type === "cron") sc.expr = dlg.querySelector("#jf-cron").value;
+    return sc;
+  }
+
+  /* Opens the job dialog. job: null for a new job, or an agent (with .schedule from the crontab) to edit. */
+  function jobDialog(agent, done) {
+    const dlg = $("#dialog");
+    const job = agent?.schedule;
+    const sc = job ? schedFromCron(job.schedule) : { type: "minutes", every: 15 };
+    const folders = [...new Set([...(state.me?.workspaces || []), ...(state.sessions || []).map((s) => s.cwd).filter(Boolean)])].slice(0, 30);
+    dlg.innerHTML = `<form method="dialog" id="job-form">
+      <h2>${job ? `Edit ${esc(agent.name)}` : "New job"}</h2>
+      ${job ? "" : `<label class="field"><span>Name <small>(a-z, 0-9, . _ -)</small></span><input type="text" id="jf-name" maxlength="64" required pattern="[a-z0-9][a-z0-9._\\-]*" placeholder="e.g. nightly-backup" spellcheck="false" autocapitalize="off"></label>
+      <label class="field"><span>Folder</span><input type="text" id="jf-cwd" list="jf-folders" required spellcheck="false" value="${esc(folders[0] || "")}">
+        <datalist id="jf-folders">${folders.map((f) => `<option value="${esc(f)}">`).join("")}</datalist></label>`}
+      <label class="field"><span>${job ? "Command <small>(everything after the schedule)</small>" : "Command"}</span>
+        <input type="text" id="jf-cmd" required spellcheck="false" placeholder="e.g. .venv/bin/python backup.py" value="${esc(job ? job.command : "")}"></label>
+      ${schedFields(sc)}
+      <p class="hint">${job ? "Changes your crontab line. Sidus saves the previous crontab first." : "Adds a line to your crontab that runs the command in the folder through sidus-run, so every run shows here. A run is skipped while the previous one is still going."}
+        Times are in the server's time zone${state.serverTz ? ` (${esc(state.serverTz)})` : ""}.</p>
+      <p class="error" id="jf-err"></p>
+      <div class="dialog-actions"><button type="button" class="btn" id="jf-cancel">Cancel</button><button class="btn primary" id="jf-save" type="submit">${job ? "Save" : "Add job"}</button></div>
+    </form>`;
+    dlg.showModal();
+    const sync = () => {
+      const type = dlg.querySelector("#jf-type").value;
+      dlg.querySelectorAll("[data-for]").forEach((el) => { el.hidden = !el.dataset.for.split(" ").includes(type); });
+    };
+    dlg.querySelector("#jf-type").addEventListener("change", sync);
+    dlg.querySelector("#jf-cancel").addEventListener("click", () => dlg.close());
+    sync();
+    dlg.querySelector("#job-form").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const save = dlg.querySelector("#jf-save");
+      save.disabled = true;
+      try {
+        if (job) {
+          const command = dlg.querySelector("#jf-cmd").value.trim();
+          await api(`/api/agents/a/${encodeURIComponent(agent.name)}/job`, { method: "PUT",
+            body: { line: job.line, schedule: readSched(dlg), command: command === job.command ? null : command } });
+          toast(`${agent.name} saved`);
+        } else {
+          const name = dlg.querySelector("#jf-name").value.trim();
+          await api("/api/agents/jobs", { method: "POST", body: { name, cwd: dlg.querySelector("#jf-cwd").value.trim(),
+            command: dlg.querySelector("#jf-cmd").value.trim(), schedule: readSched(dlg) } });
+          toast(`${name} added`);
+        }
+        dlg.close();
+        done?.();
+      } catch (ex) {
+        dlg.querySelector("#jf-err").textContent = ex.message;
+        save.disabled = false;
+      }
+    });
+  }
+
+  function trackDialog(line, name, done) {
+    const dlg = $("#dialog");
+    dlg.innerHTML = `<form method="dialog" id="track-form"><h2>Track this job</h2>
+      <code class="ag-code">${esc(line)}</code>
+      <label class="field"><span>Name on the Agents page <small>(a-z, 0-9, . _ -)</small></span>
+        <input type="text" id="tr-name" maxlength="64" required spellcheck="false" autocapitalize="off" value="${esc(name)}"></label>
+      <p class="hint">The line is changed to run through sidus-run; its schedule and command stay the same. Sidus saves the previous crontab first.</p>
+      <p class="error" id="tr-err"></p>
+      <div class="dialog-actions"><button type="button" class="btn" id="tr-cancel">Cancel</button><button class="btn primary" type="submit" id="tr-go">Track</button></div></form>`;
+    dlg.showModal();
+    dlg.querySelector("#tr-cancel").addEventListener("click", () => dlg.close());
+    dlg.querySelector("#track-form").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const go = dlg.querySelector("#tr-go"), n = dlg.querySelector("#tr-name").value.trim();
+      go.disabled = true;
+      try {
+        await api("/api/agents/track", { method: "POST", body: { line, name: n } });
+        dlg.close();
+        toast(`Tracking ${n}`);
+        done?.();
+      } catch (ex) { dlg.querySelector("#tr-err").textContent = ex.message; go.disabled = false; }
+    });
+  }
+
+  /* Scheduled tasks: Sidus's own (a prompt sent to an agent session). Managed on their page; summarized here. */
+  const TASK_RESULT = { sent: "Sent", started: "Started", skipped: "Skipped", missed: "Missed", error: "Failed" };
+  function tasksCard(tasks) {
+    if (!tasks?.length) return "";
+    return `<section class="ag-card"><h2>Scheduled tasks <span class="muted">prompts Sidus sends to an agent session</span>
+        <a class="btn small ghost" href="#/schedules">Manage</a></h2>
+      <div class="ag-table">${tasks.map((t) => {
+        const r = t.last_run;
+        const last = r ? `<span class="ag-pill ${r.result === "error" ? "ag-error" : r.result === "missed" || r.result === "skipped" ? "ag-attention" : "ag-done"}">${esc(TASK_RESULT[r.result] || r.result)}</span>
+          <span class="muted">${esc(fmt.ago(r.at))}</span>` : `<span class="muted">No runs yet</span>`;
+        const state = !t.enabled ? "paused" : r?.result === "error" ? "failed" : r ? "ok" : "new";
+        return `<div class="ag-row ag-task-row">
+          <a class="ag-name" href="#/schedules"><span class="ag-dot ag-state-${state}"></span><b>${esc(t.name)}</b></a>
+          <div class="ag-sched">${t.enabled ? `${esc(t.summary)}<span class="muted">${t.next_run ? ` · next ${esc(inTime(t.next_run))}` : ""}</span>` : `<span class="muted">Off</span>`}</div>
+          <div class="ag-last">${last}</div>
+          <div class="ag-24h muted">${t.agent === "codex" ? "Codex" : "Claude Code"}</div>
+          <div class="ag-event">${r?.detail ? `<span title="${esc(r.detail)}">${esc(r.detail)}</span>` : ""}</div>
+          <div class="ag-actions"></div></div>`;
+      }).join("")}</div></section>`;
+  }
+
   /* ---------------- #/agents ---------------- */
 
   function listView() {
     setMain(`${topbar("Agents")}<div class="scroll"><div class="page ag-page" id="ag">
-      <div class="page-head"><div><h1>Agents</h1><p class="muted ag-sub" id="ag-sub"></p></div></div>
+      <div class="page-head"><div><h1>Agents</h1><p class="muted ag-sub" id="ag-sub"></p></div>
+        <button class="btn primary" data-aa="new-job">New job</button></div>
       <div id="ag-body"><p class="muted">Loading…</p></div></div></div>`);
     let disposed = false, data = null, feed = { items: [], more: false };
 
     function render() {
       if (disposed || !data) return;
-      const { agents, needs, other_jobs: other, setup } = data;
+      const { agents, needs, other_jobs: other, setup, tasks } = data;
       const running = agents.filter((a) => a.state === "running").length;
       const failing = agents.filter((a) => a.failing).length;
       $("#ag-sub").textContent = agents.length
@@ -142,9 +291,10 @@
       } else {
         body.push(emptyState(setup));
       }
+      body.push(tasksCard(tasks));
       if (other.length) {
-        body.push(`<details class="ag-card ag-other" data-k="other"><summary><h2>Other cron jobs <span class="muted">(${other.filter((j) => j.source === "crontab").length} in your crontab, not tracked)</span></h2></summary>
-          <p class="muted">To track one, run it through <code>sidus-run</code>. Change its crontab line (<code>crontab -e</code>) to the suggested one; pick any short name.</p>
+        body.push(`<details class="ag-card ag-other" data-k="other"><summary><h2>Other cron jobs <span class="muted">(${(n => n ? `${n} in your crontab, not tracked` : "everything in your crontab is tracked")(other.filter((j) => j.source === "crontab").length)})</span></h2></summary>
+          <p class="muted"><b>Track</b> changes the crontab line to run through <code>sidus-run</code> under the name you give it; nothing else about the job changes. Sidus saves the previous crontab first.</p>
           ${otherJobs(other.filter((j) => j.source === "crontab"), true)}
           ${other.some((j) => j.source !== "crontab") ? `<h3>System jobs (/etc/crontab, /etc/cron.d)</h3>${otherJobs(other.filter((j) => j.source !== "crontab"), false)}` : ""}</details>`);
       }
@@ -176,6 +326,8 @@
     }
 
     $("#ag").addEventListener("click", (e) => onAction(e, data, load, async (b) => {
+      if (b.dataset.aa === "new-job") { jobDialog(null, load); return true; }
+      if (b.dataset.aa === "track") { trackDialog(b.dataset.line, b.dataset.name, load); return true; }
       if (b.dataset.aa === "more") {
         const last = feed.items[feed.items.length - 1];
         const f = await api(`/api/agents/activity?limit=40&before=${last.ts}`);
@@ -195,13 +347,15 @@
     return jobs.map((j) => `<div class="ag-job"><div><b>${esc(j.summary)}</b> <span class="muted">${esc(j.source)}${j.user ? ` · ${esc(j.user)}` : ""}</span></div>
       <code class="ag-code">${esc(j.command)}</code>
       ${suggest ? `<div class="ag-suggest"><span class="muted">Suggested:</span> <code class="ag-code">${esc(j.suggest)}</code>
-      <button class="btn small ghost" data-copy="${esc(j.suggest)}">Copy</button></div>` : ""}</div>`).join("");
+      <span class="ag-actions">${j.editable ? `<button class="btn small" data-aa="track" data-line="${esc(j.line)}" data-name="${esc(j.name)}">Track</button>` : ""}
+      <button class="btn small ghost" data-copy="${esc(j.suggest)}">Copy</button></span></div>` : ""}</div>`).join("");
   }
 
   function emptyState(setup) {
     const cmd = setup.cmd;
     return `<section class="ag-card ag-empty"><h2>Track a job</h2>
       <p>Agents shows jobs that run on their own: what ran, when, whether it worked, its output, and what it reports doing. It reads a small database the jobs write to, so it uses no tokens and runs nothing in the background.</p>
+      <p><b>New job</b> (top right) adds one: a command, a folder and a schedule. To track a job already in your crontab, use <b>Track</b> under Other cron jobs below. By hand:</p>
       <ol>
         <li>In <code>crontab -e</code>, run the job through <code>sidus-run</code> with a short name:
           <code class="ag-code">*/15 * * * * cd /path/to/project &amp;&amp; ${esc(cmd)} my-job -- python job.py</code></li>
@@ -267,7 +421,7 @@
         <div class="page-head ag-head" data-agent="${esc(a.name)}">
           <div><h1><span class="ag-dot ag-state-${esc(a.state)}"></span>${esc(a.name)} <span class="ag-state-text">${esc(STATE_TEXT[a.state])}</span></h1>
             <p class="muted ag-sub">${scheduleText(a)}${a.project ? ` · ${esc(a.project)}` : ""}</p></div>
-          <div class="ag-actions">${actions(a).replace(/^<div class="ag-actions">|<\/div>$/g, "")}${forget}</div>
+          <div class="ag-actions">${actions(a).replace(/^<div class="ag-actions">|<\/div>$/g, "")}${a.schedule?.editable ? `<button class="btn small ghost" data-aa="edit-job">Edit</button>` : ""}${forget}</div>
         </div>
         ${needs.length ? `<section class="ag-card ag-needs-card"><h2>Needs you
           <button class="btn small ghost" data-aa="dismiss-all"${needs.some((i) => i.kind === "event") ? "" : " hidden"}>Dismiss all</button></h2>${needsList(needs, { showAgent: false })}</section>` : ""}
@@ -280,8 +434,12 @@
           ${runs.more ? `<button class="btn small ghost" data-aa="more-runs">Show older</button>` : ""}</section>
         <section class="ag-card"><h2>Events</h2>${activityList(feed.items, { showAgent: false })}
           ${feed.more ? `<button class="btn small ghost" data-aa="more-events">Show older</button>` : ""}</section>
-        <details class="ag-card ag-about" data-k="about"><summary><h2>How it runs</h2></summary>
-          ${a.schedule ? `<p><b>Crontab</b> <span class="muted">${esc(a.schedule.source)}</span></p><code class="ag-code">${esc(a.schedule.schedule)} ${esc(a.schedule.command)}</code>` : `<p class="muted">No crontab line runs <code>sidus-run ${esc(a.name)}</code>. Run now repeats its last command.</p>`}
+        <details class="ag-card ag-about" data-k="about"${a.schedule ? "" : " open"}><summary><h2>How it runs</h2></summary>
+          ${a.schedule ? `<p><b>Crontab</b> <span class="muted">${esc(a.schedule.source)}</span></p><code class="ag-code">${esc(a.schedule.line)}</code>
+            ${a.schedule.editable ? `<p class="ag-job-acts"><button class="btn small" data-aa="edit-job">Edit schedule or command</button>
+              <button class="btn small ghost danger" data-aa="remove-job">Remove from crontab</button></p>`
+              : `<p class="muted">Sidus only reads ${esc(a.schedule.source)}. Edit it as root to change this job.</p>`}`
+            : `<p class="muted">No crontab line runs <code>sidus-run ${esc(a.name)}</code>. Run now repeats its last command.</p>`}
           ${a.command ? `<p><b>Command</b></p><code class="ag-code">${esc(a.command)}</code><p><b>Folder</b> <code>${esc(a.cwd || "")}</code></p>` : ""}
         </details>`; });
       for (const [id, d] of open) if (d) fillRun(id, d);
@@ -376,6 +534,15 @@
         const f = await api(`/api/agents/activity?agent=${encodeURIComponent(name)}&limit=30&before=${last.ts}`);
         feed = { items: [...feed.items, ...f.items], more: f.more };
         render();
+        return true;
+      }
+      if (act === "edit-job") { jobDialog(data.agent, load); return true; }
+      if (act === "remove-job") {
+        if (!confirm(`Remove ${name} from the crontab? It stops running on its schedule. Its run history stays until you Forget it.`)) return true;
+        await api(`/api/agents/a/${encodeURIComponent(name)}/job/remove`, { method: "POST", body: { line: data.agent.schedule.line } });
+        toast(`${name} removed from the crontab`);
+        if (!data.agent.seen && !runs.runs.length && !runs.quiet_count) { location.hash = "#/agents"; return true; }  // never ran: nothing left to show
+        await load();
         return true;
       }
       if (act === "forget") {

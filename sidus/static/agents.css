@@ -115,3 +115,7 @@ details.ag-card[open] > summary { margin-bottom: 10px; }
 .ag-replybox-foot { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 12px; }
 .ag-pill.ag-reply { background: var(--accent-soft); color: var(--accent-ink); }
 .ag-item.ag-mine .ag-text { color: var(--text-2); }
+.ag-job-acts { display: flex; gap: 8px; flex-wrap: wrap; }
+.ag-suggest .ag-actions { flex-wrap: nowrap; }
+.ag-task-row .ag-name b { font-weight: 600; }
+details.ag-card > summary h2 { justify-content: flex-start; flex-wrap: wrap; }

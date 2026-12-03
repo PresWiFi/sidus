@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import os
 import re
+import shlex
 import shutil
 import sqlite3
 import sys
@@ -17,8 +18,9 @@ from pydantic import BaseModel
 
 from ..codex_sessions import codex_index
 from ..config import settings
+from .. import schedules
 from ..sessions import index
-from . import cron
+from . import cron, crontab
 from . import db as adb
 
 router = APIRouter(prefix="/api/agents")
@@ -168,32 +170,81 @@ def agents_view() -> dict:
             "last_event": last_event[0] if last_event else None,
             "seen": bool(a), "accepts_replies": talks,
         })
-    other = [{**j.view(), "suggest": _suggest(j)} for j in jobs if not j.agent]
-    return {"agents": out, "needs": needs_view(out), "other_jobs": other, "setup": setup_view(),
+    other = [{**j.view(), "suggest": _suggest(j), "name": _job_name(j)} for j in jobs if not j.agent]
+    tasks = tasks_view()
+    return {"agents": out, "needs": needs_view(out, tasks), "other_jobs": other, "tasks": tasks, "setup": setup_view(),
             "timezone": time.strftime("%Z")}
 
 
-def _suggest(job: cron.Job) -> str:
-    """The same crontab line, run through sidus-run (inside flock, so a skipped overlap isn't recorded)."""
-    cmd = job.command
-    m = re.match(r"^(\s*(?:cd\s+\S+\s*&&\s*)?)(.*)$", cmd)
+def tasks_view() -> list[dict]:
+    """Sidus's own scheduled tasks (prompts sent to an agent session on a schedule), for the Agents page."""
+    now = time.time()
+    out = []
+    for t in sorted(schedules.tasks(), key=lambda t: t["name"].lower()):
+        hist = schedules.runs(t["id"])
+        out.append({"id": t["id"], "name": t["name"], "agent": t.get("agent") or "claude", "enabled": bool(t.get("enabled")),
+                    "summary": schedules.describe(t["schedule"]), "next_run": t.get("next_run") if t.get("enabled") else None,
+                    "last_run": hist[0] if hist else None, "cwd": t.get("cwd"),
+                    "runs_24h": sum(1 for r in hist if r["at"] > now - 86400 and r["result"] in ("sent", "started"))})
+    return out
+
+
+_REDIRECTS = re.compile(r"(?:\s+(?:\d?>>?|&>>?)\s*(?:&\d|\S+))+\s*$")
+_SHELL_OPS = re.compile(r"\|\||&&|[;|{}()`]|\$\(")
+_SCRIPT_EXT = {".py", ".sh", ".bash", ".js", ".mjs", ".ts", ".rb", ".pl", ".php"}
+_GENERIC = {"python", "python3", "bash", "sh", "node", "uv", "run", "env", "nice", "ionice", "timeout", "test", "cd",
+            "exec", "sudo", "flock", "true", "run-parts", "npx", "npm", "bun", "deno", "ruby", "perl", "php", ""}
+
+
+def _parts(job: cron.Job) -> tuple[str, str, str]:
+    """(prefix kept before sidus-run: cd and flock, the command it runs, trailing redirections)."""
+    m = re.match(r"^(\s*(?:cd\s+\S+\s*&&\s*)?)(.*)$", job.command.strip())
     prefix, rest = m.group(1), m.group(2)
     lock = re.match(r"^(flock\s+(?:-\S+\s+)*\S+\s+)(.*)$", rest)
     if lock:
         prefix, rest = prefix + lock.group(1), lock.group(2)
-    name = _guess_name(rest)
-    return f"{job.schedule} {prefix}{command_path()} {name} -- {rest}"
+    tail = ""
+    r = _REDIRECTS.search(rest)
+    if r and r.start() > 0:
+        rest, tail = rest[:r.start()], r.group(0)
+    return prefix, rest, tail
+
+
+def _job_name(job: cron.Job) -> str:
+    return _guess_name(_parts(job)[1])
+
+
+def _suggest(job: cron.Job, name: str | None = None) -> str:
+    """The same crontab line, run through sidus-run. A leading `cd` and `flock` stay outside (so a skipped overlap
+    isn't recorded), trailing redirections stay at the end, and a command made of several commands (`a || b`,
+    `a; b`, `{ ... }`) runs as one `/bin/sh -c '...'` so all of it is tracked, not just the first part."""
+    prefix, rest, tail = _parts(job)
+    name = name or _guess_name(rest)
+    if _SHELL_OPS.search(rest):
+        rest = "/bin/sh -c " + shlex.quote(rest)
+    user = f"{job.user} " if job.user else ""
+    return f"{job.schedule} {user}{prefix}{command_path()} {name} -- {rest}{tail}"
 
 
 def _guess_name(command: str) -> str:
-    words = [w for w in re.split(r"[\s;&|<>]+", command) if w and not w.startswith("-") and "=" not in w]
+    """A name from the script or program the command runs: the last path or script in it, else the first word."""
+    words = [w.strip("'\"") for w in re.split(r"[\s;&|<>{}()]+", command)]
+    words = [w for w in words if w and not w.startswith("-") and "=" not in w]
+    def base(w: str) -> str:
+        b = Path(w).name.lower()
+        if Path(b).suffix in _SCRIPT_EXT:
+            b = Path(b).stem
+        b = re.sub(r"[^a-z0-9._-]+", "-", b).strip("-.")[:64]
+        if not b or b in _GENERIC or b.startswith("python") or not adb.NAME_RE.fullmatch(b) or b in adb.RESERVED:
+            return ""
+        return b
+    paths = [w for w in words if "/" in w or Path(w).suffix in _SCRIPT_EXT]
+    for w in reversed(paths):
+        if base(w):
+            return base(w)
     for w in words:
-        base = Path(w.strip("'\"")).stem.lower()
-        if base and base not in {"python", "python3", "bash", "sh", "node", "uv", "run", "env", "nice", "timeout"} \
-                and not base.startswith("python"):
-            base = re.sub(r"[^a-z0-9._-]+", "-", base).strip("-.")[:64]
-            if base and adb.NAME_RE.fullmatch(base) and base not in adb.RESERVED:
-                return base
+        if base(w):
+            return base(w)
     return "my-job"
 
 
@@ -201,7 +252,7 @@ def _run_brief(r: dict) -> dict:
     return {k: r[k] for k in ("id", "started", "ended", "status", "exit_code", "trigger", "events", "output_bytes")}
 
 
-def needs_view(agents: list[dict] | None = None) -> list[dict]:
+def needs_view(agents: list[dict] | None = None, tasks: list[dict] | None = None) -> list[dict]:
     items = [{"kind": "event", **e} for e in
              q("""SELECT id, ts, agent, run_id, level, text, link, reply FROM events
                   WHERE level IN ('attention','error') AND dismissed IS NULL ORDER BY ts DESC LIMIT 100""")]
@@ -210,17 +261,21 @@ def needs_view(agents: list[dict] | None = None) -> list[dict]:
             r = a["last_run"]
             items.append({"kind": "failing", "agent": a["name"], "ts": r["ended"] or r["started"], "run_id": r["id"],
                           "level": "error", "count": a["failing"], "exit_code": r["exit_code"], "status": r["status"]})
+    for t in tasks or []:
+        r = t["last_run"]
+        if t["enabled"] and r and r["result"] == "error":
+            items.append({"kind": "task", "task": t["id"], "agent": t["name"], "ts": r["at"], "level": "error",
+                          "text": r.get("detail") or "The last run failed."})
     return sorted(items, key=lambda i: -(i["ts"] or 0))
 
 
 def counts() -> dict:
     """For the sidebar badge. Two small queries; cheap enough for the 15 s overview poll."""
-    if not DB_PATH.exists():
-        return {"attention": 0, "failing": 0}
     attention = q("SELECT COUNT(*) AS n FROM events WHERE level IN ('attention','error') AND dismissed IS NULL")[0]["n"]
     latest = q("""SELECT r.status FROM runs r JOIN (SELECT agent, MAX(started) AS s FROM runs
                   WHERE status != 'running' GROUP BY agent) m ON r.agent = m.agent AND r.started = m.s""")
-    return {"attention": attention, "failing": sum(1 for r in latest if r["status"] in ("failed", "lost"))}
+    tasks = sum(1 for t in schedules.tasks() if t.get("enabled") and (schedules.runs(t["id"]) or [{}])[0].get("result") == "error")
+    return {"attention": attention, "failing": sum(1 for r in latest if r["status"] in ("failed", "lost")) + tasks}
 
 
 def setup_view() -> dict:
@@ -463,3 +518,68 @@ async def post_pause(name: str, body: PauseIn):
 async def delete_agent(name: str):
     await _call(forget, _name(name))
     return {"ok": True}
+
+
+class ScheduleIn(BaseModel):
+    type: str
+    every: int | None = None
+    minute: int | None = None
+    time: str | None = None
+    days: list[int] | None = None
+    expr: str | None = None
+
+
+class JobIn(BaseModel):
+    name: str
+    schedule: ScheduleIn
+    cwd: str
+    command: str
+
+
+class JobEditIn(BaseModel):
+    line: str
+    schedule: ScheduleIn | None = None
+    command: str | None = None
+
+
+class LineIn(BaseModel):
+    line: str
+
+
+class TrackIn(BaseModel):
+    line: str
+    name: str
+
+
+def _sched(s: ScheduleIn | None) -> dict | None:
+    return s.model_dump(exclude_none=True) if s else None
+
+
+def _cwd(path: str) -> str:
+    from ..files import inside_workspace
+    p = os.path.realpath(os.path.expanduser((path or "").strip()))
+    if not inside_workspace(p):
+        raise HTTPException(400, "Pick a folder inside your workspaces.")
+    return p
+
+
+@router.post("/jobs")
+async def add_job(body: JobIn):
+    line = await _call(crontab.add, _name(body.name), _sched(body.schedule), _cwd(body.cwd), body.command, command_path())
+    return {"line": line}
+
+
+@router.put("/a/{name}/job")
+async def edit_job(name: str, body: JobEditIn):
+    return {"line": await _call(crontab.edit, _name(name), body.line, _sched(body.schedule), body.command)}
+
+
+@router.post("/a/{name}/job/remove")
+async def remove_job(name: str, body: LineIn):
+    await _call(crontab.remove, _name(name), body.line)
+    return {"ok": True}
+
+
+@router.post("/track")
+async def track_job(body: TrackIn):
+    return {"line": await _call(crontab.track, body.line, _name(body.name), _suggest)}
