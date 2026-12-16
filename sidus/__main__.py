@@ -3,7 +3,8 @@
     python -m sidus                    start the server
     python -m sidus reset-password     give the owner a new random password (signs every device out)
                                         and turn password sign-in back on
-    python -m sidus install-sidus-run  put the sidus-run command (Agents page) on PATH, in /usr/local/bin
+    python -m sidus install-sidus-run  put the sidus-run (Agents page) and sidus-notify (phone) commands on PATH,
+                                        in /usr/local/bin
 """
 import argparse
 import secrets
@@ -37,18 +38,18 @@ def main() -> None:
 def install_sidus_run(folder: str) -> None:
     from pathlib import Path
     from .agents import api
-    shim = api.write_shim()
-    link = Path(folder) / "sidus-run"
-    try:
-        if link.is_symlink() or link.exists():
-            if link.resolve() == shim.resolve():
-                print(f"{link} is already set up.")
-                return
-            link.unlink()
-        link.symlink_to(shim)
-    except OSError as e:
-        sys.exit(f"Couldn't link {link} to {shim}: {e}. Run it as root, or use the full path {shim} in your crontab.")
-    print(f"{link} -> {shim}")
+    for shim in (api.write_shim(), api.write_notify_shim()):
+        link = Path(folder) / shim.name
+        try:
+            if link.is_symlink() or link.exists():
+                if link.resolve() == shim.resolve():
+                    print(f"{link} is already set up.")
+                    continue
+                link.unlink()
+            link.symlink_to(shim)
+        except OSError as e:
+            sys.exit(f"Couldn't link {link} to {shim}: {e}. Run it as root, or use the full path {shim} in your crontab.")
+        print(f"{link} -> {shim}")
 
 
 def reset_password(username: str | None) -> None:

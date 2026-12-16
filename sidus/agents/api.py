@@ -49,20 +49,28 @@ def x(sql: str, args=()) -> int:
 
 # ---------- the sidus-run command ----------
 
-def write_shim() -> Path:
-    """<data>/bin/sidus-run: starts the wrapper with this Sidus's Python and data folder. Rewritten at each start,
-    so it follows updates and moves."""
+def write_shim(shim: Path = SHIM, module: str = "sidus.agents.run",
+               what: str = "Records a job's runs for the Agents page") -> Path:
+    """<data>/bin/sidus-run (or another command): starts a module with this Sidus's Python and data folder.
+    Rewritten at each start, so it follows updates and moves."""
     root = Path(__file__).resolve().parents[2]
-    text = ("#!/bin/sh\n# Written by Sidus at startup. Records a job's runs for the Agents page: sidus-run --help\n"
+    text = (f"#!/bin/sh\n# Written by Sidus at startup. {what}: {shim.name} --help\n"
             f"SIDUS_DATA_DIR={_sh(str(settings.data_dir))} PYTHONPATH={_sh(str(root))} "
-            f"exec {_sh(sys.executable)} -m sidus.agents.run \"$@\"\n")
-    SHIM.parent.mkdir(parents=True, exist_ok=True)
-    if not SHIM.exists() or SHIM.read_text() != text:
-        tmp = SHIM.with_suffix(".tmp")
+            f"exec {_sh(sys.executable)} -m {module} \"$@\"\n")
+    shim.parent.mkdir(parents=True, exist_ok=True)
+    if not shim.exists() or shim.read_text() != text:
+        tmp = shim.with_suffix(".tmp")
         tmp.write_text(text)
         tmp.chmod(0o755)
-        tmp.replace(SHIM)
-    return SHIM
+        tmp.replace(shim)
+    return shim
+
+
+NOTIFY_SHIM = settings.data_dir / "bin" / "sidus-notify"
+
+
+def write_notify_shim() -> Path:
+    return write_shim(NOTIFY_SHIM, "sidus.notify.send", "Sends a notification to your phone")
 
 
 def _sh(s: str) -> str:
@@ -91,8 +99,9 @@ def command_path() -> str:
 def startup() -> None:
     try:
         write_shim()
+        write_notify_shim()
     except OSError as e:
-        print(f"Agents: couldn't write {SHIM}: {e}", flush=True)
+        print(f"Agents: couldn't write {SHIM.parent}: {e}", flush=True)
     try:
         with _lock:
             adb.prune(con(), settings.data_dir)

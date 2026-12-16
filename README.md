@@ -15,6 +15,7 @@ If Sidus is useful to you, [star the repository](https://github.com/PresWiFi/sid
 - **Usage dashboard**: your Claude and ChatGPT plan limits, when they reset, and daily token activity.
 - **Works on phones**, with a key bar (Esc, Shift+Tab, arrows, Ctrl+C) and a compose box.
 - **Agents**: see what your cron jobs and agents are doing: each run's result and output, what they report having done, and what needs you. Run now and pause from the page. Uses no tokens. See [docs/agents.md](docs/agents.md).
+- **Phone**: notifications on your phone when a session is waiting for you, an agent needs you, or a script says so. Reply from the phone. End-to-end encrypted through a relay; Sidus stays off the internet. See [docs/phone.md](docs/phone.md).
 - **Scheduled tasks**: send a prompt to a session every hour, day, week, or on a cron schedule.
 - **GitHub without SSH keys**: sign in once, then clone, pull, and push from any session.
 - **File uploads and downloads** for each session's folder.
@@ -143,6 +144,7 @@ For other agents, copy a folder from [`skills/`](skills) into the agent's skills
 
 - [How it works](docs/how-it-works.md): sessions, scheduled tasks, Codex and local models, tools in the container, all settings, limits.
 - [Agents](docs/agents.md): track cron jobs and what they report.
+- [Phone](docs/phone.md): notifications and replies on your phone.
 - [Sign in with SSO](docs/sso.md)
 - [Security](docs/security.md)
 

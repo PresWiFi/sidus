@@ -130,6 +130,8 @@ Each `SIDUS_*` variable can also be given under its old name, `HANGAR_*`. The `S
 | `SIDUS_SECURE_COOKIES` | `false` | Mark the login cookie HTTPS-only. |
 | `SIDUS_PUBLIC_URL` | browser address | The address people open Sidus at, used for the SSO redirect URI. |
 | `SIDUS_HOSTNAME` | system hostname | Name shown in the UI. |
+| `SIDUS_NOTIFY_RELAY` | empty (off) | Relay address for the phone app. See [phone.md](phone.md). |
+| `SIDUS_NOTIFY_FEEDS` | empty | Commands Sidus polls for phone notifications, `name=command;…`. |
 
 ## Limits
 

@@ -29,6 +29,8 @@ services:
       SIDUS_MAX_UPLOAD_MB: ${SIDUS_MAX_UPLOAD_MB:-${HANGAR_MAX_UPLOAD_MB:-512}}
       SIDUS_PUBLIC_URL: ${SIDUS_PUBLIC_URL:-${HANGAR_PUBLIC_URL:-}}
       SIDUS_PLUGINS: ${SIDUS_PLUGINS:-${HANGAR_PLUGINS:-}}
+      SIDUS_NOTIFY_RELAY: ${SIDUS_NOTIFY_RELAY:-}
+      SIDUS_NOTIFY_FEEDS: ${SIDUS_NOTIFY_FEEDS:-}
       TZ: ${TZ:-UTC}
     volumes:
       # Your projects, mounted at the SAME path as on the host. Claude Code files sessions by
