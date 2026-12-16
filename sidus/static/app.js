@@ -2185,7 +2185,7 @@ function renderSideNav() {
   const a = state.overview?.agents;
   const alert = a ? a.attention + a.failing : 0;
   const links = [{ href: "#/agents", label: "Agents", badge: alert, badgeTip: a ? agentsBadgeTip(a) : "" },
-    { href: "#/scheduled", label: "Scheduled tasks" }];
+    { href: "#/scheduled", label: "Scheduled tasks" }, { href: "#/phone", label: "Phone" }];
   nav.hidden = false;
   nav.innerHTML = links.map((l) => {
     const active = location.hash === l.href || location.hash.startsWith(l.href + "/");

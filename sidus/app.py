@@ -17,6 +17,8 @@ from . import __version__, auth, files, oidc, store, tmux
 from .providers.api import router as providers_router
 from .schedule_api import router as schedules_router
 from .agents import api as agents
+from .notify.api import router as notify_router
+from .notify.service import notifier
 from . import schedules
 from .config import settings
 from .codex_sessions import codex_index
@@ -43,6 +45,7 @@ async def lifespan(app: FastAPI):
         started = await asyncio.to_thread(tmux.restore, _resumable)
         if started:
             print(f"Restored {len(started)} session(s)", flush=True)
+    notifier.start()
     tracker = asyncio.create_task(_track_open_sessions())  # keep a reference so it is not garbage-collected
     scheduler = asyncio.create_task(_run_schedules())
     print(f"Sidus {__version__} on http://{settings.host}:{settings.port}", flush=True)
@@ -51,14 +54,17 @@ async def lifespan(app: FastAPI):
     yield
     tracker.cancel()
     scheduler.cancel()
+    notifier.shutdown()
 
 
 async def _track_open_sessions() -> None:
-    """Keep the list of open sessions current even when no browser is polling, so restore works."""
+    """Keep the list of open sessions current even when no browser is polling, so restore works. The phone app
+    hears from the same pass when a session is waiting for you."""
     while True:
         await asyncio.sleep(15)
         try:
-            await asyncio.to_thread(tmux.list_sessions)
+            live = await asyncio.to_thread(tmux.list_sessions)
+            await asyncio.to_thread(notifier.sessions_tick, live)
         except Exception:
             pass
 
@@ -87,6 +93,7 @@ app = FastAPI(title="Sidus", version=__version__, lifespan=lifespan, docs_url=No
 app.include_router(providers_router)
 app.include_router(schedules_router)
 app.include_router(agents.router)
+app.include_router(notify_router)
 
 
 def _authed(request_or_ws) -> bool:
