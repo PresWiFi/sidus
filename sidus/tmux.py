@@ -11,6 +11,7 @@ import json
 import os
 import re
 import shlex
+import shutil
 import subprocess
 import uuid
 from pathlib import Path
@@ -106,6 +107,10 @@ def list_sessions(with_live: bool = True) -> list[dict]:
             if parts[1].isdigit():
                 _codex_live(s, int(parts[1]))
             continue
+        if s["agent"] == "opencode":
+            if parts[1].isdigit():
+                _opencode_live(s, int(parts[1]))
+            continue
         info = _find_claude(int(parts[1]), live) if parts[1].isdigit() else None
         if info:
             # The running process is the source of truth: /clear or /resume inside Claude changes the ID.
@@ -123,6 +128,22 @@ def _launch(raw: str) -> dict:
     except ValueError:
         return {}
     return v if isinstance(v, dict) else {}
+
+
+def _opencode_live(s: dict, pane_pid: int) -> None:
+    """OpenCode doesn't say whether it's working, so a running OpenCode process counts as working."""
+    try:
+        proc = psutil.Process(pane_pid)
+        procs = [proc] + proc.children(recursive=True)
+    except psutil.Error:
+        return
+    for p in procs:
+        try:
+            if "opencode" in p.name() or any("opencode" in a for a in p.cmdline()[:2]):
+                s["claude"] = {"status": "busy", "name": None, "pid": p.pid}
+                return
+        except psutil.Error:
+            continue
 
 
 def _codex_live(s: dict, pane_pid: int) -> None:
@@ -222,6 +243,15 @@ CODEX_MODES = {
 }
 
 
+def opencode_command(args: list[str]) -> str:
+    exe = shutil.which(settings.opencode_cmd) or settings.opencode_cmd
+    if not shutil.which(exe):
+        raise TmuxError("OpenCode isn't installed (npm install -g opencode-ai, or set SIDUS_OPENCODE_CMD).")
+    cmd = " ".join(shlex.quote(a) for a in [exe, *args])
+    note = "OpenCode exited. This is a shell in the same folder. Type exit to close the session."
+    return f"{cmd}; printf '\\n\\033[2m%s\\033[0m\\n' {shlex.quote(note)}; exec \"${{SHELL:-/bin/bash}}\" -l"
+
+
 def codex_command(args: list[str]) -> str:
     from .providers import codex
     exe = codex.binary()
@@ -235,16 +265,20 @@ def codex_command(args: list[str]) -> str:
 def new_session(cwd: str, *, label: str = "", resume: str | None = None, fork: bool = False,
                 model: str = "", permission_mode: str = "", shell_only: bool = False, prompt: str = "",
                 agent: str = "claude", codex_mode: str = "ask", ollama: dict | None = None,
-                name: str | None = None, task: str | None = None, unattended: bool = False) -> dict:
+                name: str | None = None, task: str | None = None, unattended: bool = False,
+                extra_args: list[str] | None = None, extra_env: dict | None = None) -> dict:
     """Start Claude, Codex, or a plain shell in a new tmux session. `prompt` is sent as the opening message.
     `ollama` is {"server": id, "url": base url, "model": name, "kind": "ollama" | "llamacpp", "api_key": ""}
     to run the agent on a local model server's model.
     `name` gives the tmux session a fixed name, `task` marks it as a scheduled task's session, and `unattended`
-    skips Claude Code's bypass-permissions confirmation (scheduled tasks run with nobody watching)."""
+    skips Claude Code's bypass-permissions confirmation (scheduled tasks run with nobody watching).
+    `extra_args` go on the agent's command line, `extra_env` into its environment (PM tasks use both).
+    agent="opencode" runs OpenCode with `model` as provider/model and its config in extra_env OPENCODE_CONFIG;
+    it can't be resumed."""
     cwd = os.path.realpath(os.path.expanduser(cwd))
     if not os.path.isdir(cwd):
         raise TmuxError(f"Folder not found: {cwd}")
-    if agent not in ("claude", "codex"):
+    if agent not in ("claude", "codex", "opencode"):
         raise TmuxError(f"Unknown agent: {agent}")
     if codex_mode not in CODEX_MODES:
         raise TmuxError(f"Unknown Codex mode: {codex_mode}")
@@ -269,6 +303,16 @@ def new_session(cwd: str, *, label: str = "", resume: str | None = None, fork: b
     if shell_only:
         command = 'exec "${SHELL:-/bin/bash}" -l'
         launch = {}
+    elif agent == "opencode":
+        if resume:
+            raise TmuxError("OpenCode sessions can't be resumed from Sidus.")
+        if unattended:
+            # `opencode run` exits when the model stops, so Sidus can tell the task ended; the tab keeps its output.
+            args = ["run", "--dir", cwd, *(["-m", model] if model else []), *(extra_args or []),
+                    *(["--title", label] if label else []), *([prompt] if prompt else [])]
+        else:
+            args = [cwd, *(["-m", model] if model else []), *(extra_args or []), *(["--prompt", prompt] if prompt else [])]
+        command = opencode_command(args)
     elif agent == "codex":
         launch["codex_mode"] = codex_mode
         if label and not resume:
@@ -286,6 +330,7 @@ def new_session(cwd: str, *, label: str = "", resume: str | None = None, fork: b
             flags += ["-c", 'model_provider="ollama"']
         if model:
             flags += ["-m", model]
+        flags += extra_args or []
         if resume:
             args = ["fork" if fork else "resume", *flags, "--", resume] + ([prompt] if prompt else [])
             claude_id = "" if fork else resume
@@ -317,6 +362,7 @@ def new_session(cwd: str, *, label: str = "", resume: str | None = None, fork: b
             extra += ["--model", model]
         if permission_mode:
             extra += ["--permission-mode", permission_mode]
+        extra += extra_args or []
         if unattended and permission_mode == "bypassPermissions":
             # Otherwise Claude Code stops at a confirmation screen nobody is there to answer.
             extra += ["--settings", '{"skipDangerousModePermissionPrompt":true}']
@@ -324,6 +370,7 @@ def new_session(cwd: str, *, label: str = "", resume: str | None = None, fork: b
             extra += ["--", prompt]  # "--" so options that take several values can't swallow the prompt
         command = claude_command(extra)
 
+    env.update(extra_env or {})
     env_args = [a for k, v in env.items() for a in ("-e", f"{k}={v}")]
     run("new-session", "-d", "-s", name, "-c", cwd, "-x", "200", "-y", "50", *env_args, "bash", "-lc", command)
     target = f"={name}:"  # set-option takes a pane target; "=" means exact name match

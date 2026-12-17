@@ -18,6 +18,7 @@ from .providers.api import router as providers_router
 from .schedule_api import router as schedules_router
 from .agents import api as agents
 from .notify.api import router as notify_router
+from .pm.api import router as pm_router
 from .notify.service import notifier
 from . import schedules
 from .config import settings
@@ -48,12 +49,14 @@ async def lifespan(app: FastAPI):
     notifier.start()
     tracker = asyncio.create_task(_track_open_sessions())  # keep a reference so it is not garbage-collected
     scheduler = asyncio.create_task(_run_schedules())
+    pm_loop = asyncio.create_task(_run_pm())
     print(f"Sidus {__version__} on http://{settings.host}:{settings.port}", flush=True)
     for line in auth.startup_lines():
         print(line, flush=True)
     yield
     tracker.cancel()
     scheduler.cancel()
+    pm_loop.cancel()
     notifier.shutdown()
 
 
@@ -67,6 +70,17 @@ async def _track_open_sessions() -> None:
             await asyncio.to_thread(notifier.sessions_tick, live)
         except Exception:
             pass
+
+
+async def _run_pm() -> None:
+    """Moves the project manager's tasks along: approvals, starting tabs, posting results back."""
+    from .pm import api as pm_api
+    while True:
+        await asyncio.sleep(5)
+        try:
+            await asyncio.to_thread(pm_api.runner().tick)
+        except Exception as e:  # noqa: BLE001 - keep the loop alive
+            print(f"PM tasks: {e}", flush=True)
 
 
 async def _run_schedules() -> None:
@@ -94,6 +108,7 @@ app.include_router(providers_router)
 app.include_router(schedules_router)
 app.include_router(agents.router)
 app.include_router(notify_router)
+app.include_router(pm_router)
 
 
 def _authed(request_or_ws) -> bool:

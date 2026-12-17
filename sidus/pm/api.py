@@ -1,0 +1,367 @@
+"""/api/pm: agents (names, roles, models, soul files), tasks and the activity log.
+
+Starting tasks and posting results back to the PM is runner.py's job; these routes only record decisions."""
+from __future__ import annotations
+
+import asyncio
+import os
+import re
+import time
+from types import SimpleNamespace
+from pathlib import Path
+
+from fastapi import APIRouter, HTTPException
+from pydantic import BaseModel
+
+from ..config import env, settings
+from ..files import inside_workspace
+from ..store import kv_get
+from .. import tmux
+from . import db as pmdb
+from . import runner as pmrunner
+from . import souls
+
+router = APIRouter(prefix="/api/pm")
+_db: pmdb.DB | None = None
+USAGE_FRESH = 15 * 60  # older Claude usage than this counts as unknown
+
+
+def db() -> pmdb.DB:
+    global _db
+    if _db is None:
+        _db = pmdb.DB(settings.data_dir / "pm.db")
+    return _db
+
+
+_runner: pmrunner.Runner | None = None
+
+
+def _notify(title: str, body: str) -> None:
+    from ..notify.service import notifier
+    try:
+        notifier.add(title, body)
+    except Exception:  # noqa: BLE001 - a phone notification is optional
+        pass
+
+
+def runner() -> pmrunner.Runner:
+    global _runner
+    if _runner is None or _runner.d is not db():
+        _runner = pmrunner.Runner(db(), agents_dir(), settings.data_dir, claude_pct=claude_pct, notify=_notify)
+    return _runner
+
+
+def agents_dir() -> Path:
+    return Path(env("AGENTS_DIR") or os.path.join(settings.workspaces[0], "agents")).expanduser()
+
+
+def claude_pct() -> float | None:
+    """The Claude 5-hour window's utilization, or None if Sidus hasn't read it recently."""
+    u = kv_get("last_usage") or {}
+    try:
+        from datetime import datetime
+        age = time.time() - datetime.fromisoformat(u["fetched_at"]).timestamp()
+    except (KeyError, TypeError, ValueError):
+        return None
+    if age > USAGE_FRESH:
+        return None
+    return next((l["utilization"] for l in u.get("limits", []) if l.get("key") == "five_hour"), None)
+
+
+async def _run(fn, *args):
+    try:
+        return await asyncio.to_thread(fn, *args)
+    except KeyError:
+        raise HTTPException(404, "Not found")
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+
+
+def _agent_view(a: dict, pct: float | None) -> dict:
+    a = dict(a)
+    a["needs_approval"] = pmdb.needs_approval(a, pct) if not a["is_pm"] else False
+    a["soul_path"] = str(souls.path(agents_dir(), a["id"]))
+    return a
+
+
+# ---------- agents ----------
+
+class AgentIn(BaseModel):
+    id: str = ""
+    nick: str | None = None
+    role: str | None = None
+    color: str | None = None
+    runtime: str | None = None
+    provider: str | None = None
+    server: str | None = None
+    model: str | None = None
+    tier: str | None = None
+    strengths: str | None = None
+    limits: str | None = None
+    auto: str | None = None
+    auto_limit: int | None = None
+    enabled: bool | None = None
+
+
+def _fields(body: AgentIn) -> dict:
+    return {k: v for k, v in body.model_dump(exclude={"id"}).items() if v is not None}
+
+
+@router.get("/agents")
+async def list_agents():
+    pct = claude_pct()
+    return {"agents": [_agent_view(a, pct) for a in await _run(db().agents)], "claude_pct": pct,
+            "colors": pmdb.COLORS}
+
+
+@router.post("/agents")
+async def add_agent(body: AgentIn):
+    a = await _run(db().add_agent, body.id, _fields(body))
+    return _agent_view(a, claude_pct())
+
+
+@router.patch("/agents/{agent_id}")
+async def update_agent(agent_id: str, body: AgentIn):
+    a = await _run(db().update_agent, agent_id, _fields(body))
+    return _agent_view(a, claude_pct())
+
+
+@router.delete("/agents/{agent_id}")
+async def delete_agent(agent_id: str):
+    await _run(db().delete_agent, agent_id)
+    return {"ok": True}
+
+
+def _agent_or_404(agent_id: str) -> dict:
+    a = db().agent(agent_id)
+    if not a:
+        raise KeyError(agent_id)
+    return a
+
+
+class SoulIn(BaseModel):
+    text: str
+
+
+@router.get("/agents/{agent_id}/soul")
+async def get_soul(agent_id: str):
+    a = await _run(_agent_or_404, agent_id)
+    return await _run(souls.read, agents_dir(), a)
+
+
+@router.put("/agents/{agent_id}/soul")
+async def put_soul(agent_id: str, body: SoulIn):
+    a = await _run(_agent_or_404, agent_id)
+    return await _run(souls.write, agents_dir(), a, body.text)
+
+
+@router.delete("/agents/{agent_id}/soul")
+async def reset_soul(agent_id: str):
+    a = await _run(_agent_or_404, agent_id)
+    return await _run(souls.reset, agents_dir(), a)
+
+
+# ---------- tasks ----------
+
+class TaskIn(BaseModel):
+    title: str
+    brief: str
+    agent: str
+    cwd: str
+    after: list[int] = []
+
+
+def create_task(title: str, brief: str, agent: str, cwd: str, after: list[int]) -> dict:
+    cwd = os.path.realpath(os.path.expanduser(cwd or ""))
+    if not os.path.isdir(cwd):
+        raise ValueError(f"Folder not found: {cwd}")
+    if not inside_workspace(cwd):
+        raise ValueError("The folder must be inside a workspace.")
+    return db().create_task(title, brief, agent, cwd, after)
+
+
+@router.get("/tasks")
+async def list_tasks(status: str = "", limit: int = 200):
+    return {"tasks": await _run(db().tasks, status or None, max(1, min(limit, 1000)))}
+
+
+@router.post("/tasks")
+async def add_task(body: TaskIn):
+    return await _run(create_task, body.title, body.brief, body.agent, body.cwd, body.after)
+
+
+@router.get("/tasks/{task_id}")
+async def get_task(task_id: int):
+    t = await _run(db().task, task_id)
+    if not t:
+        raise HTTPException(404, "No such task")
+    return t
+
+
+def approve(task_id: int, agent: str = "") -> dict:
+    d = db()
+    t = d.task(task_id)
+    if not t:
+        raise KeyError(task_id)
+    if t["status"] != "needs_ok":
+        raise ValueError("This task isn't waiting for approval.")
+    fields: dict = {"approved": time.time(), "status": "queued"}
+    if agent and agent != t["agent"]:
+        a = d.agent(agent)
+        if not a or a["is_pm"] or not a["enabled"]:
+            raise ValueError(f"No worker called {agent}.")
+        fields["agent"] = agent
+    t = d.set_task(task_id, **fields)
+    who = d.agent(t["agent"])
+    d.log("approval", f"You approved #{task_id} for {who['nick'] if who else t['agent']}", task=task_id, agent=t["agent"])
+    return t
+
+
+def cancel(task_id: int) -> dict:
+    d = db()
+    t = d.task(task_id)
+    if not t:
+        raise KeyError(task_id)
+    if t["status"] not in pmdb.OPEN:
+        raise ValueError("This task has already ended.")
+    t = d.set_task(task_id, status="cancelled", finished=time.time())
+    d.log("task", f"#{task_id} cancelled", task=task_id, agent=t["agent"])
+    return t
+
+
+class ApproveIn(BaseModel):
+    agent: str = ""
+
+
+@router.post("/tasks/{task_id}/approve")
+async def approve_task(task_id: int, body: ApproveIn):
+    return await _run(approve, task_id, body.agent)
+
+
+@router.post("/tasks/{task_id}/cancel")
+async def cancel_task(task_id: int):
+    return await _run(cancel, task_id)
+
+
+# ---------- activity ----------
+
+@router.get("/activity")
+async def activity(limit: int = 100, before: int = 0):
+    return {"events": await _run(db().events, max(1, min(limit, 500)), before or None)}
+
+
+# ---------- the PM's own tab ----------
+
+def pm_state() -> dict:
+    live = next((x for x in tmux.list_sessions() if x["name"] == pmrunner.PM_SESSION), None)
+    pm = db().pm()
+    return {"agent": pm, "session": live["name"] if live else None,
+            "status": ((live or {}).get("claude") or {}).get("status") if live else None,
+            "needs_ok": len(db().tasks("needs_ok")), "open": len(db().tasks("open"))}
+
+
+REPORT_RE = re.compile(r'^\[Sidus\] Task #(\d+) ')
+TASK_RE = re.compile(r'"task"\s*:\s*(\d+)')
+
+
+def _transcript_path(claude_id: str) -> Path | None:
+    root = settings.claude_dir / "projects"
+    return next(iter(root.glob(f"*/{claude_id}.jsonl")), None) if claude_id else None
+
+
+def chat_items(claude_id: str | None, limit: int = 600) -> list[dict]:
+    """The PM's conversation as display items. Handoffs (delegate calls) and Sidus's task reports get their own
+    roles so the page can show them as cards."""
+    from ..sessions import transcript
+    path = _transcript_path(claude_id or "")
+    if not path:
+        return []
+    items = transcript(SimpleNamespace(path=path), limit)
+    for it in items:
+        if it["role"] == "tool" and (it.get("name") or "").endswith("__delegate"):
+            m = TASK_RE.search(it.get("result") or "")
+            if m:
+                it["role"], it["task"] = "handoff", int(m.group(1))
+        elif it["role"] == "user":
+            m = REPORT_RE.match(it.get("text") or "")
+            if m:
+                it["role"], it["task"] = "report", int(m.group(1))
+    return items
+
+
+def pm_chat() -> dict:
+    live = next((x for x in tmux.list_sessions() if x["name"] == pmrunner.PM_SESSION), None)
+    status = ((live or {}).get("claude") or {}).get("status") if live else None
+    items = chat_items((live or {}).get("claude_id"))
+    ids = {it["task"] for it in items if it.get("task")}
+    tasks = {t["id"]: {k: t[k] for k in ("id", "title", "agent", "status", "session", "result")}
+             for t in (db().task(i) for i in ids) if t}
+    question = None
+    if status == "waiting" or (live and not status):
+        try:
+            question = tmux.capture(pmrunner.PM_SESSION, 30)
+        except tmux.TmuxError:
+            pass
+    return {"session": live["name"] if live else None, "status": status, "items": items, "tasks": tasks,
+            "pm": db().pm(),
+            "cwd": settings.workspaces[0],
+            "agents": {a["id"]: {k: a[k] for k in ("nick", "role", "color")} for a in db().agents()},
+            "question": question}
+
+
+def open_pm() -> dict:
+    """Start the PM's tab if it isn't running."""
+    if not any(x["name"] == pmrunner.PM_SESSION for x in tmux.list_sessions(with_live=False)):
+        tmux.new_session(settings.workspaces[0], **pmrunner.pm_session_kwargs(db(), agents_dir()))
+        db().log("chat", f"{db().pm()['nick']}'s chat started")
+    return pm_state()
+
+
+@router.get("/state")
+async def state():
+    return await _run(pm_state)
+
+
+@router.get("/chat")
+async def chat():
+    return await _run(pm_chat)
+
+
+class SendIn(BaseModel):
+    text: str = ""
+    key: str = ""
+
+
+@router.post("/send")
+async def send(body: SendIn):
+    """Type a message into the PM's chat, or press one key (to answer a question or interrupt)."""
+    try:
+        if body.key:
+            await _run(tmux.send_key, pmrunner.PM_SESSION, body.key)
+        elif body.text.strip():
+            await _run(tmux.send_text, pmrunner.PM_SESSION, body.text.strip()[:100_000])
+        else:
+            raise HTTPException(400, "Nothing to send")
+    except tmux.TmuxError as e:
+        raise HTTPException(400, str(e))
+    return {"ok": True}
+
+
+def uploads_dir() -> str:
+    """Today's folder for files attached in the PM chat: <first workspace>/.sidus/uploads/YYYY-MM-DD."""
+    d = Path(settings.workspaces[0]) / ".sidus" / "uploads" / time.strftime("%Y-%m-%d")
+    d.mkdir(parents=True, exist_ok=True)
+    return str(d)
+
+
+@router.post("/uploads")
+async def uploads():
+    return {"dir": await _run(uploads_dir), "cwd": settings.workspaces[0]}
+
+
+@router.post("/session")
+async def start_pm():
+    try:
+        return await _run(open_pm)
+    except tmux.TmuxError as e:
+        raise HTTPException(400, str(e))

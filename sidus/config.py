@@ -43,6 +43,7 @@ class Settings:
     # Folders new sessions may start in. The first one is the default.
     workspaces: list[str] = field(default_factory=list)
     password: str = ""
+    opencode_cmd: str = "opencode"   # OpenCode CLI, for PM workers on OpenRouter or local models
     tmux_socket: str = ""             # empty = tmux's default socket
     claude_cmd: str = "claude"
     gh_cmd: str = "gh"                # GitHub CLI, for linking GitHub and cloning repos
@@ -66,6 +67,7 @@ class Settings:
         s.codex_home = Path(e.get("CODEX_HOME") or s.codex_home).expanduser()
         s.workspaces = _list(env("WORKSPACES", "")) or [str(Path.home())]
         s.password = env("PASSWORD", "")
+        s.opencode_cmd = env("OPENCODE_CMD", "") or s.opencode_cmd
         s.tmux_socket = env("TMUX_SOCKET", "")
         s.claude_cmd = env("CLAUDE_CMD", s.claude_cmd)
         s.gh_cmd = env("GH_CMD", s.gh_cmd)
