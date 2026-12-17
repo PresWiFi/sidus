@@ -113,10 +113,11 @@ def report_text(t: dict, a: dict | None) -> str:
 
 class Runner:
     def __init__(self, d: pmdb.DB, base: Path, data_dir: Path, *, claude_pct=lambda: None, notify=None,
-                 new_session=tmux.new_session, list_sessions=tmux.list_sessions, send_text=tmux.send_text):
+                 new_session=tmux.new_session, list_sessions=tmux.list_sessions, send_text=tmux.send_text,
+                 capture=tmux.capture):
         self.d, self.base, self.data_dir = d, base, data_dir
         self.claude_pct, self.notify = claude_pct, notify or (lambda title, body: None)
-        self.new_session, self.list_sessions, self.send_text = new_session, list_sessions, send_text
+        self.new_session, self.list_sessions, self.send_text, self.capture = new_session, list_sessions, send_text, capture
 
     def tick(self, now: float | None = None) -> None:
         now = now or time.time()
@@ -171,11 +172,29 @@ class Runner:
     def _watch_running(self, live: dict, now: float) -> None:
         d = self.d
         for t in d.tasks("running"):
-            if t["session"] in live or now - (t["started"] or now) < STARTUP_GRACE:
+            if t["session"] in live:
+                s = live[t["session"]]
+                if not (s.get("claude") or {}).get("status") and now - (t["started"] or now) > 20:
+                    self._check_stuck(t)
+                continue
+            if now - (t["started"] or now) < STARTUP_GRACE:
                 continue
             d.set_task(t["id"], status="failed", finished=now,
                        result="The tab closed before the worker called finish().")
             d.log("task", f"#{t['id']} failed: its tab closed", task=t["id"], agent=t["agent"])
+
+    def _check_stuck(self, t: dict) -> None:
+        """A worker tab with no live agent may be stuck on Claude Code's folder trust question."""
+        try:
+            screen = self.capture(t["session"], 40)
+        except tmux.TmuxError:
+            return
+        if "trust this folder" in screen or "Is this a project you created" in screen:
+            self.d.set_task(t["id"], status="needs_you",
+                            result=f"Claude Code is asking whether to trust {t['cwd']}. Open the tab and answer; "
+                                   "then set the task running again by telling the project manager.")
+            self.d.log("task", f"#{t['id']} is waiting on the folder trust question", task=t["id"], agent=t["agent"])
+            self.notify("A task is waiting on you", f"#{t['id']} {t['title']}: folder trust question")
 
     def _report(self, live: dict) -> None:
         d = self.d

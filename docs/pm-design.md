@@ -97,6 +97,18 @@ Themes: Dark, Light, System, plus one or two more if they're cheap to do. Colour
 3. **ZOMBIE runs both Ollama and llama.cpp** (Blake, 2026-12-17): two local workers.
 4. **OpenRouter key.** The existing key is shared by Ticklight, Pitstop, CardShop and Startup Lab. Sidus should get its own key with a monthly spend limit set on OpenRouter, so costs per key are clear and a runaway worker can't drain the others. Blake creates it (agreed 2026-12-17) and puts it in `sidus.env`.
 
+## Stage 1 results (2026-12-17)
+
+Task: add a method, a CLI subcommand and tests to a small Python project; a hidden checker runs 6 checks. Models on ZOMBIE's Ollama (RTX 4070 Ti, 12 GB), with 32k-context copies (`qwen3.5:9b-32k`, `gemma4:12b-32k`; Ollama's default here is 16k).
+
+| Runtime | qwen3.5 9B | gemma4 12B |
+|---|---|---|
+| Claude Code | fail: its system prompt fills 32k, autocompact loops, no edits | fail, same |
+| OpenCode 1.19.6 | **pass, 110 s** | 4/6 checks, 158 s |
+| Codex 0.162.1 | **pass, 82 s** | fail: tool calls come out as text |
+
+Decision: local workers default to OpenCode (it also speaks OpenRouter directly); Codex works too and is a per-agent choice. Claude Code stays for Claude models only. Use qwen3.5, not gemma4, for tool work. OpenRouter models not tested yet (key pending).
+
 ## Stages
 
 Each stage ships on its own and is usable before the next.

@@ -117,3 +117,14 @@ def test_pm_session_kwargs(env):
     kw = pmrunner.pm_session_kwargs(d, r.base)
     assert kw["name"] == "pm" and kw["model"] == "sonnet"
     assert json.loads(kw["extra_args"][1])["mcpServers"]["sidus"]["args"][-1] == "pm"
+
+
+def test_trust_prompt_marks_task_blocked(env):
+    d, r, fake, pct, notes = env
+    r.capture = lambda name, lines: "Quick safety check: Is this a project you created or one you trust?\n ❯ No, exit"
+    t = d.create_task("A", "a", "principal-engineer", str(WORKSPACE))
+    r.tick()
+    fake.live[f"task-{t['id']}"]["claude"] = None
+    r.tick(now=d.task(t["id"])["started"] + 30)
+    assert d.task(t["id"])["status"] == "needs_you" and "trust" in d.task(t["id"])["result"]
+    assert notes == ["A task is waiting on you"]

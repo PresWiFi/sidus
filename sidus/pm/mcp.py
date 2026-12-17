@@ -81,12 +81,12 @@ class Server:
         t = self.d.task(self.task_id or 0)
         if not t:
             raise ValueError("Sidus has no task for this session.")
-        if t["status"] != "running":
+        if t["status"] not in ("running", "needs_you"):
             raise ValueError(f"Task #{t['id']} is already {t['status']}.")
         new = {"done": "done", "failed": "failed", "blocked": "needs_you"}.get(status)
         if not new:
             raise ValueError("status must be done, failed or blocked")
-        self.d.set_task(t["id"], status=new, result=summary.strip()[:8000],
+        self.d.set_task(t["id"], status=new, result=summary.strip()[:8000], reported=None,
                         finished=time.time() if new != "needs_you" else None)
         who = self.d.agent(t["agent"])
         self.d.log("task", f"#{t['id']} {new.replace('_', ' ')} by {who['nick'] if who else t['agent']}",
