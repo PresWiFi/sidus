@@ -87,3 +87,21 @@ def test_uploads_folder(client):
     assert Path(r["dir"]).is_dir() and "/.sidus/uploads/" in r["dir"] and r["dir"].startswith(r["cwd"])
     up = client.post("/api/files/upload", params={"dir": r["dir"], "name": "shot.png"}, content=b"\x89PNG")
     assert up.status_code == 200 and up.json()["path"].endswith("shot.png")
+
+
+def test_chat_history_and_new_chat(client, tmp_path):
+    d = pmapi.db()
+    note = tmp_path / "note.md"
+    note.write_text("## Open\n- nothing\n")
+    d.chat_seen("aaaa1111", 100)
+    d.end_chat("aaaa1111", 200, str(note), "Fix the thing")
+    d.chat_seen("bbbb2222", 300)
+    chats = client.get("/api/pm/chats").json()["chats"]
+    assert [c["claude_id"] for c in chats] == ["bbbb2222", "aaaa1111"]
+    one = client.get("/api/pm/chats/aaaa1111").json()
+    assert one["note"].startswith("## Open") and one["chat"]["title"] == "Fix the thing"
+    assert client.get("/api/pm/chats/nope!").status_code == 404
+    assert client.get("/api/pm/chats/cccc3333").status_code == 404
+    assert client.post("/api/pm/new-chat").json()["ok"] and d.get_meta("rotate_now")
+    d.set_meta("rotation", {"path": "x"})
+    assert client.post("/api/pm/new-chat").status_code == 409

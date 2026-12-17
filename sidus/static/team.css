@@ -141,3 +141,17 @@
 .pc-thumb img { display: block; max-width: 240px; max-height: 180px; border-radius: 12px; border: 1px solid var(--border); }
 .pc-file { padding: 6px 12px; border: 1px solid var(--border); border-radius: 10px; background: var(--surface); font-size: 13px; }
 .main.pc-drop .pc-box, .pc-drop .pc-box { border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft); }
+.pc-cont { text-align: center; font-size: 12px; }
+.pc-note { border: 1px solid var(--border); border-radius: 12px; padding: 10px 14px; background: var(--surface); }
+.pc-note summary { cursor: pointer; font-weight: 600; display: flex; gap: 8px; flex-wrap: wrap; align-items: baseline; }
+.pc-note summary .muted { font-weight: 400; font-size: 12px; }
+.pc-note .pc-md { margin-top: 8px; }
+.pc-day { font-size: 13px; color: var(--text-3); margin: 14px 0 0; font-weight: 600; }
+.pc-hist { display: grid; gap: 2px; padding: 10px 14px; border: 1px solid var(--border); border-radius: 10px;
+  background: var(--surface); color: inherit; text-decoration: none; }
+.pc-hist:hover { border-color: var(--accent); }
+.pc-hist-t { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.pc-hist .muted { font-size: 12px; }
+#pc-hist { gap: 8px; }
+.pc-note .pc-md h1, .pc-note .pc-md h2, .pc-note .pc-md h3 { font-size: 15px; margin: 14px 0 6px; }
+.pc-note .pc-md table { font-size: 13px; }

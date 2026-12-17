@@ -69,6 +69,14 @@ CREATE TABLE IF NOT EXISTS events (
     text TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS events_ts ON events (ts);
+CREATE TABLE IF NOT EXISTS chats (                -- the PM's conversations, one per day or per "New chat"
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    claude_id TEXT NOT NULL UNIQUE,           -- Claude Code session id; its transcript is the conversation
+    started REAL NOT NULL,                    -- first seen by Sidus
+    ended REAL,
+    title TEXT,                               -- the first thing the owner asked
+    note TEXT                                 -- handoff note written when it ended
+);
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT);   -- e.g. claude_pct, kept fresh by the runner
 """
 
@@ -229,6 +237,23 @@ class DB:
     def get_meta(self, key: str, default=None):
         r = self.q("SELECT value FROM meta WHERE key=?", (key,))
         return json.loads(r[0]["value"]) if r else default
+
+    # ---------- PM chats ----------
+    def chat_seen(self, claude_id: str, now: float | None = None) -> dict:
+        self.x("INSERT OR IGNORE INTO chats (claude_id, started) VALUES (?, ?)", (claude_id, now or time.time()))
+        return self.chat(claude_id)
+
+    def chat(self, claude_id: str) -> dict | None:
+        r = self.q("SELECT * FROM chats WHERE claude_id=?", (claude_id,))
+        return r[0] if r else None
+
+    def end_chat(self, claude_id: str, ended: float, note: str | None, title: str | None) -> None:
+        self.chat_seen(claude_id, ended)
+        self.x("UPDATE chats SET ended=?, note=?, title=COALESCE(?, title) WHERE claude_id=?",
+               (ended, note, title, claude_id))
+
+    def chats(self, limit: int = 200) -> list[dict]:
+        return self.q("SELECT * FROM chats ORDER BY started DESC LIMIT ?", (limit,))
 
     # ---------- activity ----------
     def log(self, kind: str, text: str, task: int | None = None, agent: str | None = None) -> None:
