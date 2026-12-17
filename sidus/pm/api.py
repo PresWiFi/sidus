@@ -5,7 +5,9 @@ from __future__ import annotations
 
 import asyncio
 import os
+import re
 import time
+from types import SimpleNamespace
 from pathlib import Path
 
 from fastapi import APIRouter, HTTPException
@@ -258,6 +260,54 @@ def pm_state() -> dict:
             "needs_ok": len(db().tasks("needs_ok")), "open": len(db().tasks("open"))}
 
 
+REPORT_RE = re.compile(r'^\[Sidus\] Task #(\d+) ')
+TASK_RE = re.compile(r'"task"\s*:\s*(\d+)')
+
+
+def _transcript_path(claude_id: str) -> Path | None:
+    root = settings.claude_dir / "projects"
+    return next(iter(root.glob(f"*/{claude_id}.jsonl")), None) if claude_id else None
+
+
+def chat_items(claude_id: str | None, limit: int = 600) -> list[dict]:
+    """The PM's conversation as display items. Handoffs (delegate calls) and Sidus's task reports get their own
+    roles so the page can show them as cards."""
+    from ..sessions import transcript
+    path = _transcript_path(claude_id or "")
+    if not path:
+        return []
+    items = transcript(SimpleNamespace(path=path), limit)
+    for it in items:
+        if it["role"] == "tool" and (it.get("name") or "").endswith("__delegate"):
+            m = TASK_RE.search(it.get("result") or "")
+            if m:
+                it["role"], it["task"] = "handoff", int(m.group(1))
+        elif it["role"] == "user":
+            m = REPORT_RE.match(it.get("text") or "")
+            if m:
+                it["role"], it["task"] = "report", int(m.group(1))
+    return items
+
+
+def pm_chat() -> dict:
+    live = next((x for x in tmux.list_sessions() if x["name"] == pmrunner.PM_SESSION), None)
+    status = ((live or {}).get("claude") or {}).get("status") if live else None
+    items = chat_items((live or {}).get("claude_id"))
+    ids = {it["task"] for it in items if it.get("task")}
+    tasks = {t["id"]: {k: t[k] for k in ("id", "title", "agent", "status", "session", "result")}
+             for t in (db().task(i) for i in ids) if t}
+    question = None
+    if status == "waiting" or (live and not status):
+        try:
+            question = tmux.capture(pmrunner.PM_SESSION, 30)
+        except tmux.TmuxError:
+            pass
+    return {"session": live["name"] if live else None, "status": status, "items": items, "tasks": tasks,
+            "pm": db().pm(),
+            "agents": {a["id"]: {k: a[k] for k in ("nick", "role", "color")} for a in db().agents()},
+            "question": question}
+
+
 def open_pm() -> dict:
     """Start the PM's tab if it isn't running."""
     if not any(x["name"] == pmrunner.PM_SESSION for x in tmux.list_sessions(with_live=False)):
@@ -269,6 +319,31 @@ def open_pm() -> dict:
 @router.get("/state")
 async def state():
     return await _run(pm_state)
+
+
+@router.get("/chat")
+async def chat():
+    return await _run(pm_chat)
+
+
+class SendIn(BaseModel):
+    text: str = ""
+    key: str = ""
+
+
+@router.post("/send")
+async def send(body: SendIn):
+    """Type a message into the PM's chat, or press one key (to answer a question or interrupt)."""
+    try:
+        if body.key:
+            await _run(tmux.send_key, pmrunner.PM_SESSION, body.key)
+        elif body.text.strip():
+            await _run(tmux.send_text, pmrunner.PM_SESSION, body.text.strip()[:100_000])
+        else:
+            raise HTTPException(400, "Nothing to send")
+    except tmux.TmuxError as e:
+        raise HTTPException(400, str(e))
+    return {"ok": True}
 
 
 @router.post("/session")

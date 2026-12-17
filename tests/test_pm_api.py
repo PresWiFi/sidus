@@ -53,3 +53,29 @@ def test_claude_pct_freshness(monkeypatch):
     assert pmapi.claude_pct() == 22.0
     u["fetched_at"] = (now - timedelta(hours=1)).isoformat()
     assert pmapi.claude_pct() is None
+
+
+def test_chat_marks_handoffs_and_reports(client, tmp_path, monkeypatch):
+    import json
+    from sidus.config import settings
+    monkeypatch.setattr(settings, "claude_dir", tmp_path / "cl")
+    proj = tmp_path / "cl" / "projects" / "-ws"
+    proj.mkdir(parents=True)
+    t = pmapi.db().create_task("Restock", "b", "reviewer", str(WORKSPACE))
+    lines = [
+        {"type": "user", "message": {"role": "user", "content": "Add restock"}, "timestamp": "2026-12-17T10:00:00Z"},
+        {"type": "assistant", "message": {"id": "m1", "role": "assistant", "content": [
+            {"type": "text", "text": "Handing it to Rigel."},
+            {"type": "tool_use", "id": "tu1", "name": "mcp__sidus__delegate", "input": {"title": "Restock", "worker": "local-coder"}}]}},
+        {"type": "user", "message": {"role": "user", "content": [
+            {"type": "tool_result", "tool_use_id": "tu1", "content": json.dumps({"task": t["id"], "status": "handed off"})}]}},
+        {"type": "user", "message": {"role": "user", "content": f'[Sidus] Task #{t["id"]} "Restock" is done (Rigel). Summary: ok'}},
+    ]
+    (proj / "abc.jsonl").write_text("\n".join(json.dumps(x) for x in lines) + "\n")
+    items = pmapi.chat_items("abc")
+    assert [i["role"] for i in items] == ["user", "assistant", "handoff", "report"]
+    assert items[2]["task"] == items[3]["task"] == t["id"]
+    assert pmapi.chat_items("missing") == [] and pmapi.chat_items(None) == []
+    monkeypatch.setattr(pmapi.tmux, "send_text", lambda *a, **k: (_ for _ in ()).throw(pmapi.tmux.TmuxError("no pm")))
+    assert client.post("/api/pm/send", json={"text": "hi"}).status_code == 400
+    assert client.post("/api/pm/send", json={"text": "  "}).status_code == 400

@@ -28,18 +28,6 @@
   setInterval(pollState, 15000);
   setTimeout(pollState, 500);
 
-  /* ---------------- #/pm: open the PM's chat ---------------- */
-  async function openPm() {
-    setMain(`${topbar("Project manager")}<div class="scroll"><div class="page"><p class="muted">Opening the project manager's chat…</p></div></div>`);
-    try {
-      const s = await api("/api/pm/session", { method: "POST" });
-      location.replace(`#/t/${encodeURIComponent(s.session)}`);
-    } catch (e) {
-      setMain(`${topbar("Project manager")}<div class="scroll"><div class="page"><p>${esc(e.message)}</p></div></div>`);
-    }
-    return { dispose() {} };
-  }
-
   /* ---------------- #/team ---------------- */
   function teamView() {
     setMain(`${topbar("Team")}<div class="scroll"><div class="page tm-page" id="tm"><p class="muted">Loading…</p></div></div>`);
@@ -225,7 +213,6 @@
     return { dispose() { disposed = true; clearInterval(timer); } };
   }
 
-  window.sidus.registerRoute(/^#\/pm\/?$/, () => openPm());
   window.sidus.registerRoute(/^#\/team\/?$/, () => teamView());
   window.sidus.registerRoute(/^#\/team\/([a-z0-9-]+)$/, (m) => agentView(m[1]));
   window.sidus.registerRoute(/^#\/tasks\/?$/, () => tasksView());
