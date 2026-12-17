@@ -2,7 +2,7 @@
    transcript of the PM's tab, with handoffs and task reports marked) and types into the tab with /api/pm/send.
    The terminal is still at #/t/pm. */
 (() => {
-  const { api, esc, toast, setMain, fileLinks, state } = window.sidus;
+  const { api, esc, toast, setMain, fileLinks, uploadFile, viewHref, state } = window.sidus;
 
   const STATUS = { waiting: "Waiting", needs_ok: "Needs your OK", queued: "Starting", running: "Running",
     needs_you: "Blocked", done: "Done", failed: "Failed", cancelled: "Cancelled" };
@@ -11,6 +11,22 @@
   const time = (ts) => (ts ? new Date(ts).toLocaleTimeString(undefined, { hour: "numeric", minute: "2-digit" }) : "");
   const chip = (s) => `<span class="tm-chip tm-${esc(s)}">${esc(STATUS[s] || s)}</span>`;
   // Claude Code's numbered choices ("❯ 1. Yes", "  2. No") on the waiting screen.
+  const IMG = /\.(png|jpe?g|gif|webp|bmp|svg)$/i;
+  const fileUrl = (path) => `/api/files/view?${new URLSearchParams({ path })}`;
+  // @-mentions of files attached from this page (they live in .sidus/uploads). Returns [text without them, files].
+  const MENTION = /(?:^|\s)@(?:"([^"]*\.sidus\/uploads\/[^"]+)"|(\S*\.sidus\/uploads\/\S+))/g;
+  function splitAttachments(text, cwd) {
+    const files = [];
+    const rest = (text || "").replace(MENTION, (_, q, p) => {
+      const rel = q || p;
+      files.push(rel.startsWith("/") ? rel : `${(cwd || "").replace(/\/$/, "")}/${rel}`);
+      return "";
+    }).trim();
+    return [rest, files];
+  }
+  const attachHtml = (files) => files.length ? `<div class="pc-files">${files.map((f) => IMG.test(f)
+    ? `<a href="${esc(viewHref(f))}" class="pc-thumb"><img src="${esc(fileUrl(f))}" alt="${esc(f.split("/").pop())}" loading="lazy"></a>`
+    : `<a href="${esc(viewHref(f))}" class="pc-file">📄 ${esc(f.split("/").pop())}</a>`).join("")}</div>` : "";
   const choices = (screen) => [...(screen || "").matchAll(/^\s*(?:❯\s*)?([1-9])\.\s+(.+?)\s*$/gm)].map((m) => ({ key: m[1], label: m[2] }));
 
   function chatView() {
@@ -21,8 +37,11 @@
       <div class="scroll" id="pc-scroll"><div class="pc-thread" id="pc-thread"><p class="muted pc-empty">Loading…</p></div></div>
       <form class="pc-composer" id="pc-form">
         <div class="pc-box">
+          <div class="pc-att" id="pc-att" hidden></div>
           <textarea id="pc-input" rows="1" placeholder="Message the project manager" autocomplete="off"></textarea>
           <div class="pc-actions">
+            <button type="button" class="icon-btn pc-clip" id="pc-clip" title="Attach files (or paste, or drop them here)" aria-label="Attach files">📎</button>
+            <input type="file" id="pc-file" multiple hidden>
             <span class="pc-hint muted">Enter to send · Shift+Enter for a new line</span>
             <button type="button" class="btn small" id="pc-stop" hidden title="Interrupt (Esc)">Stop</button>
             <button type="submit" class="btn small primary" id="pc-send" aria-label="Send">Send</button>
@@ -31,6 +50,8 @@
       </form>`);
 
     let disposed = false, timer = null, data = null, lastKey = "", pending = [];
+    let atts = [];                   // {id, name, file, url, path, state: "up"|"ok"|"err", pct}
+    let upDir = null, cwd = "";
     const open = new Set();          // tool groups and cards the user expanded, kept across refreshes
     const $ = (s) => document.querySelector(s);
     const input = $("#pc-input"), sc = $("#pc-scroll"), thread = $("#pc-thread");
@@ -66,7 +87,8 @@
         if (it.role === "tool") { run.push(it); continue; }
         flush();
         if (it.role === "user") {
-          html += `<div class="pc-msg pc-user"><div class="pc-bubble">${esc(it.text)}</div><div class="pc-meta">${esc(time(it.ts))}</div></div>`;
+          const [text, files] = splitAttachments(it.text, cwd);
+          html += `<div class="pc-msg pc-user">${attachHtml(files)}${text ? `<div class="pc-bubble">${esc(text)}</div>` : ""}<div class="pc-meta">${esc(time(it.ts))}</div></div>`;
         } else if (it.role === "assistant") {
           html += `<div class="pc-msg pc-ai">${avatar(who)}<div class="pc-ai-body"><div class="pc-name">${esc(who.nick)}
             <span class="muted">${esc(time(it.ts))}</span></div><div class="pc-md">${md(it.text)}</div></div></div>`;
@@ -75,7 +97,10 @@
         }
       }
       flush();
-      for (const p of pending) html += `<div class="pc-msg pc-user pending"><div class="pc-bubble">${esc(p)}</div><div class="pc-meta">Sending…</div></div>`;
+      for (const p of pending) {
+        const [text, files] = splitAttachments(p, cwd);
+        html += `<div class="pc-msg pc-user pending">${attachHtml(files)}${text ? `<div class="pc-bubble">${esc(text)}</div>` : ""}<div class="pc-meta">Sending…</div></div>`;
+      }
       if (waiting) html += question(who);
       else if (busy || pending.length) html += `<div class="pc-msg pc-ai">${avatar(who)}<div class="pc-ai-body"><div class="pc-typing"><i></i><i></i><i></i></div></div></div>`;
       if (!html) html = data?.session
@@ -132,6 +157,7 @@
       clearTimeout(timer);
       try {
         data = await api("/api/pm/chat");
+        cwd = data.cwd || cwd;
         if (!data.session) await api("/api/pm/session", { method: "POST" });
         const last = data.items.at(-1);
         const key = [data.items.length, last?.text?.length || last?.result?.length || 0, data.status, pending.length,
@@ -146,16 +172,24 @@
 
     async function send(e) {
       e?.preventDefault();
-      const text = input.value.trim();
-      if (!text) return;
+      if (atts.some((a) => a.state === "up")) return toast("Wait for the attachments to finish uploading");
+      const ready = atts.filter((a) => a.state === "ok");
+      const refs = ready.map((a) => {
+        const rel = a.path.startsWith(cwd.replace(/\/$/, "") + "/") ? a.path.slice(cwd.replace(/\/$/, "").length + 1) : a.path;
+        return /\s/.test(rel) ? `@"${rel}"` : `@${rel}`;
+      });
+      const typed = input.value.trim();
+      if (!typed && !refs.length) return;
+      const text = [refs.join(" "), typed || "(see attached)"].filter(Boolean).join("\n");
       if (data?.status === "busy" && !confirm(`${pm().nick} is still working. Send anyway? It reads the message when it's done.`)) return;
       input.value = ""; grow();
+      const sent = atts; atts = []; renderAtts();
       pending.push(text); lastKey = ""; render();
       try {
         await api("/api/pm/send", { method: "POST", body: { text } });
       } catch (err) {
         pending = pending.filter((p) => p !== text);
-        input.value = text; grow(); render();
+        input.value = typed; grow(); atts = sent; renderAtts(); render();
         toast(err.message);
       }
       setTimeout(load, 600);
@@ -166,6 +200,40 @@
       setTimeout(load, 500);
     }
 
+    /* ---- attachments: the paperclip, paste and drop all come here ---- */
+    async function addFiles(list) {
+      const files = [...list].filter((f) => f && f.size !== undefined);
+      if (!files.length) return;
+      try {
+        if (!upDir) ({ dir: upDir, cwd } = await api("/api/pm/uploads", { method: "POST" }));
+      } catch (e) { return toast(e.message); }
+      for (let f of files) {
+        if (!f.name || /^image\.(png|jpe?g|gif|webp)$/i.test(f.name)) {   // a pasted screenshot has no real name
+          const ext = (f.type.split("/")[1] || "png").replace("jpeg", "jpg");
+          const stamp = new Date().toTimeString().slice(0, 8).replace(/:/g, "");
+          f = new File([f], `pasted-${stamp}.${ext}`, { type: f.type });
+        }
+        const a = { id: Math.random().toString(36).slice(2), name: f.name, state: "up", pct: 0,
+          url: f.type.startsWith("image/") ? URL.createObjectURL(f) : null };
+        atts.push(a); renderAtts();
+        uploadFile(f, upDir, (p) => { a.pct = p; renderAtts(); })
+          .then((r) => { a.path = r.path; a.state = "ok"; renderAtts(); })
+          .catch((e) => { a.state = "err"; renderAtts(); toast(`${f.name}: ${e.message}`); });
+      }
+      input.focus();
+    }
+
+    function renderAtts() {
+      const el = $("#pc-att");
+      if (!el) return;
+      el.hidden = !atts.length;
+      el.innerHTML = atts.map((a) => `<div class="pc-att-item ${a.state}" title="${esc(a.name)}">
+          ${a.url ? `<img src="${esc(a.url)}" alt="">` : `<span class="pc-att-ic">📄</span>`}
+          <span class="pc-att-name">${esc(a.name)}</span>
+          ${a.state === "up" ? `<span class="pc-att-pct">${Math.round(a.pct * 100)}%</span>` : a.state === "err" ? `<span class="pc-att-pct">failed</span>` : ""}
+          <button type="button" class="pc-att-x" data-rm="${esc(a.id)}" aria-label="Remove ${esc(a.name)}">×</button></div>`).join("");
+    }
+
     function grow() { input.style.height = "auto"; input.style.height = Math.min(input.scrollHeight, 240) + "px"; }
 
     $("#pc-form").addEventListener("submit", send);
@@ -174,6 +242,32 @@
       if (e.key === "Enter" && !e.shiftKey && !e.isComposing && !matchMedia("(pointer: coarse)").matches) send(e);
     });
     $("#pc-stop").addEventListener("click", () => key("Escape"));
+    $("#pc-clip").addEventListener("click", () => $("#pc-file").click());
+    $("#pc-file").addEventListener("change", (e) => { addFiles(e.target.files); e.target.value = ""; });
+    $("#pc-att").addEventListener("click", (e) => {
+      const id = e.target.closest("[data-rm]")?.dataset.rm;
+      if (!id) return;
+      const a = atts.find((x) => x.id === id);
+      if (a?.url) URL.revokeObjectURL(a.url);
+      atts = atts.filter((x) => x.id !== id); renderAtts();
+    });
+    input.addEventListener("paste", (e) => {
+      const files = [...(e.clipboardData?.items || [])].filter((i) => i.kind === "file").map((i) => i.getAsFile()).filter(Boolean);
+      if (!files.length) return;            // plain text pastes as usual
+      e.preventDefault();
+      addFiles(files);
+    });
+    const main = $("#pc-scroll").parentElement;   // shared with other pages: listeners come off in dispose()
+    const onDragOver = (e) => { if (e.dataTransfer?.types?.includes("Files")) { e.preventDefault(); main.classList.add("pc-drop"); } };
+    const onDragLeave = (e) => { if (!main.contains(e.relatedTarget)) main.classList.remove("pc-drop"); };
+    const onDrop = (e) => {
+      if (!e.dataTransfer?.files?.length) return;
+      e.preventDefault(); main.classList.remove("pc-drop");
+      addFiles(e.dataTransfer.files);
+    };
+    main.addEventListener("dragover", onDragOver);
+    main.addEventListener("dragleave", onDragLeave);
+    main.addEventListener("drop", onDrop);
     thread.addEventListener("click", (e) => { const b = e.target.closest("[data-key]"); if (b) key(b.dataset.key); });
     thread.addEventListener("toggle", (e) => {
       const k = e.target.dataset?.k;
@@ -184,7 +278,12 @@
 
     load();
     setTimeout(() => input.focus(), 50);
-    return { dispose() { disposed = true; clearTimeout(timer); document.removeEventListener("visibilitychange", onVis); } };
+    return { dispose() {
+      disposed = true; clearTimeout(timer); document.removeEventListener("visibilitychange", onVis);
+      main.removeEventListener("dragover", onDragOver); main.removeEventListener("dragleave", onDragLeave);
+      main.removeEventListener("drop", onDrop); main.classList.remove("pc-drop");
+      atts.forEach((a) => a.url && URL.revokeObjectURL(a.url));
+    } };
   }
 
   window.sidus.registerRoute(/^#\/pm\/?$/, () => chatView());

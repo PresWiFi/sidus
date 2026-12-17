@@ -79,3 +79,11 @@ def test_chat_marks_handoffs_and_reports(client, tmp_path, monkeypatch):
     monkeypatch.setattr(pmapi.tmux, "send_text", lambda *a, **k: (_ for _ in ()).throw(pmapi.tmux.TmuxError("no pm")))
     assert client.post("/api/pm/send", json={"text": "hi"}).status_code == 400
     assert client.post("/api/pm/send", json={"text": "  "}).status_code == 400
+
+
+def test_uploads_folder(client):
+    r = client.post("/api/pm/uploads").json()
+    from pathlib import Path
+    assert Path(r["dir"]).is_dir() and "/.sidus/uploads/" in r["dir"] and r["dir"].startswith(r["cwd"])
+    up = client.post("/api/files/upload", params={"dir": r["dir"], "name": "shot.png"}, content=b"\x89PNG")
+    assert up.status_code == 200 and up.json()["path"].endswith("shot.png")

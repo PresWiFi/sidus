@@ -125,3 +125,19 @@
   .pc-hint { display: none; }
   .pc-composer { padding: 0 8px 8px; }
 }
+.pc-clip { margin-right: auto; font-size: 17px; }
+.pc-hint { margin-right: 0; }
+.pc-att { display: flex; gap: 8px; flex-wrap: wrap; padding-top: 2px; }
+.pc-att-item { position: relative; display: flex; align-items: center; gap: 6px; max-width: 220px; padding: 4px 26px 4px 4px;
+  border: 1px solid var(--border); border-radius: 10px; background: var(--surface-2); font-size: 12px; }
+.pc-att-item img { width: 44px; height: 44px; object-fit: cover; border-radius: 7px; }
+.pc-att-ic { width: 32px; text-align: center; font-size: 18px; }
+.pc-att-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+.pc-att-pct { color: var(--text-3); }
+.pc-att-item.up { opacity: .7; }
+.pc-att-item.err { border-color: var(--critical); }
+.pc-att-x { position: absolute; top: 2px; right: 4px; border: 0; background: none; color: var(--text-2); cursor: pointer; font-size: 16px; line-height: 1; }
+.pc-files { display: flex; gap: 6px; flex-wrap: wrap; justify-content: flex-end; max-width: 80%; }
+.pc-thumb img { display: block; max-width: 240px; max-height: 180px; border-radius: 12px; border: 1px solid var(--border); }
+.pc-file { padding: 6px 12px; border: 1px solid var(--border); border-radius: 10px; background: var(--surface); font-size: 13px; }
+.main.pc-drop .pc-box, .pc-drop .pc-box { border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft); }

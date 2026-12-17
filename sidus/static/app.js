@@ -2177,7 +2177,7 @@ function viewerView(params) {
 const pageRoutes = [];
 window.sidus = {
   api, esc, toast, fmt, state, topbar, setMain, toggleSide, loadSessions, loadOverview, copyWithToast,
-  localPath, viewHref, fileLinks, renderSideNav: () => renderSideNav(),
+  localPath, viewHref, fileLinks, uploadFile, renderSideNav: () => renderSideNav(),
   registerRoute(pattern, view) { pageRoutes.push({ pattern, view }); },
 };
 

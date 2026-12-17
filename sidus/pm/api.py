@@ -304,6 +304,7 @@ def pm_chat() -> dict:
             pass
     return {"session": live["name"] if live else None, "status": status, "items": items, "tasks": tasks,
             "pm": db().pm(),
+            "cwd": settings.workspaces[0],
             "agents": {a["id"]: {k: a[k] for k in ("nick", "role", "color")} for a in db().agents()},
             "question": question}
 
@@ -344,6 +345,18 @@ async def send(body: SendIn):
     except tmux.TmuxError as e:
         raise HTTPException(400, str(e))
     return {"ok": True}
+
+
+def uploads_dir() -> str:
+    """Today's folder for files attached in the PM chat: <first workspace>/.sidus/uploads/YYYY-MM-DD."""
+    d = Path(settings.workspaces[0]) / ".sidus" / "uploads" / time.strftime("%Y-%m-%d")
+    d.mkdir(parents=True, exist_ok=True)
+    return str(d)
+
+
+@router.post("/uploads")
+async def uploads():
+    return {"dir": await _run(uploads_dir), "cwd": settings.workspaces[0]}
 
 
 @router.post("/session")
