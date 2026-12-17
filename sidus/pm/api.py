@@ -14,7 +14,9 @@ from pydantic import BaseModel
 from ..config import env, settings
 from ..files import inside_workspace
 from ..store import kv_get
+from .. import tmux
 from . import db as pmdb
+from . import runner as pmrunner
 from . import souls
 
 router = APIRouter(prefix="/api/pm")
@@ -27,6 +29,24 @@ def db() -> pmdb.DB:
     if _db is None:
         _db = pmdb.DB(settings.data_dir / "pm.db")
     return _db
+
+
+_runner: pmrunner.Runner | None = None
+
+
+def _notify(title: str, body: str) -> None:
+    from ..notify.service import notifier
+    try:
+        notifier.add(title, body)
+    except Exception:  # noqa: BLE001 - a phone notification is optional
+        pass
+
+
+def runner() -> pmrunner.Runner:
+    global _runner
+    if _runner is None or _runner.d is not db():
+        _runner = pmrunner.Runner(db(), agents_dir(), settings.data_dir, claude_pct=claude_pct, notify=_notify)
+    return _runner
 
 
 def agents_dir() -> Path:
@@ -226,3 +246,34 @@ async def cancel_task(task_id: int):
 @router.get("/activity")
 async def activity(limit: int = 100, before: int = 0):
     return {"events": await _run(db().events, max(1, min(limit, 500)), before or None)}
+
+
+# ---------- the PM's own tab ----------
+
+def pm_state() -> dict:
+    live = next((x for x in tmux.list_sessions() if x["name"] == pmrunner.PM_SESSION), None)
+    pm = db().pm()
+    return {"agent": pm, "session": live["name"] if live else None,
+            "status": ((live or {}).get("claude") or {}).get("status") if live else None,
+            "needs_ok": len(db().tasks("needs_ok")), "open": len(db().tasks("open"))}
+
+
+def open_pm() -> dict:
+    """Start the PM's tab if it isn't running."""
+    if not any(x["name"] == pmrunner.PM_SESSION for x in tmux.list_sessions(with_live=False)):
+        tmux.new_session(settings.workspaces[0], **pmrunner.pm_session_kwargs(db(), agents_dir()))
+        db().log("chat", f"{db().pm()['nick']}'s chat started")
+    return pm_state()
+
+
+@router.get("/state")
+async def state():
+    return await _run(pm_state)
+
+
+@router.post("/session")
+async def start_pm():
+    try:
+        return await _run(open_pm)
+    except tmux.TmuxError as e:
+        raise HTTPException(400, str(e))
