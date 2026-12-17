@@ -107,6 +107,10 @@ def list_sessions(with_live: bool = True) -> list[dict]:
             if parts[1].isdigit():
                 _codex_live(s, int(parts[1]))
             continue
+        if s["agent"] == "opencode":
+            if parts[1].isdigit():
+                _opencode_live(s, int(parts[1]))
+            continue
         info = _find_claude(int(parts[1]), live) if parts[1].isdigit() else None
         if info:
             # The running process is the source of truth: /clear or /resume inside Claude changes the ID.
@@ -124,6 +128,22 @@ def _launch(raw: str) -> dict:
     except ValueError:
         return {}
     return v if isinstance(v, dict) else {}
+
+
+def _opencode_live(s: dict, pane_pid: int) -> None:
+    """OpenCode doesn't say whether it's working, so a running OpenCode process counts as working."""
+    try:
+        proc = psutil.Process(pane_pid)
+        procs = [proc] + proc.children(recursive=True)
+    except psutil.Error:
+        return
+    for p in procs:
+        try:
+            if "opencode" in p.name() or any("opencode" in a for a in p.cmdline()[:2]):
+                s["claude"] = {"status": "busy", "name": None, "pid": p.pid}
+                return
+        except psutil.Error:
+            continue
 
 
 def _codex_live(s: dict, pane_pid: int) -> None:

@@ -1,0 +1,54 @@
+/* Team and Tasks pages (team.js) */
+.tm-page, .tm-page #tm { display: grid; gap: 14px; align-content: start; min-width: 0; }
+.tm-av { flex: none; width: var(--s); height: var(--s); border-radius: 50%; display: grid; place-items: center; background: var(--c);
+  color: #fff; font-weight: 700; font-size: calc(var(--s) * .42); }
+.tm-org { display: flex; flex-direction: column; align-items: center; }
+.tm-you { padding: 8px 20px; border: 1px solid var(--border); border-radius: var(--radius); background: var(--surface); font-weight: 600; }
+.tm-line { width: 2px; height: 18px; background: var(--border); }
+.tm-pm { border: 2px solid var(--accent) !important; background: var(--accent-soft) !important; margin-bottom: 8px; }
+.tm-grid { width: 100%; border-top: 2px solid var(--border); padding-top: 16px; display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: 12px; }
+.tm-card { display: flex; flex-direction: column; gap: 4px; padding: 12px; border: 1px solid var(--border); border-radius: var(--radius);
+  background: var(--surface); color: var(--text); text-decoration: none; min-width: 0; }
+.tm-card:hover { border-color: var(--accent); }
+.tm-card.off { opacity: .6; }
+.tm-head { display: flex; align-items: center; gap: 10px; }
+.tm-name { display: flex; flex-direction: column; line-height: 1.25; min-width: 0; }
+.tm-name span, .tm-meta { font-size: 13px; color: var(--text-2); }
+.tm-dot { margin-left: auto; width: 9px; height: 9px; border-radius: 50%; background: var(--good); flex: none; }
+.tm-dot.busy { background: var(--series-1); animation: pulse 1.6s infinite; }
+.tm-tier { font-weight: 600; }
+.tm-t-local, .tm-t-free { color: var(--good-ink); }
+.tm-t-paid { color: var(--serious); }
+.tm-t-plan { color: var(--accent); }
+.tm-title { display: flex; align-items: center; gap: 14px; }
+.tm-title h1 { margin: 0; }
+.tm-form { display: grid; gap: 10px; }
+.tm-form label { display: grid; gap: 4px; font-size: 13px; color: var(--text-2); }
+.tm-form label.check { display: flex; align-items: center; gap: 8px; }
+.tm-form [hidden] { display: none !important; }
+.tm-row { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 10px; }
+.tm-colors { display: flex; gap: 6px; flex-wrap: wrap; }
+.tm-color input { position: absolute; opacity: 0; }
+.tm-color span { display: block; width: 30px; height: 30px; border-radius: 50%; background: var(--c); border: 3px solid transparent; cursor: pointer; }
+.tm-color input:checked + span { border-color: var(--text); }
+.tm-color input:focus-visible + span { outline: 2px solid var(--accent); outline-offset: 2px; }
+.tm-soul { font-family: var(--mono); font-size: 13px; line-height: 1.5; width: 100%; }
+.tm-actions { display: flex; gap: 8px; flex-wrap: wrap; }
+.tm-note { margin: 0; font-size: 12.5px; }
+.tm-tasks { list-style: none; margin: 0; padding: 0; display: grid; gap: 10px; }
+.tm-task { border-top: 1px solid var(--border); padding-top: 10px; display: grid; gap: 6px; }
+.tm-task:first-child { border-top: 0; padding-top: 0; }
+.tm-task-head { display: flex; align-items: center; gap: 10px; }
+.tm-task-main { display: flex; flex-direction: column; min-width: 0; flex: 1; }
+.tm-task-main .muted { font-size: 13px; }
+.tm-task-actions { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+.tm-result { margin: 0; font-size: 13.5px; white-space: pre-wrap; max-height: 3em; overflow: hidden; cursor: pointer; }
+.tm-result.open { max-height: none; }
+.tm-brief summary { cursor: pointer; font-size: 13px; color: var(--text-2); }
+.tm-brief pre { white-space: pre-wrap; font-size: 13px; margin: 6px 0; }
+.tm-chip { flex: none; font-size: 12.5px; font-weight: 600; padding: 2px 9px; border-radius: 99px; background: var(--surface-2); color: var(--text-2); }
+.tm-needs_ok, .tm-needs_you { background: color-mix(in srgb, var(--warning) 25%, transparent); color: var(--text); }
+.tm-running, .tm-queued { background: color-mix(in srgb, var(--series-1) 18%, transparent); color: var(--series-1); }
+.tm-done { background: color-mix(in srgb, var(--good) 18%, transparent); color: var(--good-ink); }
+.tm-failed { background: color-mix(in srgb, var(--critical) 15%, transparent); color: var(--critical-ink); }

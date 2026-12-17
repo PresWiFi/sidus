@@ -299,12 +299,13 @@ const STATUS_TEXT = { busy: "Working", idle: "Waiting", shell: "Shell" };
 const windowShort = (m) => ({ 300: "5h", 10080: "7d", 43200: "30d" }[m] || (m ? (m % 1440 ? `${Math.round(m / 60)}h` : `${m / 1440}d`) : ""));
 const windowLong = (m) => ({ 300: "5-hour limit", 10080: "Weekly limit", 43200: "30-day limit" }[m] || (m ? `${windowShort(m)} limit` : "Limit"));
 const isoFromUnix = (t) => (t ? new Date(t * 1000).toISOString() : null);
-const agentName = (s) => (s.agent === "codex" ? "Codex" : "Claude");
+const agentName = (s) => ({ codex: "Codex", opencode: "OpenCode" }[s.agent] || "Claude");
 /* Short tag for the sidebar: which agent, and whether it runs on a local model (Ollama or llama.cpp). */
 function agentTag(s) {
   const parts = [];
   if (s.task) parts.push("Scheduled");
   if (s.agent === "codex") parts.push("Codex");
+  if (s.agent === "opencode") parts.push("OpenCode");
   if (s.ollama) parts.push(s.local_kind || "Ollama");
   return parts.join(" + ");
 }
@@ -2176,7 +2177,7 @@ function viewerView(params) {
 const pageRoutes = [];
 window.sidus = {
   api, esc, toast, fmt, state, topbar, setMain, toggleSide, loadSessions, loadOverview, copyWithToast,
-  localPath, viewHref, fileLinks,
+  localPath, viewHref, fileLinks, renderSideNav: () => renderSideNav(),
   registerRoute(pattern, view) { pageRoutes.push({ pattern, view }); },
 };
 
@@ -2184,7 +2185,11 @@ function renderSideNav() {
   const nav = $("#side-nav");
   const a = state.overview?.agents;
   const alert = a ? a.attention + a.failing : 0;
-  const links = [{ href: "#/agents", label: "Agents", badge: alert, badgeTip: a ? agentsBadgeTip(a) : "" },
+  const pm = state.pm;
+  const links = [{ href: "#/pm", label: pm?.agent?.nick || "Project manager" },
+    { href: "#/tasks", label: "Tasks", badge: pm?.needs_ok || 0, badgeTip: pm?.needs_ok ? `${pm.needs_ok} waiting for your OK` : "" },
+    { href: "#/team", label: "Team" },
+    { href: "#/agents", label: "Agents", badge: alert, badgeTip: a ? agentsBadgeTip(a) : "" },
     { href: "#/scheduled", label: "Scheduled tasks" }, { href: "#/phone", label: "Phone" }];
   nav.hidden = false;
   nav.innerHTML = links.map((l) => {
