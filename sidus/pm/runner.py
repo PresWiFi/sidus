@@ -25,6 +25,44 @@ IDLE_GIVE_UP = 300       # ...and is marked blocked this long after the reminder
 NUDGE = ("If the task is complete, call the sidus finish tool now with your summary. "
          "If you can't go on, call it with status blocked and say what you need.")
 SIDUS_ROOT = str(Path(__file__).resolve().parents[2])
+QUIET_BEFORE_ROTATE = 30 * 60   # the daily new chat waits until the PM's chat has been quiet this long
+HANDOFF_TIMEOUT = 10 * 60       # give up waiting for the handoff note after this long and start fresh anyway
+NOTE_MAX = 12_000
+HANDOFF_PROMPT = ("[Sidus] This chat is ending; Sidus starts a fresh one next. Write a handoff note for your next "
+                  "chat to {path} (create the folder if needed): open and blocked tasks with their numbers and state, "
+                  "decisions made, what the owner asked you to remember or follow up, and anything unfinished. "
+                  "Markdown, under 400 words, facts only. Then reply with one line: Handoff written.")
+
+
+def rotate_hour() -> int | None:
+    """Local hour after which the PM gets a new chat each day (SIDUS_PM_ROTATE_HOUR, default 4; "off" disables)."""
+    v = (env("PM_ROTATE_HOUR") or "4").strip().lower()
+    if v in ("off", "no", "false", "none", ""):
+        return None
+    try:
+        return max(0, min(23, int(v)))
+    except ValueError:
+        return 4
+
+
+def day_start(now: float, hour: int) -> float:
+    """The most recent local `hour`:00 at or before `now`."""
+    t = time.localtime(now)
+    start = time.mktime((t.tm_year, t.tm_mon, t.tm_mday, hour, 0, 0, 0, 0, -1))
+    if start > now:
+        y = time.localtime(now - 86400)
+        start = time.mktime((y.tm_year, y.tm_mon, y.tm_mday, hour, 0, 0, 0, 0, -1))
+    return start
+
+
+def handoff_dir(base: Path, pm: dict) -> Path:
+    return base / pm["id"] / "handoffs"
+
+
+def latest_note(base: Path, pm: dict) -> Path | None:
+    d = handoff_dir(base, pm)
+    notes = sorted(d.glob("*.md")) if d.is_dir() else []
+    return notes[-1] if notes else None
 
 
 def _mcp_server(role: str, d: pmdb.DB, task_id: int | None = None) -> dict:
@@ -118,8 +156,10 @@ def report_text(t: dict, a: dict | None) -> str:
 class Runner:
     def __init__(self, d: pmdb.DB, base: Path, data_dir: Path, *, claude_pct=lambda: None, notify=None,
                  new_session=tmux.new_session, list_sessions=tmux.list_sessions, send_text=tmux.send_text,
-                 capture=tmux.capture):
+                 capture=tmux.capture, kill=tmux.kill, pm_cwd: str | None = None,
+                 activity=lambda claude_id: None, title=lambda claude_id: None, rotate_at=rotate_hour):
         self.d, self.base, self.data_dir = d, base, data_dir
+        self.kill, self.pm_cwd, self.activity, self.title, self.rotate_at = kill, pm_cwd, activity, title, rotate_at
         self.claude_pct, self.notify = claude_pct, notify or (lambda title, body: None)
         self.new_session, self.list_sessions, self.send_text, self.capture = new_session, list_sessions, send_text, capture
 
@@ -132,7 +172,67 @@ class Runner:
         self._settle_waiting(pct)
         self._start_queued(now)
         self._watch_running(live, now)
-        self._report(live)
+        if not self._report(live):    # the PM is busy with a report this tick
+            self._rotate(live, now)
+
+    # ---------- the PM's chat: a fresh one each day, with a handoff note ----------
+    def _rotate(self, live: dict, now: float) -> None:
+        d = self.d
+        pm = live.get(PM_SESSION)
+        cid = (pm or {}).get("claude_id")
+        status = ((pm or {}).get("claude") or {}).get("status")
+        if cid:
+            d.chat_seen(cid, now)
+        r = d.get_meta("rotation")
+        if r:  # waiting for the handoff note
+            note = Path(r["path"])
+            written = note.is_file() and note.stat().st_size > 0   # each note has its own timestamped name
+            if not pm or (written and status == "idle") or now - r["since"] > HANDOFF_TIMEOUT:
+                self._restart(r, now, written)
+            return
+        if not pm:
+            d.set_meta("rotate_now", None)  # nothing to rotate; opening the chat starts a fresh one anyway
+            return
+        if status != "idle" or not cid:
+            return
+        if any(t["status"] in ("done", "failed", "needs_you") and not t["reported"] for t in d.tasks()):
+            return  # let this chat hear about finished work first
+        manual = d.get_meta("rotate_now")
+        if not manual:
+            hour = self.rotate_at()
+            chat = d.chat(cid)
+            last = self.activity(cid)
+            if hour is None or last is None or chat["started"] >= day_start(now, hour) \
+                    or now - last < QUIET_BEFORE_ROTATE:
+                return
+        stamp = time.strftime("%Y-%m-%d-%H%M", time.localtime(now))
+        path = handoff_dir(self.base, d.pm()) / f"{stamp}.md"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        if self.activity(cid) is None:  # nothing was said in this chat: no note needed
+            self._restart({"claude_id": cid, "path": str(path), "since": now}, now, False)
+            return
+        self.send_text(PM_SESSION, HANDOFF_PROMPT.format(path=path))
+        d.set_meta("rotation", {"claude_id": cid, "path": str(path), "since": now, "manual": bool(manual)})
+        d.set_meta("rotate_now", None)
+        d.log("chat", f"{d.pm()['nick']} is writing a handoff note before a new chat")
+
+    def _restart(self, r: dict, now: float, written: bool) -> None:
+        d = self.d
+        pm = d.pm()
+        try:
+            self.kill(PM_SESSION)
+        except tmux.TmuxError:
+            pass
+        d.end_chat(r["claude_id"], now, r["path"] if written else None, self.title(r["claude_id"]))
+        d.set_meta("rotation", None)
+        d.set_meta("rotate_now", None)
+        if self.pm_cwd:
+            try:
+                self.new_session(self.pm_cwd, **pm_session_kwargs(d, self.base))
+            except tmux.TmuxError as e:
+                d.log("chat", f"Couldn't start {pm['nick']}'s new chat: {e}")
+                return
+        d.log("chat", f"{pm['nick']} started a new chat" + ("" if written else " (no handoff note)"))
 
     def _settle_waiting(self, pct) -> None:
         d = self.d
@@ -218,22 +318,33 @@ class Runner:
         self.d.log("task", f"#{t['id']} is waiting on the folder trust question", task=t["id"], agent=t["agent"])
         self.notify("A task is waiting on you", f"#{t['id']} {t['title']}: folder trust question")
 
-    def _report(self, live: dict) -> None:
+    def _report(self, live: dict) -> bool:
         d = self.d
         pm = live.get(PM_SESSION)
         if not pm or (pm.get("claude") or {}).get("status") != "idle":
-            return  # results wait until the PM's chat is open and not mid-reply
+            return False  # results wait until the PM's chat is open and not mid-reply
         for t in sorted(d.tasks(), key=lambda t: t["id"]):
             if t["status"] in ("done", "failed", "needs_you") and not t["reported"]:
                 self.send_text(PM_SESSION, report_text(t, d.agent(t["agent"])))
                 d.set_task(t["id"], reported=time.time())
-                return  # one per tick, so the PM reads them in order
+                return True  # one per tick, so the PM reads them in order
+        return False
 
 
 def pm_session_kwargs(d: pmdb.DB, base: Path) -> dict:
     """Arguments for the PM's own tab: Claude Code with the PM tools and its soul file."""
     pm = d.pm()
-    soul = souls.read(base, pm)
+    prompt = souls.read(base, pm)["text"]
+    note = latest_note(base, pm)
+    if note:
+        text = note.read_text(encoding="utf-8", errors="replace")[:NOTE_MAX]
+        prompt += (f"\n\n## Handoff from your previous chat\n\nYou wrote this note ({note}) when your last chat "
+                   f"ended. It is where things stand; check task details with your tools before relying on them.\n\n"
+                   f"{text}")
+    prompt += (f"\n\nEarlier handoff notes are in {handoff_dir(base, pm)}. Sidus starts you a fresh chat each day; "
+               "when asked for a handoff note, write it to the path given.")
     return {"label": f"{pm['nick']} ({pm['role']})", "name": PM_SESSION, "agent": "claude", "model": pm["model"],
             "extra_args": ["--mcp-config", json.dumps({"mcpServers": {"sidus": _mcp_server("pm", d)}}),
-                           "--allowedTools", "mcp__sidus__*", "--append-system-prompt", soul["text"]]}
+                           # Edit(//abs/**) also covers Write: the note gets written even with nobody around
+                           "--allowedTools", f"mcp__sidus__* Edit(/{handoff_dir(base, pm)}/**)",
+                           "--append-system-prompt", prompt]}

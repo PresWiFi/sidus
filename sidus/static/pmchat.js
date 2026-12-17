@@ -29,13 +29,19 @@
     : `<a href="${esc(viewHref(f))}" class="pc-file">📄 ${esc(f.split("/").pop())}</a>`).join("")}</div>` : "";
   const choices = (screen) => [...(screen || "").matchAll(/^\s*(?:❯\s*)?([1-9])\.\s+(.+?)\s*$/gm)].map((m) => ({ key: m[1], label: m[2] }));
 
-  function chatView() {
+  const day = (ts) => new Date(ts * 1000).toLocaleDateString(undefined, { weekday: "short", month: "short", day: "numeric" });
+  const clock = (ts) => new Date(ts * 1000).toLocaleTimeString(undefined, { hour: "numeric", minute: "2-digit" });
+
+  /* pastId: show that earlier chat read-only, from /api/pm/chats/<id>. Otherwise the live chat. */
+  function chatView(pastId = null) {
     setMain(`<div class="topbar pc-top"><button class="icon-btn only-mobile" data-act="menu" aria-label="Open menu">☰</button>
         <span class="pc-who" id="pc-who"></span>
-        <a class="btn small ghost" href="#/tasks">Tasks</a>
-        <a class="btn small ghost" href="#/t/pm" title="The same chat as a terminal">Terminal</a></div>
+        ${pastId ? `<a class="btn small ghost" href="#/pm/history">History</a><a class="btn small" href="#/pm">Current chat</a>`
+          : `<button type="button" class="btn small ghost" id="pc-new" title="Polaris writes a handoff note, then starts fresh">New chat</button>
+        <a class="btn small ghost" href="#/pm/history">History</a>
+        <a class="btn small ghost" href="#/t/pm" title="The same chat as a terminal">Terminal</a>`}</div>
       <div class="scroll" id="pc-scroll"><div class="pc-thread" id="pc-thread"><p class="muted pc-empty">Loading…</p></div></div>
-      <form class="pc-composer" id="pc-form">
+      <form class="pc-composer" id="pc-form"${pastId ? " hidden" : ""}>
         <div class="pc-box">
           <div class="pc-att" id="pc-att" hidden></div>
           <textarea id="pc-input" rows="1" placeholder="Message the project manager" autocomplete="off"></textarea>
@@ -64,7 +70,8 @@
       const who = pm();
       const busy = data?.status === "busy";
       const waiting = data?.status === "waiting";
-      const st = waiting ? "Needs an answer" : busy ? "Working…" : data?.session ? "Ready" : "Starting…";
+      const st = pastId ? `Chat from ${day(data.chat.started)}${data.chat.ended ? ", read only" : ""}`
+        : data?.rotation ? "Starting a new chat…" : waiting ? "Needs an answer" : busy ? "Working…" : data?.session ? "Ready" : "Starting…";
       $("#pc-who").innerHTML = `${avatar(who, 26)}<span class="pc-who-t"><b>${esc(who.nick || "Project manager")}</b>
         <span class="muted">${esc(who.role || "")} · <span class="pc-st${busy ? " busy" : waiting ? " wait" : ""}">${esc(st)}</span></span></span>`;
       // Drop optimistic messages once the transcript has them.
@@ -72,6 +79,9 @@
       pending = pending.filter((p) => !seen.has(p.trim()));
 
       let html = "", run = [], gi = 0;
+      const prev = !pastId && data?.previous;
+      if (prev) html += `<div class="pc-cont muted">Continues from the chat of ${esc(day(prev.started))}${prev.note
+        ? ` · <a href="#/pm/chat/${esc(prev.claude_id)}">its handoff note</a>` : ` · <a href="#/pm/chat/${esc(prev.claude_id)}">open it</a>`}</div>`;
       const flush = () => {
         if (!run.length) return;
         const id = "g" + gi++;
@@ -86,7 +96,10 @@
       for (const it of items) {
         if (it.role === "tool") { run.push(it); continue; }
         flush();
-        if (it.role === "user") {
+        if (it.role === "user" && /^\[Sidus\] /.test(it.text || "")) {
+          const sys = /handoff note/i.test(it.text) ? `Sidus asked ${who.nick} for a handoff note before starting a new chat` : it.text.replace(/^\[Sidus\] /, "").slice(0, 200);
+          html += `<div class="pc-cont muted">${esc(sys)}</div>`;
+        } else if (it.role === "user") {
           const [text, files] = splitAttachments(it.text, cwd);
           html += `<div class="pc-msg pc-user">${attachHtml(files)}${text ? `<div class="pc-bubble">${esc(text)}</div>` : ""}<div class="pc-meta">${esc(time(it.ts))}</div></div>`;
         } else if (it.role === "assistant") {
@@ -101,8 +114,12 @@
         const [text, files] = splitAttachments(p, cwd);
         html += `<div class="pc-msg pc-user pending">${attachHtml(files)}${text ? `<div class="pc-bubble">${esc(text)}</div>` : ""}<div class="pc-meta">Sending…</div></div>`;
       }
+      if (pastId && data.note) html += `<details class="pc-note" open><summary>Handoff note ${esc(who.nick)} wrote when this chat ended
+          <span class="muted">${esc(day(data.chat.ended))}, ${esc(clock(data.chat.ended))}</span></summary><div class="pc-md">${md(data.note)}</div></details>`;
+      if (!pastId && data?.rotation) html += `<div class="pc-cont muted">${esc(who.nick)} is writing a handoff note; a new chat starts in a moment.</div>`;
       if (waiting) html += question(who);
       else if (busy || pending.length) html += `<div class="pc-msg pc-ai">${avatar(who)}<div class="pc-ai-body"><div class="pc-typing"><i></i><i></i><i></i></div></div></div>`;
+      if (!html && pastId) html = `<div class="pc-empty"><p class="muted">Nothing was said in this chat.</p></div>`;
       if (!html) html = data?.session
         ? `<div class="pc-empty">${avatar(who, 48)}<h2>${esc(who.nick)}</h2><p class="muted">${esc(who.role || "Project manager")}. Ask a question or describe some work; ${esc(who.nick)} hands it to the right worker and reports back here.</p></div>`
         : `<div class="pc-empty"><p class="muted">Starting the chat…</p></div>`;
@@ -111,7 +128,7 @@
       thread.innerHTML = html;
       thread.dataset.done = "1";
       if (atBottom) sc.scrollTop = sc.scrollHeight;
-      $("#pc-stop").hidden = !busy;
+      $("#pc-stop").hidden = !busy || !!pastId;
     }
 
     function card(it) {
@@ -156,17 +173,23 @@
       if (disposed) return;
       clearTimeout(timer);
       try {
+        if (pastId) {
+          data = await api(`/api/pm/chats/${encodeURIComponent(pastId)}`);
+          cwd = data.cwd || cwd;
+          render();
+          return;   // an ended chat doesn't change; no polling
+        }
         data = await api("/api/pm/chat");
         cwd = data.cwd || cwd;
-        if (!data.session) await api("/api/pm/session", { method: "POST" });
+        if (!data.session && !data.rotation) await api("/api/pm/session", { method: "POST" });
         const last = data.items.at(-1);
         const key = [data.items.length, last?.text?.length || last?.result?.length || 0, data.status, pending.length,
-          JSON.stringify(data.tasks), (data.question || "").length].join(":");
+          JSON.stringify(data.tasks), (data.question || "").length, data.claude_id, data.rotation].join(":");
         if (key !== lastKey) { lastKey = key; render(); }
       } catch (e) {
         thread.innerHTML = `<p class="muted pc-empty">${esc(e.message)}</p>`;
       }
-      const fast = data?.status === "busy" || data?.status === "waiting" || pending.length;
+      const fast = data?.status === "busy" || data?.status === "waiting" || pending.length || data?.rotation;
       if (!disposed) timer = setTimeout(load, document.hidden ? 10000 : fast ? 1500 : 4000);
     }
 
@@ -180,6 +203,7 @@
       });
       const typed = input.value.trim();
       if (!typed && !refs.length) return;
+      if (data?.rotation) return toast("A new chat is starting. Send this in a moment.");
       const text = [refs.join(" "), typed || "(see attached)"].filter(Boolean).join("\n");
       if (data?.status === "busy" && !confirm(`${pm().nick} is still working. Send anyway? It reads the message when it's done.`)) return;
       input.value = ""; grow();
@@ -242,6 +266,12 @@
       if (e.key === "Enter" && !e.shiftKey && !e.isComposing && !matchMedia("(pointer: coarse)").matches) send(e);
     });
     $("#pc-stop").addEventListener("click", () => key("Escape"));
+    $("#pc-new")?.addEventListener("click", async () => {
+      const nick = pm().nick;
+      if (!confirm(`Start a new chat with ${nick}? ${nick} writes a handoff note first, and the new chat reads it. This chat stays in History.`)) return;
+      try { await api("/api/pm/new-chat", { method: "POST" }); toast(`${nick} is writing a handoff note`); } catch (err) { toast(err.message); }
+      lastKey = ""; setTimeout(load, 500);
+    });
     $("#pc-clip").addEventListener("click", () => $("#pc-file").click());
     $("#pc-file").addEventListener("change", (e) => { addFiles(e.target.files); e.target.value = ""; });
     $("#pc-att").addEventListener("click", (e) => {
@@ -277,7 +307,7 @@
     function onVis() { if (!document.hidden) load(); }
 
     load();
-    setTimeout(() => input.focus(), 50);
+    if (!pastId) setTimeout(() => input.focus(), 50);
     return { dispose() {
       disposed = true; clearTimeout(timer); document.removeEventListener("visibilitychange", onVis);
       main.removeEventListener("dragover", onDragOver); main.removeEventListener("dragleave", onDragLeave);
@@ -286,5 +316,31 @@
     } };
   }
 
+  /* ---------------- #/pm/history ---------------- */
+  function historyView() {
+    setMain(`<div class="topbar pc-top"><button class="icon-btn only-mobile" data-act="menu" aria-label="Open menu">☰</button>
+        <span class="t" style="flex:1;font-weight:600">Chat history</span><a class="btn small" href="#/pm">Current chat</a></div>
+      <div class="scroll"><div class="pc-thread" id="pc-hist"><p class="muted">Loading…</p></div></div>`);
+    let disposed = false;
+    api("/api/pm/chats").then(({ chats }) => {
+      if (disposed) return;
+      const el = document.querySelector("#pc-hist");
+      if (!chats.length) { el.innerHTML = `<p class="muted pc-empty">No chats yet.</p>`; return; }
+      let lastDay = "";
+      el.innerHTML = chats.map((c) => {
+        const d = day(c.started);
+        const head = d !== lastDay ? `<h3 class="pc-day">${esc(d)}</h3>` : "";
+        lastDay = d;
+        const href = c.ended ? `#/pm/chat/${encodeURIComponent(c.claude_id)}` : "#/pm";
+        return `${head}<a class="pc-hist" href="${esc(href)}">
+          <span class="pc-hist-t">${esc(c.title || "(nothing said)")}</span>
+          <span class="muted">${esc(clock(c.started))}${c.ended ? `–${esc(clock(c.ended))}` : " · current chat"}${c.note ? " · handoff note" : ""}</span></a>`;
+      }).join("");
+    }).catch((e) => { if (!disposed) document.querySelector("#pc-hist").innerHTML = `<p class="muted">${esc(e.message)}</p>`; });
+    return { dispose() { disposed = true; } };
+  }
+
   window.sidus.registerRoute(/^#\/pm\/?$/, () => chatView());
+  window.sidus.registerRoute(/^#\/pm\/history\/?$/, () => historyView());
+  window.sidus.registerRoute(/^#\/pm\/chat\/([0-9a-f-]{8,64})$/, (m) => chatView(m[1]));
 })();

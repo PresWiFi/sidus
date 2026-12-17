@@ -47,7 +47,8 @@ def _notify(title: str, body: str) -> None:
 def runner() -> pmrunner.Runner:
     global _runner
     if _runner is None or _runner.d is not db():
-        _runner = pmrunner.Runner(db(), agents_dir(), settings.data_dir, claude_pct=claude_pct, notify=_notify)
+        _runner = pmrunner.Runner(db(), agents_dir(), settings.data_dir, claude_pct=claude_pct, notify=_notify,
+                                  pm_cwd=settings.workspaces[0], activity=_last_activity, title=_chat_title)
     return _runner
 
 
@@ -269,6 +270,21 @@ def _transcript_path(claude_id: str) -> Path | None:
     return next(iter(root.glob(f"*/{claude_id}.jsonl")), None) if claude_id else None
 
 
+def _last_activity(claude_id: str) -> float | None:
+    p = _transcript_path(claude_id)
+    try:
+        return p.stat().st_mtime if p else None
+    except OSError:
+        return None
+
+
+def _chat_title(claude_id: str) -> str | None:
+    for it in chat_items(claude_id, 5000):
+        if it["role"] == "user" and it.get("text", "").strip():
+            return " ".join(it["text"].split())[:120]
+    return None
+
+
 def chat_items(claude_id: str | None, limit: int = 600) -> list[dict]:
     """The PM's conversation as display items. Handoffs (delegate calls) and Sidus's task reports get their own
     roles so the page can show them as cards."""
@@ -303,6 +319,8 @@ def pm_chat() -> dict:
         except tmux.TmuxError:
             pass
     return {"session": live["name"] if live else None, "status": status, "items": items, "tasks": tasks,
+            "claude_id": (live or {}).get("claude_id"), "rotation": bool(db().get_meta("rotation")),
+            "previous": next((c for c in db().chats(5) if c["ended"]), None),
             "pm": db().pm(),
             "cwd": settings.workspaces[0],
             "agents": {a["id"]: {k: a[k] for k in ("nick", "role", "color")} for a in db().agents()},
@@ -352,6 +370,55 @@ def uploads_dir() -> str:
     d = Path(settings.workspaces[0]) / ".sidus" / "uploads" / time.strftime("%Y-%m-%d")
     d.mkdir(parents=True, exist_ok=True)
     return str(d)
+
+
+def chat_list() -> dict:
+    out = []
+    for c in db().chats():
+        if not c["ended"] and not c["title"]:
+            c["title"] = _chat_title(c["claude_id"])
+        out.append(c)
+    return {"chats": out}
+
+
+def past_chat(claude_id: str) -> dict:
+    c = db().chat(claude_id)
+    if not c:
+        raise KeyError(claude_id)
+    items = chat_items(claude_id, 5000)
+    ids = {it["task"] for it in items if it.get("task")}
+    note = None
+    if c["note"]:
+        try:
+            note = Path(c["note"]).read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            pass
+    return {"chat": c, "items": items, "note": note, "pm": db().pm(), "cwd": settings.workspaces[0],
+            "tasks": {t["id"]: {k: t[k] for k in ("id", "title", "agent", "status", "session", "result")}
+                      for t in (db().task(i) for i in ids) if t},
+            "agents": {a["id"]: {k: a[k] for k in ("nick", "role", "color")} for a in db().agents()}}
+
+
+@router.get("/chats")
+async def chats():
+    return await _run(chat_list)
+
+
+@router.get("/chats/{claude_id}")
+async def chat_one(claude_id: str):
+    if not re.fullmatch(r"[0-9a-f-]{8,64}", claude_id):
+        raise HTTPException(404, "Not found")
+    return await _run(past_chat, claude_id)
+
+
+@router.post("/new-chat")
+async def new_chat():
+    """Ask for a fresh chat: the runner gets a handoff note from the PM, then restarts it (within a few seconds,
+    or once the PM finishes what it's doing)."""
+    if db().get_meta("rotation"):
+        raise HTTPException(409, "A new chat is already being started")
+    db().set_meta("rotate_now", True)
+    return {"ok": True}
 
 
 @router.post("/uploads")
