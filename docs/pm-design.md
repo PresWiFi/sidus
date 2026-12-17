@@ -107,6 +107,8 @@ Task: add a method, a CLI subcommand and tests to a small Python project; a hidd
 | OpenCode 1.19.6 | **pass, 110 s** | 4/6 checks, 158 s |
 | Codex 0.162.1 | **pass, 82 s** | fail: tool calls come out as text |
 
+OpenRouter (OpenCode, same task, 2026-12-17): GLM 5.3 free pass 139 s; Nemotron 3 Ultra free pass 105 s; Gemma 4 31B free rate-limited upstream (no result); DeepSeek V4.1 Flash pass 89 s, $0.0034; Qwen 3.7 Flash pass 120 s, $0.0014. Defaults: Deneb = Nemotron 3 Ultra free, Altair = DeepSeek V4.1 Flash.
+
 Decision: local workers default to OpenCode (it also speaks OpenRouter directly); Codex works too and is a per-agent choice. Claude Code stays for Claude models only. Use qwen3.5, not gemma4, for tool work. OpenRouter models not tested yet (key pending).
 
 ## Stages
