@@ -128,3 +128,31 @@ def test_trust_prompt_marks_task_blocked(env):
     r.tick(now=d.task(t["id"])["started"] + 30)
     assert d.task(t["id"])["status"] == "needs_you" and "trust" in d.task(t["id"])["result"]
     assert notes == ["A task is waiting on you"]
+
+
+def test_idle_worker_nudged_then_blocked(env):
+    d, r, fake, pct, notes = env
+    t = d.create_task("A", "a", "principal-engineer", str(WORKSPACE))
+    r.tick()
+    name = f"task-{t['id']}"
+    fake.live[name]["claude"] = {"status": "idle"}
+    start = d.task(t["id"])["started"]
+    r.tick(now=start + 30)
+    assert fake.sent == []
+    r.tick(now=start + 70)
+    assert fake.sent[-1][0] == name and "finish" in fake.sent[-1][1]
+    r.tick(now=start + 100)
+    assert len(fake.sent) == 1                            # one reminder only
+    r.tick(now=start + 70 + pmrunner.IDLE_GIVE_UP + 1)
+    assert d.task(t["id"])["status"] == "needs_you"
+
+
+def test_exited_worker_without_finish(env):
+    d, r, fake, pct, notes = env
+    r.capture = lambda name, lines: "Edited cli.py\nAll 9 tests pass.\n"
+    t = d.create_task("A", "a", "principal-engineer", str(WORKSPACE))
+    r.tick()
+    fake.live[f"task-{t['id']}"]["claude"] = None
+    r.tick(now=d.task(t["id"])["started"] + 30)
+    got = d.task(t["id"])
+    assert got["status"] == "done" and "without calling finish" in got["result"] and "9 tests pass" in got["result"]

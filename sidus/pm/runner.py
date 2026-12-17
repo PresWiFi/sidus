@@ -20,6 +20,10 @@ from . import souls
 
 PM_SESSION = "pm"
 STARTUP_GRACE = 90       # a new tab may not show a live agent yet
+IDLE_NUDGE = 60          # a Claude/Codex worker idle this long without finish() gets one reminder
+IDLE_GIVE_UP = 300       # ...and is marked blocked this long after the reminder
+NUDGE = ("If the task is complete, call the sidus finish tool now with your summary. "
+         "If you can't go on, call it with status blocked and say what you need.")
 SIDUS_ROOT = str(Path(__file__).resolve().parents[2])
 
 
@@ -173,9 +177,12 @@ class Runner:
         d = self.d
         for t in d.tasks("running"):
             if t["session"] in live:
-                s = live[t["session"]]
-                if not (s.get("claude") or {}).get("status") and now - (t["started"] or now) > 20:
-                    self._check_stuck(t)
+                agent = (live[t["session"]].get("claude") or {}).get("status")
+                age = now - (t["started"] or now)
+                if not agent and age > 20:
+                    self._ended_or_stuck(t, now)
+                elif agent == "idle" and age > IDLE_NUDGE:
+                    self._idle(t, now)
                 continue
             if now - (t["started"] or now) < STARTUP_GRACE:
                 continue
@@ -183,18 +190,33 @@ class Runner:
                        result="The tab closed before the worker called finish().")
             d.log("task", f"#{t['id']} failed: its tab closed", task=t["id"], agent=t["agent"])
 
-    def _check_stuck(self, t: dict) -> None:
-        """A worker tab with no live agent may be stuck on Claude Code's folder trust question."""
+    def _idle(self, t: dict, now: float) -> None:
+        """A Claude Code or Codex worker waiting for input without having called finish()."""
+        if not t.get("nudged"):
+            self.send_text(t["session"], NUDGE)
+            self.d.set_task(t["id"], nudged=now)
+        elif now - t["nudged"] > IDLE_GIVE_UP:
+            self.d.set_task(t["id"], status="needs_you",
+                            result="The worker stopped without calling finish(). Open the tab to see where it got to.")
+            self.d.log("task", f"#{t['id']} stopped without finishing", task=t["id"], agent=t["agent"])
+
+    def _ended_or_stuck(self, t: dict, now: float) -> None:
+        """No live agent in the tab: stuck on Claude Code's folder trust question, or the agent exited."""
         try:
             screen = self.capture(t["session"], 40)
         except tmux.TmuxError:
             return
-        if "trust this folder" in screen or "Is this a project you created" in screen:
-            self.d.set_task(t["id"], status="needs_you",
-                            result=f"Claude Code is asking whether to trust {t['cwd']}. Open the tab and answer; "
-                                   "then set the task running again by telling the project manager.")
-            self.d.log("task", f"#{t['id']} is waiting on the folder trust question", task=t["id"], agent=t["agent"])
-            self.notify("A task is waiting on you", f"#{t['id']} {t['title']}: folder trust question")
+        if "trust this folder" not in screen and "Is this a project you created" not in screen:
+            last = "\n".join(l.rstrip() for l in screen.strip().splitlines()[-15:])
+            self.d.set_task(t["id"], status="done", finished=now,
+                            result="The worker ended without calling finish(). Last lines of its tab:\n" + last)
+            self.d.log("task", f"#{t['id']} ended without finish(); check it", task=t["id"], agent=t["agent"])
+            return
+        self.d.set_task(t["id"], status="needs_you",
+                        result=f"Claude Code is asking whether to trust {t['cwd']}. Open the tab and choose Yes; "
+                               "the worker then carries on.")
+        self.d.log("task", f"#{t['id']} is waiting on the folder trust question", task=t["id"], agent=t["agent"])
+        self.notify("A task is waiting on you", f"#{t['id']} {t['title']}: folder trust question")
 
     def _report(self, live: dict) -> None:
         d = self.d

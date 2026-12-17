@@ -55,6 +55,7 @@ CREATE TABLE IF NOT EXISTS tasks (
     finished REAL,
     result TEXT,                          -- the worker's finish() summary
     reported REAL,                        -- when the result was posted to the PM
+    nudged REAL,                          -- when Sidus reminded an idle worker to call finish()
     cost_usd REAL,
     tokens INTEGER
 );
@@ -112,6 +113,9 @@ class DB:
         with self.lock:
             self.con.execute("PRAGMA journal_mode=WAL")
             self.con.executescript(SCHEMA)
+            cols = {r[1] for r in self.con.execute("PRAGMA table_info(tasks)")}
+            if "nudged" not in cols:
+                self.con.execute("ALTER TABLE tasks ADD COLUMN nudged REAL")
             if not self.con.execute("SELECT 1 FROM agents LIMIT 1").fetchone():
                 for i, a in enumerate(DEFAULT_AGENTS):
                     self._insert_agent(dict(a, sort=i))
@@ -209,7 +213,7 @@ class DB:
 
     def set_task(self, task_id: int, **fields) -> dict:
         bad = set(fields) - {"status", "approved", "session", "conversation", "started", "finished", "result",
-                             "reported", "cost_usd", "tokens", "agent"}
+                             "reported", "cost_usd", "tokens", "agent", "nudged"}
         if bad:
             raise ValueError(f"Can't set {', '.join(sorted(bad))}")
         if "status" in fields and fields["status"] not in STATUSES:

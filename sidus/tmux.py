@@ -306,7 +306,12 @@ def new_session(cwd: str, *, label: str = "", resume: str | None = None, fork: b
     elif agent == "opencode":
         if resume:
             raise TmuxError("OpenCode sessions can't be resumed from Sidus.")
-        args = [cwd, *(["-m", model] if model else []), *(extra_args or []), *(["--prompt", prompt] if prompt else [])]
+        if unattended:
+            # `opencode run` exits when the model stops, so Sidus can tell the task ended; the tab keeps its output.
+            args = ["run", "--dir", cwd, *(["-m", model] if model else []), *(extra_args or []),
+                    *(["--title", label] if label else []), *([prompt] if prompt else [])]
+        else:
+            args = [cwd, *(["-m", model] if model else []), *(extra_args or []), *(["--prompt", prompt] if prompt else [])]
         command = opencode_command(args)
     elif agent == "codex":
         launch["codex_mode"] = codex_mode
