@@ -1,0 +1,228 @@
+"""/api/pm: agents (names, roles, models, soul files), tasks and the activity log.
+
+Starting tasks and posting results back to the PM is runner.py's job; these routes only record decisions."""
+from __future__ import annotations
+
+import asyncio
+import os
+import time
+from pathlib import Path
+
+from fastapi import APIRouter, HTTPException
+from pydantic import BaseModel
+
+from ..config import env, settings
+from ..files import inside_workspace
+from ..store import kv_get
+from . import db as pmdb
+from . import souls
+
+router = APIRouter(prefix="/api/pm")
+_db: pmdb.DB | None = None
+USAGE_FRESH = 15 * 60  # older Claude usage than this counts as unknown
+
+
+def db() -> pmdb.DB:
+    global _db
+    if _db is None:
+        _db = pmdb.DB(settings.data_dir / "pm.db")
+    return _db
+
+
+def agents_dir() -> Path:
+    return Path(env("AGENTS_DIR") or os.path.join(settings.workspaces[0], "agents")).expanduser()
+
+
+def claude_pct() -> float | None:
+    """The Claude 5-hour window's utilization, or None if Sidus hasn't read it recently."""
+    u = kv_get("last_usage") or {}
+    try:
+        from datetime import datetime
+        age = time.time() - datetime.fromisoformat(u["fetched_at"]).timestamp()
+    except (KeyError, TypeError, ValueError):
+        return None
+    if age > USAGE_FRESH:
+        return None
+    return next((l["utilization"] for l in u.get("limits", []) if l.get("key") == "five_hour"), None)
+
+
+async def _run(fn, *args):
+    try:
+        return await asyncio.to_thread(fn, *args)
+    except KeyError:
+        raise HTTPException(404, "Not found")
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+
+
+def _agent_view(a: dict, pct: float | None) -> dict:
+    a = dict(a)
+    a["needs_approval"] = pmdb.needs_approval(a, pct) if not a["is_pm"] else False
+    a["soul_path"] = str(souls.path(agents_dir(), a["id"]))
+    return a
+
+
+# ---------- agents ----------
+
+class AgentIn(BaseModel):
+    id: str = ""
+    nick: str | None = None
+    role: str | None = None
+    color: str | None = None
+    runtime: str | None = None
+    provider: str | None = None
+    server: str | None = None
+    model: str | None = None
+    tier: str | None = None
+    strengths: str | None = None
+    limits: str | None = None
+    auto: str | None = None
+    auto_limit: int | None = None
+    enabled: bool | None = None
+
+
+def _fields(body: AgentIn) -> dict:
+    return {k: v for k, v in body.model_dump(exclude={"id"}).items() if v is not None}
+
+
+@router.get("/agents")
+async def list_agents():
+    pct = claude_pct()
+    return {"agents": [_agent_view(a, pct) for a in await _run(db().agents)], "claude_pct": pct,
+            "colors": pmdb.COLORS}
+
+
+@router.post("/agents")
+async def add_agent(body: AgentIn):
+    a = await _run(db().add_agent, body.id, _fields(body))
+    return _agent_view(a, claude_pct())
+
+
+@router.patch("/agents/{agent_id}")
+async def update_agent(agent_id: str, body: AgentIn):
+    a = await _run(db().update_agent, agent_id, _fields(body))
+    return _agent_view(a, claude_pct())
+
+
+@router.delete("/agents/{agent_id}")
+async def delete_agent(agent_id: str):
+    await _run(db().delete_agent, agent_id)
+    return {"ok": True}
+
+
+def _agent_or_404(agent_id: str) -> dict:
+    a = db().agent(agent_id)
+    if not a:
+        raise KeyError(agent_id)
+    return a
+
+
+class SoulIn(BaseModel):
+    text: str
+
+
+@router.get("/agents/{agent_id}/soul")
+async def get_soul(agent_id: str):
+    a = await _run(_agent_or_404, agent_id)
+    return await _run(souls.read, agents_dir(), a)
+
+
+@router.put("/agents/{agent_id}/soul")
+async def put_soul(agent_id: str, body: SoulIn):
+    a = await _run(_agent_or_404, agent_id)
+    return await _run(souls.write, agents_dir(), a, body.text)
+
+
+@router.delete("/agents/{agent_id}/soul")
+async def reset_soul(agent_id: str):
+    a = await _run(_agent_or_404, agent_id)
+    return await _run(souls.reset, agents_dir(), a)
+
+
+# ---------- tasks ----------
+
+class TaskIn(BaseModel):
+    title: str
+    brief: str
+    agent: str
+    cwd: str
+    after: list[int] = []
+
+
+def create_task(title: str, brief: str, agent: str, cwd: str, after: list[int]) -> dict:
+    cwd = os.path.realpath(os.path.expanduser(cwd or ""))
+    if not os.path.isdir(cwd):
+        raise ValueError(f"Folder not found: {cwd}")
+    if not inside_workspace(cwd):
+        raise ValueError("The folder must be inside a workspace.")
+    return db().create_task(title, brief, agent, cwd, after)
+
+
+@router.get("/tasks")
+async def list_tasks(status: str = "", limit: int = 200):
+    return {"tasks": await _run(db().tasks, status or None, max(1, min(limit, 1000)))}
+
+
+@router.post("/tasks")
+async def add_task(body: TaskIn):
+    return await _run(create_task, body.title, body.brief, body.agent, body.cwd, body.after)
+
+
+@router.get("/tasks/{task_id}")
+async def get_task(task_id: int):
+    t = await _run(db().task, task_id)
+    if not t:
+        raise HTTPException(404, "No such task")
+    return t
+
+
+def approve(task_id: int, agent: str = "") -> dict:
+    d = db()
+    t = d.task(task_id)
+    if not t:
+        raise KeyError(task_id)
+    if t["status"] != "needs_ok":
+        raise ValueError("This task isn't waiting for approval.")
+    fields: dict = {"approved": time.time(), "status": "queued"}
+    if agent and agent != t["agent"]:
+        a = d.agent(agent)
+        if not a or a["is_pm"] or not a["enabled"]:
+            raise ValueError(f"No worker called {agent}.")
+        fields["agent"] = agent
+    t = d.set_task(task_id, **fields)
+    who = d.agent(t["agent"])
+    d.log("approval", f"You approved #{task_id} for {who['nick'] if who else t['agent']}", task=task_id, agent=t["agent"])
+    return t
+
+
+def cancel(task_id: int) -> dict:
+    d = db()
+    t = d.task(task_id)
+    if not t:
+        raise KeyError(task_id)
+    if t["status"] not in pmdb.OPEN:
+        raise ValueError("This task has already ended.")
+    t = d.set_task(task_id, status="cancelled", finished=time.time())
+    d.log("task", f"#{task_id} cancelled", task=task_id, agent=t["agent"])
+    return t
+
+
+class ApproveIn(BaseModel):
+    agent: str = ""
+
+
+@router.post("/tasks/{task_id}/approve")
+async def approve_task(task_id: int, body: ApproveIn):
+    return await _run(approve, task_id, body.agent)
+
+
+@router.post("/tasks/{task_id}/cancel")
+async def cancel_task(task_id: int):
+    return await _run(cancel, task_id)
+
+
+# ---------- activity ----------
+
+@router.get("/activity")
+async def activity(limit: int = 100, before: int = 0):
+    return {"events": await _run(db().events, max(1, min(limit, 500)), before or None)}

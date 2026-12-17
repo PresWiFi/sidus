@@ -18,6 +18,7 @@ from .providers.api import router as providers_router
 from .schedule_api import router as schedules_router
 from .agents import api as agents
 from .notify.api import router as notify_router
+from .pm.api import router as pm_router
 from .notify.service import notifier
 from . import schedules
 from .config import settings
@@ -94,6 +95,7 @@ app.include_router(providers_router)
 app.include_router(schedules_router)
 app.include_router(agents.router)
 app.include_router(notify_router)
+app.include_router(pm_router)
 
 
 def _authed(request_or_ws) -> bool:
