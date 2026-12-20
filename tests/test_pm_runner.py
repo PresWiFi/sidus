@@ -9,11 +9,11 @@ from conftest import WORKSPACE
 
 class FakeTmux:
     def __init__(self):
-        self.live, self.started, self.sent = {}, [], []
+        self.live, self.started, self.sent, self.killed = {}, [], [], []
 
     def new_session(self, cwd, **kw):
         self.started.append((cwd, kw))
-        self.live[kw["name"]] = {"name": kw["name"], "claude": {"status": "busy"}}
+        self.live[kw["name"]] = {"name": kw["name"], "claude": {"status": "busy"}, "agent": kw["agent"], "exit": None}
         return {"name": kw["name"], "claude_id": "c-" + kw["name"]}
 
     def list_sessions(self):
@@ -21,6 +21,10 @@ class FakeTmux:
 
     def send_text(self, name, text):
         self.sent.append((name, text))
+
+    def kill(self, name):
+        self.killed.append(name)
+        self.live.pop(name, None)
 
 
 @pytest.fixture
@@ -31,7 +35,8 @@ def env(tmp_path):
     notes = []
     r = pmrunner.Runner(d, tmp_path / "agents", tmp_path / "data", claude_pct=lambda: pct["v"],
                         notify=lambda t, b: notes.append(t), new_session=fake.new_session,
-                        list_sessions=fake.list_sessions, send_text=fake.send_text)
+                        list_sessions=fake.list_sessions, send_text=fake.send_text, kill=fake.kill,
+                        timeout=lambda: 3600)
     return d, r, fake, pct, notes
 
 
@@ -45,8 +50,8 @@ def test_pipeline_with_approval_and_report(env):
     cwd, kw = fake.started[0]
     assert kw["name"] == f"task-{a['id']}" and kw["agent"] == "claude" and kw["permission_mode"] == "bypassPermissions"
     mcp = json.loads(kw["extra_args"][1])["mcpServers"]["sidus"]
-    assert mcp["args"][-1] == "worker" and mcp["env"]["SIDUS_TASK_ID"] == str(a["id"])
-    assert kw["extra_args"][3].startswith("# Sirius")       # soul file appended to the system prompt
+    assert mcp["args"][-1] == "worker" and d.task_by_token(mcp["env"]["SIDUS_TOKEN"])["id"] == a["id"]
+    assert kw["extra_args"][-1].startswith("# Sirius")      # soul file appended to the system prompt
     assert (r.base / "principal-engineer" / "SOUL.md").exists()
     assert d.get_meta("claude_pct") == 20.0
     d.set_task(a["id"], status="done", result="Built and tested.", finished=1)
@@ -93,7 +98,7 @@ def test_one_task_at_a_time_per_worker(env):
 
 def test_local_worker_without_server_fails_cleanly(env):
     d, r, fake, pct, notes = env
-    d.update_agent("local-coder", {"enabled": True, "runtime": "opencode"})
+    d.update_agent("local-coder", {"enabled": True, "fallback": []})
     t = d.create_task("Edit", "e", "local-coder", str(WORKSPACE))
     r.tick()
     assert d.task(t["id"])["status"] == "failed" and "no model server" in d.task(t["id"])["result"]
@@ -101,8 +106,10 @@ def test_local_worker_without_server_fails_cleanly(env):
 
 def test_opencode_local_config(env, monkeypatch):
     d, r, fake, pct, notes = env
-    monkeypatch.setattr(pmrunner.local_servers, "get", lambda sid: {"id": sid, "name": "ZOMBIE", "url": "http://zombie:11434", "kind": "ollama"})
-    d.update_agent("local-coder", {"enabled": True, "runtime": "opencode", "server": "z1"})
+    from sidus.providers import ollama
+    monkeypatch.setattr(ollama, "get", lambda sid: {"id": sid, "name": "ZOMBIE", "url": "http://zombie:11434", "kind": "ollama"})
+    monkeypatch.setattr(ollama, "probe", lambda *a: {"ok": True, "models": [{"name": "qwen3.5:9b-32k"}]})
+    d.update_agent("local-coder", {"enabled": True, "server": "z1"})
     t = d.create_task("Edit", "e", "local-coder", str(WORKSPACE))
     r.tick()
     kw = fake.started[0][1]
@@ -116,7 +123,7 @@ def test_pm_session_kwargs(env):
     d, r, fake, pct, notes = env
     kw = pmrunner.pm_session_kwargs(d, r.base)
     assert kw["name"] == "pm" and kw["model"] == "sonnet"
-    assert json.loads(kw["extra_args"][1])["mcpServers"]["sidus"]["args"][-1] == "pm"
+    assert json.loads(kw["extra_args"][1])["mcpServers"]["sidus"]["args"][-1] == "manager"
 
 
 def test_trust_prompt_marks_task_blocked(env):
@@ -150,12 +157,93 @@ def test_idle_worker_nudged_then_blocked(env):
 def test_exited_worker_without_finish(env):
     d, r, fake, pct, notes = env
     r.capture = lambda name, lines: "Edited cli.py\nAll 9 tests pass.\n"
-    t = d.create_task("A", "a", "principal-engineer", str(WORKSPACE))
+    d.update_agent("builder", {"adapter": "opencode", "auto": "auto", "enabled": True})
+    t = d.create_task("A", "a", "builder", str(WORKSPACE))
     r.tick()
-    fake.live[f"task-{t['id']}"]["claude"] = None
+    tab = fake.live[f"task-{t['id']}"]
+    tab.update(claude=None)
     r.tick(now=d.task(t["id"])["started"] + 30)
+    assert d.task(t["id"])["status"] == "running"         # no exit code yet: still starting
+    tab["exit"] = 0
+    r.tick(now=d.task(t["id"])["started"] + 35)
     got = d.task(t["id"])
     assert got["status"] == "done" and "without calling finish" in got["result"] and "9 tests pass" in got["result"]
+
+
+@pytest.mark.parametrize("agent,code", [("opencode", 1), ("claude", 0), ("claude", 1), ("claude", None)])
+def test_worker_that_exits_early_failed(env, agent, code):
+    d, r, fake, pct, notes = env
+    r.capture = lambda name, lines: "Error: 429 rate limit exceeded"
+    d.update_agent("builder", {"adapter": agent, "auto": "auto", "enabled": True})
+    t = d.create_task("A", "a", "builder", str(WORKSPACE))
+    r.tick()
+    fake.live[f"task-{t['id']}"].update(claude=None, exit=code)
+    r.tick(now=d.task(t["id"])["started"] + 100)
+    assert d.task(t["id"])["status"] == "failed" and "429" in d.task(t["id"])["result"]
+
+
+def test_cancel_closes_the_tab(env):
+    d, r, fake, pct, notes = env
+    t = d.create_task("A", "a", "principal-engineer", str(WORKSPACE))
+    r.tick()
+    d.set_task(t["id"], status="cancelled")
+    r.tick()
+    assert fake.killed == [f"task-{t['id']}"] and d.task(t["id"])["status"] == "cancelled"
+
+
+def test_cancel_while_the_tab_opens(env):
+    d, r, fake, pct, notes = env
+    t = d.create_task("A", "a", "principal-engineer", str(WORKSPACE))
+
+    def slow(cwd, **kw):
+        out = fake.new_session(cwd, **kw)
+        d.set_task(t["id"], status="cancelled")
+        return out
+    r.new_session = slow
+    r.tick()
+    r.tick()
+    assert d.task(t["id"])["status"] == "cancelled" and fake.killed == [f"task-{t['id']}"]
+
+
+def test_task_out_of_time(env):
+    d, r, fake, pct, notes = env
+    t = d.create_task("A", "a", "principal-engineer", str(WORKSPACE))
+    r.tick()
+    r.tick(now=d.task(t["id"])["started"] + 3500)
+    assert d.task(t["id"])["status"] == "running"
+    r.tick(now=d.task(t["id"])["started"] + 3700)
+    assert d.task(t["id"])["status"] == "failed" and "60 minutes" in d.task(t["id"])["result"]
+    assert fake.killed == [f"task-{t['id']}"]
+
+
+def test_blocked_worker_back_at_work_keeps_its_place(env):
+    d, r, fake, pct, notes = env
+    a = d.create_task("A", "a", "principal-engineer", str(WORKSPACE))
+    r.tick()
+    d.set_task(a["id"], status="needs_you")
+    b = d.create_task("B", "b", "principal-engineer", str(WORKSPACE))
+    r.tick()
+    assert d.task(b["id"])["status"] == "queued"
+    fake.live[f"task-{a['id']}"]["claude"]["status"] = "idle"
+    r.tick()
+    assert d.task(b["id"])["status"] == "running"
+
+
+def test_restore_after_reboot(env):
+    d, r, fake, pct, notes = env
+    d.chat_seen("pm-chat")
+    for item in ({"claude_id": "pm-chat", "name": "hg-pm"}, {"claude_id": "other", "name": "pm"}):
+        kw = r.restore_options(item)
+        assert kw["name"] == "pm" and kw["resume"] == item["claude_id"] and "--mcp-config" in kw["extra_args"]
+    t = d.create_task("A", "a", "principal-engineer", str(WORKSPACE))
+    r.tick()
+    item = {"claude_id": f"c-task-{t['id']}", "name": f"task-{t['id']}"}
+    kw = r.restore_options(item)
+    assert kw["name"] == f"task-{t['id']}" and kw["resume"] == item["claude_id"] and "restarted" in kw["prompt"]
+    assert kw["permission_mode"] == "bypassPermissions" and "--mcp-config" in kw["extra_args"]
+    d.set_task(t["id"], status="done")
+    assert r.restore_options(item) is False
+    assert r.restore_options({"claude_id": "mine", "name": "hg-x"}) is None
 
 
 @pytest.fixture

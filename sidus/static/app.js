@@ -356,7 +356,7 @@ function renderSidebar() {
   }
   if (pinned.length) html += `<div class="group-label">Pinned</div>` + pinned.map(row).join("");
   buckets.forEach((b, i) => { if (b.length) html += `<div class="group-label">${groups[i][0]}</div>` + b.map(row).join(""); });
-  if (!items.length) html = `<div class="empty">${state.q ? "No chats match." : state.showArchived ? "No archived chats." : "No chats yet. Start one with “New chat”."}</div>`;
+  if (!items.length) html = `<div class="empty">${state.q ? "No chats match." : state.showArchived ? "No archived chats." : "No chats yet."}</div>`;
   list.innerHTML = html;
 }
 
@@ -395,7 +395,7 @@ $("#search").addEventListener("input", (e) => {
 });
 $("#project-filter").addEventListener("change", (e) => { state.project = e.target.value; renderSidebar(); });
 $("#show-archived").addEventListener("change", (e) => { state.showArchived = e.target.checked; renderSidebar(); });
-$("#new-session").addEventListener("click", () => { toggleSide(false); location.hash = "#/new"; });
+$("#new-session").addEventListener("click", () => { toggleSide(false); location.hash = "#/pm"; });
 $("#close-side").addEventListener("click", () => toggleSide(false));
 $("#scrim").addEventListener("click", () => toggleSide(false));
 $("#session-list").addEventListener("click", (e) => {
@@ -430,7 +430,7 @@ document.addEventListener("click", async (e) => {
   } else if (act === "menu") {
     toggleSide(true);
   } else if (act === "new") {
-    location.hash = "#/new";
+    location.hash = "#/pm";
   }
 });
 
@@ -510,7 +510,7 @@ function route() {
   else if (h === "#/scheduled") state.view = schedulesView();
   else if (h === "#/welcome") state.view = welcomeView();
   else if (h === "#/dashboard") state.view = dashboardView();
-  else { location.replace("#/"); return; }
+  else { location.replace("#/pm"); return; }   // home is the project manager
   renderSidebar();
   renderSideNav();
 }
@@ -518,7 +518,7 @@ window.addEventListener("hashchange", route);
 
 function topbar(title) {
   return `<div class="topbar"><button class="icon-btn" data-act="menu" aria-label="Open menu">☰</button>
-    <span class="t">${esc(title)}</span><button class="icon-btn" data-act="new" aria-label="New chat">+</button></div>`;
+    <span class="t">${esc(title)}</span><button class="icon-btn" data-act="new" aria-label="Message the project manager" title="Message the project manager">+</button></div>`;
 }
 
 /* ---------------- AI providers (welcome page + settings) ---------------- */
@@ -1152,7 +1152,7 @@ function dashboardView() {
     el.innerHTML = `
       <div class="page-head"><div><h1>${esc(state.me?.hostname || "Sidus")}</h1>
         <div class="muted">${running.length} running · ${state.sessions.filter((s) => !s.pending).length} sessions on record ${o ? "· " + statusLine(o) : ""}</div></div>
-        <button class="btn primary" data-act="new">+ New chat</button></div>
+        <button class="btn primary" data-act="new">Message ${esc(state.pm?.agent?.nick || "the project manager")}</button></div>
       ${state.restorable && !running.length ? `<div class="notice"><span>${state.restorable} session${state.restorable > 1 ? "s were" : " was"} running when Sidus last stopped.</span><span><button class="btn small ghost" data-act="dismiss-restore">Dismiss</button> <button class="btn primary small" data-act="restore">Restore</button></span></div>` : ""}
       ${running.length ? `<div class="card" style="margin-bottom:14px"><h2>Running sessions</h2><div class="run-grid">${runCards}</div></div>` : ""}
       <div class="grid">
@@ -2165,7 +2165,7 @@ function viewerView(params) {
 // Pages kept in their own file (agents.js) add hash routes through window.sidus.
 const pageRoutes = [];
 window.sidus = {
-  api, esc, toast, fmt, state, topbar, setMain, toggleSide, loadSessions, loadOverview, copyWithToast,
+  api, esc, toast, fmt, level, state, topbar, setMain, toggleSide, loadSessions, loadOverview, copyWithToast,
   localPath, viewHref, fileLinks, uploadFile, openNewSession, liveStatus, sessionHref, STATUS_TEXT, renderSideNav: () => renderSideNav(),
   registerRoute(pattern, view) { pageRoutes.push({ pattern, view }); },
 };
@@ -2175,8 +2175,10 @@ function renderSideNav() {
   const a = state.overview?.agents;
   const alert = a ? a.attention + a.failing : 0;
   const pm = state.pm;
+  $("#new-session").textContent = `Message ${pm?.agent?.nick || "project manager"}`;
   const links = [{ href: "#/dashboard", label: "Dashboard" }, { href: "#/pm", label: pm?.agent?.nick || "Project manager" },
     { href: "#/tasks", label: "Tasks", badge: pm?.needs_ok || 0, badgeTip: pm?.needs_ok ? `${pm.needs_ok} waiting for your OK` : "" },
+    { href: "#/activity", label: "Activity" }, { href: "#/costs", label: "Costs" },
     { href: "#/team", label: "Team" },
     { href: "#/agents", label: "Agents", badge: alert, badgeTip: a ? agentsBadgeTip(a) : "" },
     { href: "#/scheduled", label: "Scheduled tasks" }, { href: "#/phone", label: "Phone" }];
@@ -2193,6 +2195,7 @@ function agentsBadgeTip(a) {
   if (a.failing) parts.push(`${a.failing} failing`);
   return parts.join(", ");
 }
+$(".side-direct").addEventListener("click", () => toggleSide(false));
 $("#side-nav").addEventListener("click", (e) => { if (e.target.closest("a")) toggleSide(false); });
 
 /* ---------------- boot ---------------- */

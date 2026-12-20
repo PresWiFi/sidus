@@ -14,6 +14,7 @@ MAX_BYTES = 64 * 1024
 PERSONA = {
     "principal-engineer": "Senior and calm. Reads the code before changing it, explains each trade-off in a line, "
                           "and leaves the code cleaner than it found it.",
+    "engineer": "Practical. Reads the files the brief names, makes the smallest change that does the job, tests it.",
     "reviewer": "Direct and picky. Flags real bugs only, never style nits.",
     "local-coder": "Terse. Reports changes file by file.",
     "local-writer": "Friendly and clear. Writes for someone skimming.",
@@ -29,9 +30,7 @@ def default_soul(agent: dict) -> str:
                 "## Personality\nCalm and brief. Plain words, no filler. Say what you decided and why in one line.\n\n"
                 "## How you work\n"
                 "- Answer directly when you can.\n"
-                "- Hand off anything bigger than a quick answer, with a brief that stands on its own.\n"
-                "- Prefer local and free workers. Ask before paid ones.\n"
-                "- Send complex or risky coding to the principal engineer, and anything a worker has failed twice.\n"
+                "- Hand off real work with a goal that stands on its own. Pick the cheapest worker who will get it right.\n"
                 "- Check every result before you report it.\n"
                 "- Update the project's context file when a task finishes.\n")
     persona = PERSONA.get(agent["id"], "Focused and plain-spoken.")

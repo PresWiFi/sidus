@@ -64,12 +64,40 @@ To start on a repo, open **New session**, pick the parent folder, open **Clone f
 
 Every Claude Code and Codex session opens as a chat. The agent still runs as a normal CLI in a tmux tab: Sidus shows its transcript and types your messages into the tab. Plain shells and OpenCode tabs open as a terminal.
 
-- **New chat** starts Claude with your message. Pick the folder, model and permission mode under the message box. Codex, local models, plain shells and cloning are under **More options**.
+- Sidus opens on the project manager (Polaris by default), who answers or hands the work to a worker. **Direct chat with Claude** skips that and starts Claude with your message. Pick the folder, model and permission mode under the message box. Codex, local models, plain shells and cloning are under **More options**.
 - Replies appear a block at a time, when Claude Code writes them to its log, not word by word.
 - A message sent while Claude works is queued, and Claude reads it at its next step. **Stop** interrupts it.
 - A message to a stopped chat resumes it. If the agent has exited and something else is running in its tab, Sidus refuses to type there.
 - **Cards.** Sidus starts Claude with two hooks (`PreToolUse` for questions, `PermissionRequest` for everything else). They pass the request to Sidus through files in `<data>/asks` and wait for your answer. Permission prompts also stay open in the terminal, and you can answer in either place. A question shows only in the chat until you choose **Answer in the terminal**.
 - Sessions started before this version, and Codex, have no hooks. Their prompts show as a copy of the terminal screen with buttons for the keys.
+
+## Workers and platforms
+
+The project manager hands tasks to the workers on the **Team** page. A worker is only settings: name, role, platform, model, cost, approval, allowed folders, tasks at the same time, and on or off. Each task runs in its own tab.
+
+| Platform | Runs | Needs |
+|---|---|---|
+| Claude Code | `claude` | Your Claude plan |
+| Codex | `codex` | Your ChatGPT plan |
+| Local model | OpenCode | An Ollama or llama.cpp server from Settings |
+| OpenRouter | OpenCode | `SIDUS_OPENROUTER_KEY` |
+| OpenCode | OpenCode | A provider set up with `opencode auth login` |
+| Gemini CLI | | Not available yet |
+
+- A task has a goal, a folder, what has to be true when it's done, and optionally a time and a token budget. Its result has a status, a summary, the checks that were run, the changed files, tokens and cost.
+- A **code** task needs a git repository with at least one commit. It gets its own worktree and branch (`sidus/task-N-...`) from the last commit, so uncommitted changes and ignored files aren't in it. Sidus commits the worker's changes when the task ends, also when it failed or was cancelled.
+- Nothing reaches your checkout until you press **Merge** on the Tasks page. The project manager can only suggest it. A merge with conflicts, or over your uncommitted changes, is refused and changes nothing.
+- A **read** task (research, review) sees its folder read-only.
+- Workers run in a [sandbox](security.md#worker-sandbox) and can't hand out tasks themselves.
+- **Stop everything** cancels every open task, closes the tabs and holds new tasks until you press Resume. "Tasks at the same time" limits all workers together; each worker also has its own limit.
+- Another Claude Code session on this machine can hand out tasks too: the Team page shows the `claude mcp add` command.
+- A task fails when its CLI exits with an error, or when it runs longer than `SIDUS_TASK_TIMEOUT_MIN`. Cancelling closes the tab and everything it started.
+- **Routing.** A task is easy, normal or hard. Without a named worker, Sidus takes the cheapest one that fits: local and free models only for easy work, Opus only for hard work with a stated risk. From 70% of a week (or 80% of a shorter window) on one plan, the other plan is preferred; from 95% nothing new starts on it. The reason for every handoff is in the activity log and on the task.
+- **Fallback.** Each worker has a list of who takes over when its platform is down, signed out or at its limit, before or during a task. The new worker continues in the same copy of the project, and needs your OK if its own approval setting says so. Opus only takes over hard tasks, and free models only tasks marked as not private. If nobody can take over, the task waits for the limit to reset. The report to the project manager says who was replaced and why.
+- **Review.** With "Review when done" (or "Have it reviewed" on a finished task), the reviewer and the tester each check the branch in a throwaway copy before the result is reported, and it can't be merged until they are done. Whoever wrote the code doesn't review it. A reviewer set to ask first still asks.
+- **Activity** shows every task as a tree: who handed it out, who did it on which platform and model, who it moved on from, its reviews and the outcome, with a log under it.
+- **Costs** adds up tokens and money by worker, platform and task, including the project manager's own chats. Work on your Claude or ChatGPT plan is counted in tokens next to the plan's limits; only work paid per token has a price. OpenCode calculates that price, so your provider's bill is what counts.
+- To add a platform, add a module to `sidus/pm/adapters/`. `base.py` describes the interface and `codex.py` is a full example.
 
 ## How sessions work
 
@@ -133,6 +161,7 @@ Each `SIDUS_*` variable can also be given under its old name, `HANGAR_*`. The `S
 | `SIDUS_AUTORESTORE` | `false` (`true` in compose) | Resume the sessions that were running when Sidus last stopped. |
 | `SIDUS_CLAUDE_ARGS` | | Extra arguments for every new or resumed session. |
 | `ALLOW_SUDO` (build) | `true` | Docker only: give Claude sudo, with a permission prompt for each sudo command. |
+| `SIDUS_TASK_TIMEOUT_MIN` | `240` | Stop a worker's task after this many minutes. `0` turns it off. |
 | `SIDUS_CLAUDE_CMD` | `claude` | Path to the Claude Code binary. |
 | `SIDUS_GH_CMD` | `gh` | Path to the GitHub CLI, used to link GitHub and clone repos. |
 | `SIDUS_TMUX_SOCKET` | tmux default | Use a specific tmux server socket. |

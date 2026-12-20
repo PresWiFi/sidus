@@ -18,6 +18,7 @@ from .providers.api import router as providers_router
 from .schedule_api import router as schedules_router
 from .agents import api as agents
 from .notify.api import router as notify_router
+from .pm.adapters import codex as codex_adapter
 from .pm.api import router as pm_router
 from .chat import MAX_TEXT, router as chat_router
 from .notify.service import notifier
@@ -44,7 +45,8 @@ async def lifespan(app: FastAPI):
     await asyncio.to_thread(index.refresh, 0)
     await asyncio.to_thread(tmux.snapshot_for_restore)
     if settings.autorestore:
-        started = await asyncio.to_thread(tmux.restore, _resumable)
+        from .pm import api as pm_api
+        started = await asyncio.to_thread(tmux.restore, _resumable, pm_api.restore_options)
         if started:
             print(f"Restored {len(started)} session(s)", flush=True)
     notifier.start()
@@ -120,7 +122,7 @@ def _authed(request_or_ws) -> bool:
 @app.middleware("http")
 async def guard(request: Request, call_next):
     path = request.url.path
-    if path.startswith("/api/") and path not in PUBLIC_API:
+    if path.startswith("/api/") and path not in PUBLIC_API and path != "/api/pm/mcp":   # that one checks a token itself
         if not _authed(request):
             return JSONResponse({"detail": "Sign in required"}, status_code=401)
         # Custom header blocks cross-site form posts (browsers can't add it without a CORS preflight).
@@ -554,7 +556,7 @@ async def tmux_new(body: NewIn):
         raise HTTPException(400, "Unknown permission mode")
     if body.agent not in ("claude", "codex"):
         raise HTTPException(400, "Unknown agent")
-    if body.codex_mode not in tmux.CODEX_MODES:
+    if body.codex_mode not in codex_adapter.MODES:
         raise HTTPException(400, "Unknown Codex mode")
     if not _inside_workspace(body.cwd):
         raise HTTPException(403, "Outside the configured workspaces (SIDUS_WORKSPACES)")
@@ -622,7 +624,8 @@ async def tmux_preview(name: str, lines: int = 40):
 
 @app.post("/api/restore")
 async def restore():
-    return {"started": await asyncio.to_thread(tmux.restore, _resumable)}
+    from .pm import api as pm_api
+    return {"started": await asyncio.to_thread(tmux.restore, _resumable, pm_api.restore_options)}
 
 
 @app.post("/api/restore/dismiss")

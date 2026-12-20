@@ -74,6 +74,7 @@ function update_script() {
     CLEAN_INSTALL=1 fetch_and_deploy_gh_release "sidus" "PresWiFi/sidus" "tarball"
 
     msg_info "Installing Sidus Dependencies"
+    $STD apt install -y bubblewrap
     cd /opt/sidus
     $STD uv venv /opt/sidus/.venv
     $STD uv pip install -p /opt/sidus/.venv/bin/python -r requirements.txt

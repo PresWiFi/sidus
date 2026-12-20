@@ -445,7 +445,7 @@
     });
   }
 
-  /* ---------------- #/ and #/new: start a chat ---------------- */
+  /* ---------------- #/new: a direct chat, without the project manager ---------------- */
   function newChatView() {
     const spaces = state.me?.workspaces || [];
     const last = store.get("sidus.new.cwd");
@@ -453,7 +453,7 @@
     const label = (p) => p.split("/").filter(Boolean).slice(-2).join("/") || p;
     const pick = (id, title, options) => `<select class="pc-pick" id="${id}" title="${title}" aria-label="${title}">${options.map(([v, l]) =>
       `<option value="${esc(v)}"${store.get(`sidus.new.${id.slice(3)}`) === v ? " selected" : ""}>${esc(l)}</option>`).join("")}</select>`;
-    setMain(`${topbar("New chat")}<div class="pc-new" id="pc-new"><div class="pc-new-in"><h1>What are we working on?</h1>
+    setMain(`${topbar("Direct chat")}<div class="pc-new" id="pc-new"><div class="pc-new-in"><h1>What are we working on?</h1>
       <div id="nc-box"></div>
       <div class="pc-new-links"><button type="button" class="btn small ghost" id="nc-more">More options: Codex, local models, shell, clone a repo</button></div>
       <div id="nc-live"></div></div></div>`);
@@ -493,5 +493,5 @@
   }
 
   Object.assign(window.sidus, { mountChat, sessionChat, avatar });
-  window.sidus.registerRoute(/^#\/(new\/?)?$/, () => newChatView());
+  window.sidus.registerRoute(/^#\/new\/?$/, () => newChatView());
 })();

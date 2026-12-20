@@ -2,8 +2,10 @@
 running when the browser closes and any device can attach to it.
 
 tmux user options link a tmux session to its conversation: @sidus_claude holds the conversation ID (for
-Codex too, once Sidus has seen which log the Codex process writes), @sidus_agent is "claude" or "codex",
+Codex too, once Sidus has seen which log the Codex process writes), @sidus_agent names the CLI,
 and @sidus_launch holds how it was started (Codex mode, Ollama server and model) so resume can repeat it.
+
+How each CLI starts and how to see what it is doing is in pm/adapters.
 """
 from __future__ import annotations
 
@@ -11,7 +13,6 @@ import json
 import os
 import re
 import shlex
-import shutil
 import subprocess
 import threading
 import uuid
@@ -20,10 +21,9 @@ from pathlib import Path
 import psutil
 
 from . import asks
+from .pm import adapters
 from .config import settings
-from .codex_sessions import codex_index
-from .sessions import live_claude_processes
-from .store import all_meta, kv_get, kv_set, set_meta
+from .store import kv_get, kv_set
 
 CONF = Path(__file__).with_name("tmux.conf")
 SEP = "|~|"  # tmux escapes control characters in format output, so use printable text
@@ -77,7 +77,8 @@ def _opt(name: str) -> str:
 
 def list_sessions(with_live: bool = True) -> list[dict]:
     fmt = SEP.join(["#{session_name}", "#{session_created}", "#{session_attached}", "#{session_activity}",
-                    _opt("claude"), _opt("label"), "#{session_path}", _opt("agent"), _opt("launch")])
+                    _opt("claude"), _opt("label"), "#{session_path}", _opt("agent"), _opt("launch"),
+                    "#{@sidus_exit}"])
     out = run("list-sessions", "-F", fmt, check=False)
     sessions = {}
     for line in out.splitlines():
@@ -85,11 +86,13 @@ def list_sessions(with_live: bool = True) -> list[dict]:
         if len(parts) < 9:
             continue
         name, created, attached, activity, claude_id, label, path, agent, launch = parts[:9]
+        code = parts[9] if len(parts) > 9 else ""
         sessions[name] = {
             "name": name, "created": int(created or 0), "attached": int(attached or 0),
             "activity": int(activity or 0), "claude_id": claude_id or None, "label": label or None,
             "cwd": path, "sidus": bool(claude_id or label), "claude": None, "command": None,
             "agent": agent or ("claude" if claude_id else None), "launch": _launch(launch),
+            "exit": int(code) if code.isdigit() else None,   # the agent's exit code, once it has ended
         }
     if not sessions or not with_live:
         _remember_open(list(sessions.values()))
@@ -97,8 +100,7 @@ def list_sessions(with_live: bool = True) -> list[dict]:
 
     panes = run("list-panes", "-a", "-F", SEP.join(["#{session_name}", "#{pane_pid}", "#{pane_current_command}",
                                                     "#{pane_current_path}"]), check=False)
-    live = live_claude_processes()
-    open_asks = asks.pending()
+    scan: dict = {}
     for line in panes.splitlines():
         parts = line.split(SEP)
         if len(parts) < 4 or parts[0] not in sessions:
@@ -106,25 +108,10 @@ def list_sessions(with_live: bool = True) -> list[dict]:
         s = sessions[parts[0]]
         s["command"] = s["command"] or parts[2]
         s["cwd"] = parts[3] or s["cwd"]
-        if s["agent"] == "codex":
-            if parts[1].isdigit():
-                _codex_live(s, int(parts[1]))
-            continue
-        if s["agent"] == "opencode":
-            if parts[1].isdigit():
-                _opencode_live(s, int(parts[1]))
-            continue
-        info = _find_claude(int(parts[1]), live) if parts[1].isdigit() else None
-        if info:
-            # The running process is the source of truth: /clear or /resume inside Claude changes the ID.
-            s["claude"] = {"status": info.get("status"), "name": info.get("name"), "pid": info.get("pid")}
-            if info.get("sessionId") and info["sessionId"] != s["claude_id"]:
-                s["claude_id"] = info["sessionId"]
-                run("set-option", "-t", f"={s['name']}:", "@sidus_claude", s["claude_id"], check=False)
-            s["screen_status"] = info.get("status")
-            if any(a["kind"] == "question" for a in open_asks.get(s["claude_id"], [])):
-                s["asking"] = True
-                s["claude"]["status"] = "waiting"   # Claude Code says busy while the question's hook waits
+        # A plain shell counts as Claude's: someone may have started it there.
+        adapter = adapters.for_cli(s["agent"] or "claude")
+        if adapter and parts[1].isdigit():
+            adapter.live(s, int(parts[1]), scan)
     _remember_open(list(sessions.values()))
     return list(sessions.values())
 
@@ -137,49 +124,10 @@ def _launch(raw: str) -> dict:
     return v if isinstance(v, dict) else {}
 
 
-def _opencode_live(s: dict, pane_pid: int) -> None:
-    """OpenCode doesn't say whether it's working, so a running OpenCode process counts as working."""
-    try:
-        proc = psutil.Process(pane_pid)
-        procs = [proc] + proc.children(recursive=True)
-    except psutil.Error:
-        return
-    for p in procs:
-        try:
-            if "opencode" in p.name() or any("opencode" in a for a in p.cmdline()[:2]):
-                s["claude"] = {"status": "busy", "name": None, "pid": p.pid}
-                return
-        except psutil.Error:
-            continue
-
-
-def _codex_live(s: dict, pane_pid: int) -> None:
-    """Finds the Codex process under the pane and the rollout log it has open, which names the session."""
-    try:
-        proc = psutil.Process(pane_pid)
-        procs = [proc] + proc.children(recursive=True)
-    except psutil.Error:
-        return
-    root = str(settings.codex_home / "sessions")
-    for p in procs:
-        try:
-            if "codex" not in p.name():
-                continue
-            files = [f.path for f in p.open_files() if f.path.startswith(root) and "/rollout-" in f.path]
-        except psutil.Error:
-            continue
-        sid = codex_index.session_for_file(files[0]) if files else None
-        sess = codex_index.get(sid) if sid else None
-        s["claude"] = {"status": "busy" if sess and sess.task_open else "idle", "name": None, "pid": p.pid}
-        if sid and sid != s["claude_id"]:
-            s["claude_id"] = sid
-            run("set-option", "-t", f"={s['name']}:", "@sidus_claude", sid, check=False)
-            launch = {k: v for k, v in s["launch"].items() if k != "label"}
-            remember_launch(sid, {"agent": "codex", **launch})
-            # Codex has no --name, so the name typed in Sidus becomes the session's display name.
-            if s["launch"].get("label") and not (all_meta().get(sid) or {}).get("name"):
-                set_meta(sid, name=s["launch"]["label"])
-        return
+def link(session: dict, conversation: str) -> None:
+    """Record which conversation a tab shows."""
+    session["claude_id"] = conversation
+    run("set-option", "-t", f"={session['name']}:", "@sidus_claude", conversation, check=False)
 
 
 def remember_launch(session_id: str, launch: dict) -> None:
@@ -192,20 +140,6 @@ def remember_launch(session_id: str, launch: dict) -> None:
 
 def launch_for(session_id: str) -> dict:
     return (kv_get("session_launch", {}) or {}).get(session_id, {})
-
-
-def _find_claude(pane_pid: int, live: dict[int, dict]) -> dict | None:
-    if not live:
-        return None
-    try:
-        proc = psutil.Process(pane_pid)
-        procs = [proc] + proc.children(recursive=True)
-    except psutil.Error:
-        return None
-    for p in procs:
-        if p.pid in live:
-            return live[p.pid]
-    return None
 
 
 def _remember_open(sessions: list[dict]) -> None:
@@ -234,6 +168,14 @@ def dismiss_restore() -> None:
     kv_set("restore_candidates", [])
 
 
+def _then_shell(command: str, agent: str) -> str:
+    """The agent's command, then a shell in its place so the tab stays usable. The exit code goes into the tmux
+    option @sidus_exit, where list_sessions finds it."""
+    note = f"{agent} exited. This is a shell in the same folder. Type exit to close the session."
+    return (f"{command}; tmux set-option -t \"$TMUX_PANE\" @sidus_exit $? 2>/dev/null; "
+            f"printf '\\n\\033[2m%s\\033[0m\\n' {shlex.quote(note)}; exec \"${{SHELL:-/bin/bash}}\" -l")
+
+
 LONG_PROMPT = 4000   # characters; tmux refuses commands over about 16 KB
 
 
@@ -250,41 +192,24 @@ def _prompt_word(prompt: str) -> str:
     return f'"$(cat {p}; rm -f {p})"'
 
 
-def claude_command(extra: list[str], prompt: str = "") -> str:
-    """Shell command that runs Claude and then leaves a shell behind, so the session stays usable."""
-    args = asks.with_hooks(shlex.split(settings.claude_base_args) + shlex.split(settings.claude_args) + extra)
-    claude = " ".join([shlex.quote(settings.claude_cmd)] + [shlex.quote(a) for a in args])
+def _in_box(exe: str, args: list[str], box, names) -> str:
+    return (box.prefix(names) + " " if box else "") + " ".join(shlex.quote(a) for a in [exe, *args])
+
+
+def claude_command(extra: list[str], prompt: str = "", box=None, names=()) -> str:
+    args = shlex.split(settings.claude_base_args) + shlex.split(settings.claude_args) + extra
+    if not box:   # the hooks hand questions to the chat through files a sandbox can't reach
+        args = asks.with_hooks(args)
+    claude = _in_box(box.tool(settings.claude_cmd) if box else settings.claude_cmd, args, box, names)
     if prompt:
         claude += f" -- {_prompt_word(prompt)}"  # "--" so options that take several values can't swallow the prompt
-    note = "Claude exited. This is a shell in the same folder. Type exit to close the session."
-    return f"{claude}; printf '\\n\\033[2m%s\\033[0m\\n' {shlex.quote(note)}; exec \"${{SHELL:-/bin/bash}}\" -l"
+    return _then_shell(claude, "Claude")
 
 
-CODEX_MODES = {
-    # Codex's sandbox can't run in Docker (no user namespaces). "ask": commands fail in the sandbox and
-    # Codex then asks to run them outside it. "full": no sandbox, commands run without asking.
-    "ask": ["-s", "workspace-write", "-a", "on-request"],
-    "full": ["-s", "danger-full-access", "-a", "on-request"],
-}
-
-
-def opencode_command(args: list[str]) -> str:
-    exe = shutil.which(settings.opencode_cmd) or settings.opencode_cmd
-    if not shutil.which(exe):
-        raise TmuxError("OpenCode isn't installed (npm install -g opencode-ai, or set SIDUS_OPENCODE_CMD).")
-    cmd = " ".join(shlex.quote(a) for a in [exe, *args])
-    note = "OpenCode exited. This is a shell in the same folder. Type exit to close the session."
-    return f"{cmd}; printf '\\n\\033[2m%s\\033[0m\\n' {shlex.quote(note)}; exec \"${{SHELL:-/bin/bash}}\" -l"
-
-
-def codex_command(args: list[str]) -> str:
-    from .providers import codex
-    exe = codex.binary()
-    if not exe:
-        raise TmuxError("Codex isn't installed. Link ChatGPT in Settings first.")
-    cmd = " ".join(shlex.quote(a) for a in [exe, *args])
-    note = "Codex exited. This is a shell in the same folder. Type exit to close the session."
-    return f"{cmd}; printf '\\n\\033[2m%s\\033[0m\\n' {shlex.quote(note)}; exec \"${{SHELL:-/bin/bash}}\" -l"
+def cli_command(exe: str, args: list[str], name: str, box=None, names=()) -> str:
+    """Shell command that runs a CLI and then leaves a shell behind. `box` runs it in a sandbox (pm/sandbox.py), where
+    it only gets the environment variables in `names`."""
+    return _then_shell(_in_box(exe, args, box, names), name)
 
 
 _new_lock = threading.Lock()
@@ -301,7 +226,7 @@ def _new_session(cwd: str, *, label: str = "", resume: str | None = None, fork: 
                  model: str = "", permission_mode: str = "", shell_only: bool = False, prompt: str = "",
                  agent: str = "claude", codex_mode: str = "ask", ollama: dict | None = None,
                  name: str | None = None, task: str | None = None, unattended: bool = False,
-                 extra_args: list[str] | None = None, extra_env: dict | None = None) -> dict:
+                 extra_args: list[str] | None = None, extra_env: dict | None = None, box=None) -> dict:
     """Start Claude, Codex, or a plain shell in a new tmux session. `prompt` is sent as the opening message.
     `ollama` is {"server": id, "url": base url, "model": name, "kind": "ollama" | "llamacpp", "api_key": ""}
     to run the agent on a local model server's model.
@@ -309,14 +234,13 @@ def _new_session(cwd: str, *, label: str = "", resume: str | None = None, fork: 
     skips Claude Code's bypass-permissions confirmation (scheduled tasks run with nobody watching).
     `extra_args` go on the agent's command line, `extra_env` into its environment (PM tasks use both).
     agent="opencode" runs OpenCode with `model` as provider/model and its config in extra_env OPENCODE_CONFIG;
-    it can't be resumed."""
+    it can't be resumed. `agent` is any CLI that has an adapter in pm/adapters."""
     cwd = os.path.realpath(os.path.expanduser(cwd))
     if not os.path.isdir(cwd):
         raise TmuxError(f"Folder not found: {cwd}")
-    if agent not in ("claude", "codex", "opencode"):
+    adapter = adapters.for_cli(agent)
+    if not adapter or adapter.stub or adapter.cli != agent:
         raise TmuxError(f"Unknown agent: {agent}")
-    if codex_mode not in CODEX_MODES:
-        raise TmuxError(f"Unknown Codex mode: {codex_mode}")
     if name is not None:
         if not valid_name(name) or name in {s["name"] for s in list_sessions(with_live=False)}:
             raise TmuxError(f"Session {name} already exists")
@@ -338,70 +262,14 @@ def _new_session(cwd: str, *, label: str = "", resume: str | None = None, fork: 
     if shell_only:
         command = 'exec "${SHELL:-/bin/bash}" -l'
         launch = {}
-    elif agent == "opencode":
-        if resume:
-            raise TmuxError("OpenCode sessions can't be resumed from Sidus.")
-        if unattended:
-            # `opencode run` exits when the model stops, so Sidus can tell the task ended; the tab keeps its output.
-            args = ["run", "--dir", cwd, *(["-m", model] if model else []), *(extra_args or []),
-                    *(["--title", label] if label else []), *([prompt] if prompt else [])]
-        else:
-            args = [cwd, *(["-m", model] if model else []), *(extra_args or []), *(["--prompt", prompt] if prompt else [])]
-        command = opencode_command(args)
-    elif agent == "codex":
-        launch["codex_mode"] = codex_mode
-        if label and not resume:
-            launch["label"] = label
-        flags = ["--no-daemon", *CODEX_MODES[codex_mode]]
-        if ollama and local_kind == "llamacpp":
-            # A custom provider on llama-server's Responses API.
-            flags += ["-c", 'model_provider="llamacpp"', "-c", 'model_providers.llamacpp.name="llama.cpp"',
-                      "-c", f"model_providers.llamacpp.base_url={json.dumps(ollama['url'].rstrip('/') + '/v1')}"]
-            if ollama.get("api_key"):
-                env["LLAMACPP_API_KEY"] = ollama["api_key"]
-                flags += ["-c", 'model_providers.llamacpp.env_key="LLAMACPP_API_KEY"']
-        elif ollama:
-            env["CODEX_OSS_BASE_URL"] = ollama["url"].rstrip("/") + "/v1"
-            flags += ["-c", 'model_provider="ollama"']
-        if model:
-            flags += ["-m", model]
-        flags += extra_args or []
-        if resume:
-            args = ["fork" if fork else "resume", *flags, "--", resume] + ([prompt] if prompt else [])
-            claude_id = "" if fork else resume
-        else:
-            args = flags + (["--", prompt] if prompt else [])
-        command = codex_command(args)
     else:
-        if ollama:
-            env.update({"ANTHROPIC_BASE_URL": ollama["url"].rstrip("/"),
-                        "ANTHROPIC_AUTH_TOKEN": ollama.get("api_key") or local_kind, "ANTHROPIC_API_KEY": ""})
-            if local_kind == "llamacpp":
-                # Claude Code sends background requests to a Haiku model by name; send them to this one instead.
-                env["ANTHROPIC_DEFAULT_HAIKU_MODEL"] = ollama["model"]
-                # It doesn't know local models' context size and assumes 200k; give it the real one so it
-                # compacts in time.
-                from .providers import ollama as servers
-                n_ctx = servers.context_tokens(ollama, ollama["model"])
-                if n_ctx:
-                    env["CLAUDE_CODE_MAX_CONTEXT_TOKENS"] = str(n_ctx)
-        if resume:
-            claude_id = resume
-            extra = ["--resume", resume] + (["--fork-session"] if fork else [])
-        else:
-            claude_id = str(uuid.uuid4())
-            extra = ["--session-id", claude_id]
-            if label:
-                extra += ["--name", label]
-        if model:
-            extra += ["--model", model]
-        if permission_mode:
-            extra += ["--permission-mode", permission_mode]
-        extra += extra_args or []
-        if unattended and permission_mode == "bypassPermissions":
-            # Otherwise Claude Code stops at a confirmation screen nobody is there to answer.
-            extra += ["--settings", '{"skipDangerousModePermissionPrompt":true}']
-        command = claude_command(extra, prompt)
+        started = adapter.command(adapters.Launch(
+            cwd=cwd, prompt=prompt, label=label, model=model, resume=resume, fork=fork, permission_mode=permission_mode,
+            codex_mode=codex_mode, ollama=ollama, unattended=unattended, extra_args=list(extra_args or []),
+            extra_env=dict(extra_env or {}), box=box))
+        command, claude_id = started.command, started.conversation
+        env.update(started.env)
+        launch.update(started.remember)
 
     env.update(extra_env or {})
     env_args = [a for k, v in env.items() for a in ("-e", f"{k}={v}")]
@@ -413,8 +281,10 @@ def _new_session(cwd: str, *, label: str = "", resume: str | None = None, fork: 
             remember_launch(claude_id, launch)
     if not shell_only:
         run("set-option", "-t", target, "@sidus_agent", agent, check=False)
-        run("set-option", "-t", target, "@sidus_launch", json.dumps({k: v for k, v in launch.items() if k != "agent"}),
-            check=False)
+        shown = {k: v for k, v in launch.items() if k != "agent"}
+        if box:
+            shown["box"] = str(box.state)   # only for this tab: resumed as a plain chat, it has no sandbox
+        run("set-option", "-t", target, "@sidus_launch", json.dumps(shown), check=False)
     run("set-option", "-t", target, "@sidus_label", label or Path(cwd).name, check=False)
     # Sidus draws its own header, so hide tmux's status bar in sessions it owns.
     run("set-option", "-t", target, "status", "off", check=False)
@@ -428,6 +298,30 @@ def find_by_claude(claude_id: str) -> dict | None:
 
 def kill(name: str) -> None:
     run("kill-session", "-t", f"={name}")
+
+
+def stop(name: str, wait: float = 3) -> None:
+    """Close a tab and everything it started. Closing the tab alone can leave an agent's commands running."""
+    procs: list[psutil.Process] = []
+    for pid in run("list-panes", "-s", "-t", f"={name}", "-F", "#{pane_pid}", check=False).split():
+        try:
+            p = psutil.Process(int(pid))
+            procs += [p, *p.children(recursive=True)]
+        except (psutil.Error, ValueError):
+            continue
+    kill(name)
+    _, left = psutil.wait_procs(procs, timeout=wait)
+    for p in left:
+        try:
+            p.terminate()
+        except psutil.Error:
+            pass
+    _, left = psutil.wait_procs(left, timeout=wait)
+    for p in left:
+        try:
+            p.kill()
+        except psutil.Error:
+            pass
 
 
 def capture(name: str, lines: int = 60) -> str:
@@ -479,17 +373,23 @@ def attach_argv(name: str) -> list[str]:
     return base_cmd() + ["attach-session", "-t", f"={name}"]
 
 
-def restore(resumable=None) -> list[str]:
+def restore(resumable=None, options=None) -> list[str]:
     """Resume the Claude sessions that were open when Sidus last stopped and aren't running now.
-    `resumable` filters out sessions without a conversation log (they have nothing to resume)."""
+    `resumable` filters out sessions without a conversation log (they have nothing to resume). `options(item)` may return new_session arguments for a tab that
+    needs more than a plain resume, or False to leave it closed."""
     started = []
     for item in restore_candidates():
         cid, cwd = item["claude_id"], item.get("cwd")
-        if not cwd or not os.path.isdir(cwd) or (resumable and not resumable(cid)):
+        if resumable and not resumable(cid):
+            continue
+        special = options(item) if options else None
+        if special:
+            cwd = special.pop("cwd", cwd)
+        if special is False or not cwd or not os.path.isdir(cwd):
             continue
         try:
-            new_session(cwd, label=item.get("name", "").removeprefix("hg-"), resume=cid,
-                        **resume_options(cid, item.get("agent") or "claude"))
+            new_session(cwd, **(special or {"label": item.get("name", "").removeprefix("hg-"), "resume": cid,
+                                            **resume_options(cid, item.get("agent") or "claude")}))
             started.append(cid)
         except TmuxError:
             continue

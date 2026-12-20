@@ -17,6 +17,7 @@ msg_info "Installing Dependencies"
 $STD apt install -y \
   git \
   tmux \
+  bubblewrap \
   zstd \
   ripgrep
 msg_ok "Installed Dependencies"

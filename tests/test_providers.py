@@ -106,7 +106,9 @@ def test_claude_success_but_no_login_found(claude_says_ok, client):
 def test_claude_unwritable_folder_blocks_sign_in(fake_claude, client, tmp_path, monkeypatch):
     locked = tmp_path / "locked"
     locked.mkdir()
-    locked.chmod(0o555)
+    # Not chmod: root can write to a read-only folder, so the test would fail when run as root.
+    access = claude.os.access
+    monkeypatch.setattr(claude.os, "access", lambda p, *a, **kw: str(p) != str(locked) and access(p, *a, **kw))
     monkeypatch.setattr(settings, "claude_dir", locked)
     claude._cache = None
     try:
@@ -115,7 +117,6 @@ def test_claude_unwritable_folder_blocks_sign_in(fake_claude, client, tmp_path, 
         r = client.post("/api/providers/claude/login")
         assert r.status_code == 409 and "can't write to" in r.json()["detail"]
     finally:
-        locked.chmod(0o755)
         claude._cache = None
 
 

@@ -9,11 +9,15 @@ WORKSPACE.mkdir()
 # Drop the host's settings (this may run inside a Sidus container), including pre-rename HANGAR_ names.
 for _k in [k for k in os.environ if k.startswith(("SIDUS_", "HANGAR_"))]:
     del os.environ[_k]
+_bwrap = os.environ.get("TEST_BWRAP")   # bubblewrap somewhere else than on PATH
+if _bwrap:
+    os.environ["SIDUS_BWRAP"] = _bwrap
 os.environ.update({
     "SIDUS_DATA_DIR": str(_TMP / "data"),
     "CLAUDE_CONFIG_DIR": str(_TMP / "claude"),
     "SIDUS_PASSWORD": "test-password",
     "SIDUS_WORKSPACES": str(WORKSPACE),
+    "SIDUS_SANDBOX": "off",   # tests/test_pm_sandbox.py turns it on
     "SIDUS_TMUX_SOCKET": str(_TMP / "tmux.sock"),
 })
 

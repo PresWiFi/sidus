@@ -10,7 +10,7 @@ If Sidus is useful to you, [star the repository](https://github.com/PresWiFi/sid
 
 ## Features
 
-- **Chats.** Start one by typing a message, like in the Claude app. Questions, permission requests and plans show up as cards you answer in the chat. Underneath, each chat is the real `claude` CLI in tmux, and its live terminal is one tab away.
+- **Chats.** Message the project manager, who answers or hands work to other agents, or start a direct chat with Claude. Questions, permission requests and plans show up as cards you answer in the chat. Underneath, each chat is the real `claude` CLI in tmux, and its live terminal is one tab away.
 - **Every session in a sidebar**, titled automatically and searchable. Send a message to a stopped one to continue it.
 - **Resume or fork** any past Claude Code or Codex conversation. Running sessions come back after a restart.
 - **Usage dashboard**: your Claude and ChatGPT plan limits, when they reset, and daily token activity.
