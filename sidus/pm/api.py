@@ -16,7 +16,7 @@ from pydantic import BaseModel
 from ..config import env, settings
 from ..files import inside_workspace
 from ..store import kv_get
-from .. import tmux
+from .. import asks, tmux
 from . import db as pmdb
 from . import runner as pmrunner
 from . import souls
@@ -318,7 +318,10 @@ def pm_chat() -> dict:
             question = tmux.capture(pmrunner.PM_SESSION, 30)
         except tmux.TmuxError:
             pass
-    return {"session": live["name"] if live else None, "status": status, "items": items, "tasks": tasks,
+    open_asks = asks.pending().get((live or {}).get("claude_id") or "", [])
+    if (live or {}).get("screen_status") != "waiting":
+        open_asks = [a for a in open_asks if a["kind"] == "question"]
+    return {"asks": open_asks, "session": live["name"] if live else None, "status": status, "items": items, "tasks": tasks,
             "claude_id": (live or {}).get("claude_id"), "rotation": bool(db().get_meta("rotation")),
             "previous": next((c for c in db().chats(5) if c["ended"]), None),
             "pm": db().pm(),
@@ -350,6 +353,14 @@ class SendIn(BaseModel):
     key: str = ""
 
 
+def _say(text: str) -> bool:
+    from ..chat import deliver
+    live = next((x for x in tmux.list_sessions() if x["name"] == pmrunner.PM_SESSION), None)
+    if not live:
+        raise ValueError("The chat isn't running yet.")
+    return deliver(live, text)
+
+
 @router.post("/send")
 async def send(body: SendIn):
     """Type a message into the PM's chat, or press one key (to answer a question or interrupt)."""
@@ -357,19 +368,12 @@ async def send(body: SendIn):
         if body.key:
             await _run(tmux.send_key, pmrunner.PM_SESSION, body.key)
         elif body.text.strip():
-            await _run(tmux.send_text, pmrunner.PM_SESSION, body.text.strip()[:100_000])
+            return {"ok": True, "answered": await _run(_say, body.text.strip()[:100_000])}
         else:
             raise HTTPException(400, "Nothing to send")
     except tmux.TmuxError as e:
         raise HTTPException(400, str(e))
     return {"ok": True}
-
-
-def uploads_dir() -> str:
-    """Today's folder for files attached in the PM chat: <first workspace>/.sidus/uploads/YYYY-MM-DD."""
-    d = Path(settings.workspaces[0]) / ".sidus" / "uploads" / time.strftime("%Y-%m-%d")
-    d.mkdir(parents=True, exist_ok=True)
-    return str(d)
 
 
 def chat_list() -> dict:
@@ -419,11 +423,6 @@ async def new_chat():
         raise HTTPException(409, "A new chat is already being started")
     db().set_meta("rotate_now", True)
     return {"ok": True}
-
-
-@router.post("/uploads")
-async def uploads():
-    return {"dir": await _run(uploads_dir), "cwd": settings.workspaces[0]}
 
 
 @router.post("/session")

@@ -291,10 +291,10 @@ async function loadOverview() {
 function liveStatus(s) {
   const t = s.tmux;
   if (!t) return null;
-  if (t.claude) return t.claude.status === "busy" ? "busy" : "idle";
+  if (t.claude) return ["busy", "waiting"].includes(t.claude.status) ? t.claude.status : "idle";
   return "shell";
 }
-const STATUS_TEXT = { busy: "Working", idle: "Waiting", shell: "Shell" };
+const STATUS_TEXT = { busy: "Working", waiting: "Needs you", idle: "Ready", shell: "Shell" };
 /* Codex limit windows come in minutes: 300 = 5 hours, 10080 = a week, 43200 = 30 days. */
 const windowShort = (m) => ({ 300: "5h", 10080: "7d", 43200: "30d" }[m] || (m ? (m % 1440 ? `${Math.round(m / 60)}h` : `${m / 1440}d`) : ""));
 const windowLong = (m) => ({ 300: "5-hour limit", 10080: "Weekly limit", 43200: "30-day limit" }[m] || (m ? `${windowShort(m)} limit` : "Limit"));
@@ -356,7 +356,7 @@ function renderSidebar() {
   }
   if (pinned.length) html += `<div class="group-label">Pinned</div>` + pinned.map(row).join("");
   buckets.forEach((b, i) => { if (b.length) html += `<div class="group-label">${groups[i][0]}</div>` + b.map(row).join(""); });
-  if (!items.length) html = `<div class="empty">${state.q ? "No sessions match." : state.showArchived ? "No archived sessions." : "No sessions yet. Start one with “New session”."}</div>`;
+  if (!items.length) html = `<div class="empty">${state.q ? "No chats match." : state.showArchived ? "No archived chats." : "No chats yet. Start one with “New chat”."}</div>`;
   list.innerHTML = html;
 }
 
@@ -395,7 +395,7 @@ $("#search").addEventListener("input", (e) => {
 });
 $("#project-filter").addEventListener("change", (e) => { state.project = e.target.value; renderSidebar(); });
 $("#show-archived").addEventListener("change", (e) => { state.showArchived = e.target.checked; renderSidebar(); });
-$("#new-session").addEventListener("click", () => openNewSession());
+$("#new-session").addEventListener("click", () => { toggleSide(false); location.hash = "#/new"; });
 $("#close-side").addEventListener("click", () => toggleSide(false));
 $("#scrim").addEventListener("click", () => toggleSide(false));
 $("#session-list").addEventListener("click", (e) => {
@@ -430,7 +430,7 @@ document.addEventListener("click", async (e) => {
   } else if (act === "menu") {
     toggleSide(true);
   } else if (act === "new") {
-    openNewSession();
+    location.hash = "#/new";
   }
 });
 
@@ -509,7 +509,8 @@ function route() {
   else if (h === "#/settings") state.view = settingsView();
   else if (h === "#/scheduled") state.view = schedulesView();
   else if (h === "#/welcome") state.view = welcomeView();
-  else state.view = dashboardView();
+  else if (h === "#/dashboard") state.view = dashboardView();
+  else { location.replace("#/"); return; }
   renderSidebar();
   renderSideNav();
 }
@@ -517,7 +518,7 @@ window.addEventListener("hashchange", route);
 
 function topbar(title) {
   return `<div class="topbar"><button class="icon-btn" data-act="menu" aria-label="Open menu">☰</button>
-    <span class="t">${esc(title)}</span><button class="icon-btn" data-act="new" aria-label="New session">+</button></div>`;
+    <span class="t">${esc(title)}</span><button class="icon-btn" data-act="new" aria-label="New chat">+</button></div>`;
 }
 
 /* ---------------- AI providers (welcome page + settings) ---------------- */
@@ -1025,7 +1026,7 @@ function settingsView() {
 /* ---------------- dashboard ---------------- */
 
 function dashboardView() {
-  setMain(`${topbar("Sidus")}<div class="scroll"><div class="page" id="dash"></div></div>`);
+  setMain(`${topbar("Dashboard")}<div class="scroll"><div class="page" id="dash"></div></div>`);
   const previews = {};
   let disposed = false;
 
@@ -1151,7 +1152,7 @@ function dashboardView() {
     el.innerHTML = `
       <div class="page-head"><div><h1>${esc(state.me?.hostname || "Sidus")}</h1>
         <div class="muted">${running.length} running · ${state.sessions.filter((s) => !s.pending).length} sessions on record ${o ? "· " + statusLine(o) : ""}</div></div>
-        <button class="btn primary" data-act="new">+ New session</button></div>
+        <button class="btn primary" data-act="new">+ New chat</button></div>
       ${state.restorable && !running.length ? `<div class="notice"><span>${state.restorable} session${state.restorable > 1 ? "s were" : " was"} running when Sidus last stopped.</span><span><button class="btn small ghost" data-act="dismiss-restore">Dismiss</button> <button class="btn primary small" data-act="restore">Restore</button></span></div>` : ""}
       ${running.length ? `<div class="card" style="margin-bottom:14px"><h2>Running sessions</h2><div class="run-grid">${runCards}</div></div>` : ""}
       <div class="grid">
@@ -1182,8 +1183,9 @@ function sessionView({ id, tmuxName }) {
   let disposed = false;
   let term = null;
   let tab = null;
-  let lastTranscriptKey = "";
-  let trTimer = null;
+  let chat = null;          // the Chat tab (chat.js)
+  let lastTab = null;       // the tmux tab this chat was last seen in, to follow /clear
+  let headHtml = "";
   let filesDir = null;      // folder shown in the Files tab
   let showHidden = false;
 
@@ -1197,7 +1199,13 @@ function sessionView({ id, tmuxName }) {
       .catch(() => { if (!disposed) { setMain(`${topbar("Not found")}<div class="page"><h1>Session not found</h1><p class="muted">It may have been deleted. <a href="#/">Back to dashboard</a></p></div>`); } });
   }
 
-  function renderHead() {
+  /* Plain shells and OpenCode have no transcript to show as a chat. */
+  function hasChat() {
+    if (s.agent === "opencode" || s.tmux?.agent === "opencode") return false;
+    return !!s.id || ["claude", "codex"].includes(s.tmux?.agent);
+  }
+
+  function renderHead(force = false) {
     const el = $("#s-head");
     if (!el) return;
     const live = s.tmux;
@@ -1215,10 +1223,8 @@ function sessionView({ id, tmuxName }) {
       live && `<span class="hide-sm">tmux: ${esc(live.name)}</span>`,
     ].filter(Boolean).join("");
     const actions = [];
-    if (live) {
-      actions.push(`<span class="badge"><span class="dot ${st}"></span>${STATUS_TEXT[st] || "Running"}</span>`);
-    } else if (s.id && !s.pending) {
-      actions.push(`<button class="btn primary small" id="resume">▶ Resume</button>`);
+    if (!live && s.id && !s.pending) {
+      actions.push(`<button class="btn small" id="resume" title="Start it again without sending a message">Resume</button>`);
     }
     if (s.id && !s.pending) actions.push(`<button class="btn small" id="fork" title="Start a copy of this conversation with a new ID">Fork</button>`);
     if (s.id) {
@@ -1227,11 +1233,15 @@ function sessionView({ id, tmuxName }) {
       actions.push(`<button class="btn small ghost" id="copy" title="Copy the command to resume this session in any terminal">Copy resume cmd</button>`);
     }
     if (live) actions.push(`<button class="btn small danger" id="kill" title="Close the tmux session (the conversation stays resumable)">Stop</button>`);
-    const tabs = [live && "terminal", s.id && !s.pending && "transcript", folder() && "files", s.id && "notes"].filter(Boolean);
-    el.innerHTML = `<div class="s-head-top"><div style="min-width:0;flex:1">
-        <h1>${s.id ? `<button id="rename" title="Rename">${esc(s.title)}</button>` : esc(s.title)}</h1>
-        <div class="s-meta">${meta}</div></div><div class="s-actions">${actions.join("")}</div></div>
-      <div class="tabs" role="tablist">${tabs.map((t) => `<button class="tab" role="tab" data-tab="${t}" aria-selected="${t === tab}">${t[0].toUpperCase() + t.slice(1)}</button>`).join("")}</div>`;
+    const tabs = [hasChat() && "chat", live && "terminal", folder() && "files", s.id && "notes"].filter(Boolean);
+    const st2 = live ? `<span class="badge"><span class="dot ${st}"></span>${STATUS_TEXT[st] || "Running"}</span>` : "";
+    const html = `<h1>${s.id ? `<button id="rename" title="Rename">${esc(s.title)}</button>` : esc(s.title)}</h1>${st2}
+      <div class="tabs" role="tablist">${tabs.map((t) => `<button class="tab" role="tab" data-tab="${t}" aria-selected="${t === tab}">${t[0].toUpperCase() + t.slice(1)}</button>`).join("")}</div>
+      <details class="s-more"><summary class="icon-btn" title="Details and actions" aria-label="Details and actions">⋯</summary>
+        <div class="s-menu"><div class="s-meta">${meta}</div><div class="s-actions">${actions.join("")}</div></div></details>`;
+    if (html === headHtml || (el.querySelector(".s-more")?.open && !force)) return;   // don't close an open menu under the pointer
+    headHtml = html;
+    el.innerHTML = html;
     const tb = $(".topbar .t");
     if (tb) tb.textContent = s.title;
 
@@ -1250,11 +1260,15 @@ function sessionView({ id, tmuxName }) {
       if (!confirm(`Stop this tmux session? ${agentName(s)} will exit, but you can resume the conversation later.`)) return;
       await api(`/api/tmux/${live.name}/kill`, { method: "POST" }).catch((e) => toast(e.message));
       term?.dispose(); term = null;
+      $(".s-more")?.removeAttribute("open");
       await loadSessions();
+      chat?.reload();
     });
   }
 
   function folder() { return s.cwd || s.tmux?.cwd || ""; }
+  /* While a question waits in the chat, the terminal only shows a spinner; say so. */
+  function askNote() { const el = $("#ask-note"); if (el) el.hidden = !s.tmux?.asking; }
 
   /* Upload into the session folder and put @file references into Claude's prompt (not sent). */
   async function attach(fileList) {
@@ -1274,7 +1288,7 @@ function sessionView({ id, tmuxName }) {
       const m = await api(`/api/sessions/${s.id}/meta`, { method: "PATCH", body: fields });
       s.meta = { name: m.name, pinned: !!m.pinned, archived: !!m.archived, notes: m.notes };
       if (fields.name !== undefined) s.title = m.name || s.ai_title || s.first_prompt || s.title;
-      renderHead();
+      renderHead(true);
       loadSessions();
     } catch (e) { toast(e.message); }
   }
@@ -1295,9 +1309,9 @@ function sessionView({ id, tmuxName }) {
         location.hash = `#/t/${r.name}`;
       } else {
         s = find() || s;
-        tab = "terminal";
-        renderHead();
-        showTab("terminal");
+        $(".s-more")?.removeAttribute("open");
+        renderHead(true);
+        chat?.reload();
       }
     } catch (e) { toast(e.message); }
   }
@@ -1305,25 +1319,36 @@ function sessionView({ id, tmuxName }) {
   function pickTab() {
     const want = state.sessionTab[id || tmuxName];
     if (want && (want !== "terminal" || s.tmux)) return showTab(want);
-    showTab(s.tmux ? "terminal" : s.id && !s.pending ? "transcript" : "notes");
+    showTab(hasChat() ? "chat" : s.tmux ? "terminal" : "notes");
   }
 
   function showTab(name) {
     if (name === tab && $("#s-body").childElementCount) return;
     tab = name;
     state.sessionTab[id || tmuxName] = name;
-    clearInterval(trTimer);
+    if (name !== "chat" && chat) { chat.dispose(); chat = null; }
     if (name !== "terminal" && term) { term.dispose(); term = null; }
-    renderHead();
+    renderHead(true);
     const body = $("#s-body");
     if (name === "terminal") {
-      body.innerHTML = `<div class="term-wrap"><div class="term" id="term"></div>
+      body.innerHTML = `<div class="notice ask-note" id="ask-note" hidden><span>${esc(agentName(s))} has a question for you in the chat.</span>
+        <span><button class="btn small ghost" id="ask-here">Show it here</button> <button class="btn small primary" id="ask-chat">Open the chat</button></span></div><div class="term-wrap"><div class="term" id="term"></div>
         <div class="keybar" aria-label="Keys">${KEYS.map(([l, , t]) => `<button data-key="${esc(l)}" title="${esc(t || l)}">${esc(l)}</button>`).join("")}
           <button data-key="attach" title="Upload files to the session folder and mention them in the prompt">+ Attach</button>
           <button data-key="compose" title="Type or paste a longer message">✎ Type</button></div>
         <input type="file" id="attach-input" multiple hidden>
         <form class="compose" id="compose" hidden><textarea id="compose-text" rows="1" placeholder="Message to send to the session (Enter sends, Shift+Enter for a new line)"></textarea>
           <button class="btn primary" type="submit">Send</button></form></div>`;
+      askNote();
+      $("#ask-chat").addEventListener("click", () => showTab("chat"));
+      $("#ask-here").addEventListener("click", async () => {
+        try {
+          const d = await api(`/api/chat?${new URLSearchParams({ name: s.tmux.name, limit: 20 })}`);
+          for (const a of d.asks) if (a.kind === "question") await api(`/api/chat/asks/${a.id}`, { method: "POST", body: { terminal: true } });
+          $("#ask-note").hidden = true;
+          term?.focus();
+        } catch (e) { toast(e.message); }
+      });
       term = new TermClient($("#term"), s.tmux.name, () => { s.tmux = null; loadSessions(); });
       body.querySelector(".keybar").addEventListener("click", (e) => {
         const b = e.target.closest("[data-key]");
@@ -1349,11 +1374,10 @@ function sessionView({ id, tmuxName }) {
           ta.value = ""; ta.style.height = "auto";
         } catch (err) { toast(err.message); }
       });
-    } else if (name === "transcript") {
-      lastTranscriptKey = "";
-      body.innerHTML = `<div class="scroll" id="tr-scroll"><div class="transcript" id="tr"><p class="muted">Loading…</p></div></div>`;
-      loadTranscript();
-      trTimer = setInterval(() => !document.hidden && s.tmux && loadTranscript(), 5000);
+    } else if (name === "chat") {
+      body.innerHTML = `<div class="pc-root" id="chat-root"></div>`;
+      chat = window.sidus.sessionChat($("#chat-root"), { sid: id, name: tmuxName, agent: s.agent || "claude", nick: agentName(s),
+        openTerminal: () => (s.tmux ? showTab("terminal") : toast("This chat isn't running")) });
     } else if (name === "files") {
       if (!filesDir) filesDir = folder();
       body.innerHTML = `<div class="scroll" id="files-scroll"><div class="files">
@@ -1416,75 +1440,40 @@ function sessionView({ id, tmuxName }) {
   const sbody = $("#s-body");
   let dragDepth = 0;
   const hasFiles = (e) => [...(e.dataTransfer?.types || [])].includes("Files");
-  sbody.addEventListener("dragenter", (e) => { if (!hasFiles(e) || !folder()) return; e.preventDefault(); dragDepth++; sbody.classList.add("dragging"); });
+  sbody.addEventListener("dragenter", (e) => { if (!hasFiles(e) || !folder() || tab === "chat") return; e.preventDefault(); dragDepth++; sbody.classList.add("dragging"); });
   sbody.addEventListener("dragover", (e) => { if (hasFiles(e) && folder()) { e.preventDefault(); e.dataTransfer.dropEffect = "copy"; } });
   sbody.addEventListener("dragleave", () => { if (--dragDepth <= 0) { dragDepth = 0; sbody.classList.remove("dragging"); } });
   sbody.addEventListener("drop", async (e) => {
     if (!hasFiles(e) || !folder()) return;
     e.preventDefault(); dragDepth = 0; sbody.classList.remove("dragging");
+    if (tab === "chat") return;   // the chat's message box takes these
     const f = e.dataTransfer.files;
     if (!f.length) return;
     if (tab === "files") { await uploadAll(f, filesDir); loadFiles(); } else attach(f);
   });
-
-  async function loadTranscript() {
-    if (!s.id) return;
-    const data = await api(`/api/sessions/${s.id}/transcript`).catch(() => null);
-    const el = $("#tr");
-    if (!data || !el || disposed) return;
-    const key = data.items.length + ":" + (data.items.at(-1)?.text || data.items.at(-1)?.result || "").length;
-    if (key === lastTranscriptKey) return;
-    lastTranscriptKey = key;
-    const sc = $("#tr-scroll");
-    const atBottom = sc.scrollHeight - sc.scrollTop - sc.clientHeight < 80 || !el.dataset.done;
-    el.innerHTML = renderTranscript(data.items, agentName(s), s.cwd || s.tmux?.cwd || "") || `<p class="muted">No messages yet.</p>`;
-    el.dataset.done = "1";
-    if (atBottom) sc.scrollTop = sc.scrollHeight;
-  }
 
   renderHead();
   if (find()) pickTab();
 
   return {
     onSessions() {
+      // /clear and /resume inside Claude give the same tab a new conversation; follow it there.
+      const moved = id && lastTab && state.sessions.find((x) => x.tmux?.name === lastTab.name && x.tmux.created === lastTab.created);
+      if (moved?.id && moved.id !== id) { location.replace(`#/s/${moved.id}`); return; }
       const fresh = find();
       if (!fresh) return;
       const wasLive = !!s.tmux;
       s = fresh;
       renderHead();
       if (wasLive !== !!s.tmux) {
-        if (s.tmux && tab !== "terminal") showTab("terminal");
-        else if (!s.tmux && tab === "terminal") showTab(s.id && !s.pending ? "transcript" : "notes");
+        if (!s.tmux && tab === "terminal") showTab(hasChat() ? "chat" : "notes");
       } else if (!tab) pickTab();
+      lastTab = s.tmux ? { name: s.tmux.name, created: s.tmux.created } : null;
+      askNote();
     },
     onTheme() { term?.applyTheme(); },
-    dispose() { disposed = true; clearInterval(trTimer); term?.dispose(); },
+    dispose() { disposed = true; chat?.dispose(); term?.dispose(); },
   };
-}
-
-function renderTranscript(items, who = "Claude", cwd = "") {
-  const md = (t) => fileLinks(DOMPurify.sanitize(marked.parse(t, { breaks: false, gfm: true })), { base: cwd });
-  let html = "";
-  let toolRun = [];
-  const flush = () => {
-    if (!toolRun.length) return;
-    html += `<div class="tool-run">${toolRun.map((t) => `<details class="tool"><summary><span class="tname">${esc(t.name)}</span>
-      <span class="tsum">${esc(t.summary)}</span>${t.error ? `<span class="terr">error</span>` : ""}</summary>
-      <pre>${esc(t.input)}</pre>${t.result != null ? `<pre>${esc(t.result)}</pre>` : ""}</details>`).join("")}</div>`;
-    toolRun = [];
-  };
-  for (const it of items) {
-    if (it.role === "tool") { toolRun.push(it); continue; }
-    flush();
-    const time = it.ts ? new Date(it.ts).toLocaleString(undefined, { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" }) : "";
-    if (it.role === "user") {
-      html += `<div class="msg user"><div class="who"><span>You</span><span>${esc(time)}</span></div><div class="body">${esc(it.text)}</div></div>`;
-    } else {
-      html += `<div class="msg assistant"><div class="who"><span>${esc(who)}</span><span>${esc(time)}</span></div><div class="body">${md(it.text)}</div></div>`;
-    }
-  }
-  flush();
-  return html;
 }
 
 /* ---------------- terminal ---------------- */
@@ -1786,7 +1775,7 @@ async function openNewSession() {
 /* ---------------- scheduled tasks ---------------- */
 
 const RUN_TEXT = { sent: "Sent", started: "Started", skipped: "Skipped", missed: "Missed", error: "Failed" };
-const SESSION_TEXT = { busy: "Working", idle: "Waiting", shell: "Agent exited", stopped: "Not running" };
+const SESSION_TEXT = { busy: "Working", waiting: "Needs you", idle: "Ready", shell: "Agent exited", stopped: "Not running" };
 const DAY_NAMES = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
 const when = (ts) => (ts ? new Date(ts * 1000).toLocaleString(undefined, { weekday: "short", month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" }) : "");
 
@@ -2177,7 +2166,7 @@ function viewerView(params) {
 const pageRoutes = [];
 window.sidus = {
   api, esc, toast, fmt, state, topbar, setMain, toggleSide, loadSessions, loadOverview, copyWithToast,
-  localPath, viewHref, fileLinks, uploadFile, renderSideNav: () => renderSideNav(),
+  localPath, viewHref, fileLinks, uploadFile, openNewSession, liveStatus, sessionHref, STATUS_TEXT, renderSideNav: () => renderSideNav(),
   registerRoute(pattern, view) { pageRoutes.push({ pattern, view }); },
 };
 
@@ -2186,7 +2175,7 @@ function renderSideNav() {
   const a = state.overview?.agents;
   const alert = a ? a.attention + a.failing : 0;
   const pm = state.pm;
-  const links = [{ href: "#/pm", label: pm?.agent?.nick || "Project manager" },
+  const links = [{ href: "#/dashboard", label: "Dashboard" }, { href: "#/pm", label: pm?.agent?.nick || "Project manager" },
     { href: "#/tasks", label: "Tasks", badge: pm?.needs_ok || 0, badgeTip: pm?.needs_ok ? `${pm.needs_ok} waiting for your OK` : "" },
     { href: "#/team", label: "Team" },
     { href: "#/agents", label: "Agents", badge: alert, badgeTip: a ? agentsBadgeTip(a) : "" },

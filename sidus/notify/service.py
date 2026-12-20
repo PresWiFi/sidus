@@ -237,7 +237,8 @@ class Notifier:
             return "That session isn't running anymore."
         if (live.get("claude") or {}).get("status") == "busy":
             return "The session is working again, so the reply wasn't typed in. Open it in Sidus."
-        tmux.send_text(t["name"], text, True)
+        from ..chat import deliver
+        deliver(live, text)   # answers an open question, or types the message
         return None
 
     # ---------- sessions waiting for you ----------
