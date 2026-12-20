@@ -34,7 +34,9 @@ class OpenCode(Adapter):
         exe = shutil.which(settings.opencode_cmd) or settings.opencode_cmd
         if not shutil.which(exe):
             raise tmux.TmuxError("OpenCode isn't installed (npm install -g opencode-ai, or set SIDUS_OPENCODE_CMD).")
-        return Started(tmux.cli_command(exe, args, "OpenCode"))
+        if launch.box:
+            exe = launch.box.tool(exe)
+        return Started(tmux.cli_command(exe, args, "OpenCode", launch.box, launch.extra_env))
 
     def live(self, session: dict, pane_pid: int, scan: dict) -> None:
         """OpenCode doesn't say whether it's working, so a running OpenCode process counts as working."""
@@ -71,9 +73,19 @@ class OpenCode(Adapter):
         return {"model": self.model(job.agent), "extra_args": ["--auto"],
                 "extra_env": {"OPENCODE_CONFIG": str(path), **self.secrets(job.agent)}}
 
+    def furnish(self, job: Job) -> dict:
+        job.box.ro(job.data_dir / "pm" / "opencode" / f"task-{job.task['id']}.json")
+        job.box.ro(job.soul_path)
+        login = Path.home() / ".local/share/opencode/auth.json"
+        if self.id == "opencode" and login.is_file():   # the others bring their own key
+            job.box.ro(login)
+        return {}
+
     def usage(self, task: dict) -> dict | None:
         """From OpenCode's own database: the session with this task's title, plus its subagents'."""
-        path = Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local/share") / "opencode" / "opencode.db"
+        data = Path(task["home"]) / ".local/share" if task.get("home") else \
+            Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local/share")
+        path = data / "opencode" / "opencode.db"
         if not path.is_file() or not task.get("started"):
             return None
         try:

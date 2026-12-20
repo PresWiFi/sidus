@@ -192,17 +192,24 @@ def _prompt_word(prompt: str) -> str:
     return f'"$(cat {p}; rm -f {p})"'
 
 
-def claude_command(extra: list[str], prompt: str = "") -> str:
-    args = asks.with_hooks(shlex.split(settings.claude_base_args) + shlex.split(settings.claude_args) + extra)
-    claude = " ".join([shlex.quote(settings.claude_cmd)] + [shlex.quote(a) for a in args])
+def _in_box(exe: str, args: list[str], box, names) -> str:
+    return (box.prefix(names) + " " if box else "") + " ".join(shlex.quote(a) for a in [exe, *args])
+
+
+def claude_command(extra: list[str], prompt: str = "", box=None, names=()) -> str:
+    args = shlex.split(settings.claude_base_args) + shlex.split(settings.claude_args) + extra
+    if not box:   # the hooks hand questions to the chat through files a sandbox can't reach
+        args = asks.with_hooks(args)
+    claude = _in_box(box.tool(settings.claude_cmd) if box else settings.claude_cmd, args, box, names)
     if prompt:
         claude += f" -- {_prompt_word(prompt)}"  # "--" so options that take several values can't swallow the prompt
     return _then_shell(claude, "Claude")
 
 
-def cli_command(exe: str, args: list[str], name: str) -> str:
-    """Shell command that runs a CLI and then leaves a shell behind."""
-    return _then_shell(" ".join(shlex.quote(a) for a in [exe, *args]), name)
+def cli_command(exe: str, args: list[str], name: str, box=None, names=()) -> str:
+    """Shell command that runs a CLI and then leaves a shell behind. `box` runs it in a sandbox (pm/sandbox.py), where
+    it only gets the environment variables in `names`."""
+    return _then_shell(_in_box(exe, args, box, names), name)
 
 
 _new_lock = threading.Lock()
@@ -219,7 +226,7 @@ def _new_session(cwd: str, *, label: str = "", resume: str | None = None, fork: 
                  model: str = "", permission_mode: str = "", shell_only: bool = False, prompt: str = "",
                  agent: str = "claude", codex_mode: str = "ask", ollama: dict | None = None,
                  name: str | None = None, task: str | None = None, unattended: bool = False,
-                 extra_args: list[str] | None = None, extra_env: dict | None = None) -> dict:
+                 extra_args: list[str] | None = None, extra_env: dict | None = None, box=None) -> dict:
     """Start Claude, Codex, or a plain shell in a new tmux session. `prompt` is sent as the opening message.
     `ollama` is {"server": id, "url": base url, "model": name, "kind": "ollama" | "llamacpp", "api_key": ""}
     to run the agent on a local model server's model.
@@ -258,7 +265,8 @@ def _new_session(cwd: str, *, label: str = "", resume: str | None = None, fork: 
     else:
         started = adapter.command(adapters.Launch(
             cwd=cwd, prompt=prompt, label=label, model=model, resume=resume, fork=fork, permission_mode=permission_mode,
-            codex_mode=codex_mode, ollama=ollama, unattended=unattended, extra_args=list(extra_args or [])))
+            codex_mode=codex_mode, ollama=ollama, unattended=unattended, extra_args=list(extra_args or []),
+            extra_env=dict(extra_env or {}), box=box))
         command, claude_id = started.command, started.conversation
         env.update(started.env)
         launch.update(started.remember)
@@ -273,8 +281,10 @@ def _new_session(cwd: str, *, label: str = "", resume: str | None = None, fork: 
             remember_launch(claude_id, launch)
     if not shell_only:
         run("set-option", "-t", target, "@sidus_agent", agent, check=False)
-        run("set-option", "-t", target, "@sidus_launch", json.dumps({k: v for k, v in launch.items() if k != "agent"}),
-            check=False)
+        shown = {k: v for k, v in launch.items() if k != "agent"}
+        if box:
+            shown["box"] = str(box.state)   # only for this tab: resumed as a plain chat, it has no sandbox
+        run("set-option", "-t", target, "@sidus_launch", json.dumps(shown), check=False)
     run("set-option", "-t", target, "@sidus_label", label or Path(cwd).name, check=False)
     # Sidus draws its own header, so hide tmux's status bar in sessions it owns.
     run("set-option", "-t", target, "status", "off", check=False)
@@ -370,10 +380,12 @@ def restore(resumable=None, options=None) -> list[str]:
     started = []
     for item in restore_candidates():
         cid, cwd = item["claude_id"], item.get("cwd")
-        if not cwd or not os.path.isdir(cwd) or (resumable and not resumable(cid)):
+        if resumable and not resumable(cid):
             continue
         special = options(item) if options else None
-        if special is False:
+        if special:
+            cwd = special.pop("cwd", cwd)
+        if special is False or not cwd or not os.path.isdir(cwd):
             continue
         try:
             new_session(cwd, **(special or {"label": item.get("name", "").removeprefix("hg-"), "resume": cid,

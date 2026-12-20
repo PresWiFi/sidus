@@ -226,3 +226,15 @@
 .side-direct:hover { color: var(--text); text-decoration: underline; }
 .tm-form input:not([type="checkbox"]):not([type="radio"]) { width: 100%; font: inherit; padding: 8px 10px; border: 1px solid var(--border);
   border-radius: 8px; background: var(--surface); color: var(--text); }
+.tm-limits { display: flex; align-items: center; gap: 14px; flex-wrap: wrap; }
+.tm-limits label { display: flex; align-items: center; gap: 8px; font-size: 13px; color: var(--text-2); margin-left: auto; }
+.tm-limits input { width: 64px; font: inherit; padding: 5px 8px; border: 1px solid var(--border); border-radius: 8px; background: var(--surface); color: var(--text); }
+.tm-tests { list-style: none; margin: 0; padding: 0; font-size: 13px; display: grid; gap: 3px; }
+.tm-tests .ok b { color: var(--good-ink); }
+.tm-tests .bad b { color: var(--critical-ink); }
+.tm-tests code { overflow-wrap: anywhere; }
+.tm-brief ul { margin: 4px 0; padding-left: 20px; font-size: 13px; }
+.tm-diff { max-height: 60vh; overflow: auto; font-family: var(--mono); font-size: 12px !important; line-height: 1.45; background: var(--surface-2); padding: 10px; border-radius: 8px; }
+.tm-diff .a { color: var(--good-ink); }
+.tm-diff .r { color: var(--critical-ink); }
+.tm-diff .h { color: var(--text-2); }

@@ -122,7 +122,7 @@ def _authed(request_or_ws) -> bool:
 @app.middleware("http")
 async def guard(request: Request, call_next):
     path = request.url.path
-    if path.startswith("/api/") and path not in PUBLIC_API:
+    if path.startswith("/api/") and path not in PUBLIC_API and path != "/api/pm/mcp":   # that one checks a token itself
         if not _authed(request):
             return JSONResponse({"detail": "Sign in required"}, status_code=401)
         # Custom header blocks cross-site form posts (browsers can't add it without a CORS preflight).

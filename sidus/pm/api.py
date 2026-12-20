@@ -4,13 +4,14 @@ Starting tasks and posting results back to the PM is runner.py's job; these rout
 from __future__ import annotations
 
 import asyncio
+import hmac
 import os
 import re
 import time
 from types import SimpleNamespace
 from pathlib import Path
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, HTTPException, Request, Response
 from pydantic import BaseModel
 
 from ..config import env, settings
@@ -20,7 +21,8 @@ from .. import asks, tmux
 from . import adapters
 from . import db as pmdb
 from . import runner as pmrunner
-from . import souls
+from . import sandbox, souls, worktrees
+from .mcp import Server
 
 router = APIRouter(prefix="/api/pm")
 _db: pmdb.DB | None = None
@@ -120,6 +122,7 @@ class AgentIn(BaseModel):
     enabled: bool | None = None
     folders: list[str] | None = None
     max_tasks: int | None = None
+    homelab: bool | None = None
 
 
 def _fields(body: AgentIn) -> dict:
@@ -137,7 +140,9 @@ def _fields(body: AgentIn) -> dict:
 async def list_agents():
     pct = claude_pct()
     return {"agents": [_agent_view(a, pct) for a in await _run(db().agents)], "claude_pct": pct,
-            "colors": pmdb.COLORS, "adapters": [a.info() for a in adapters.adapters().values()]}
+            "colors": pmdb.COLORS, "adapters": [a.info() for a in adapters.adapters().values()],
+            "sandbox": {"on": sandbox.enabled(), "problem": await asyncio.to_thread(sandbox.problem)},
+            "connect": connect_command()}
 
 
 @router.post("/agents")
@@ -195,25 +200,37 @@ class TaskIn(BaseModel):
     agent: str
     cwd: str
     after: list[int] = []
+    kind: str = "code"
+    criteria: list[str] = []
+    minutes: float | None = None
+    token_budget: int | None = None
 
 
-def create_task(title: str, brief: str, agent: str, cwd: str, after: list[int]) -> dict:
+def create_task(title: str, brief: str, agent: str, cwd: str, after: list[int], **more) -> dict:
     cwd = os.path.realpath(os.path.expanduser(cwd or ""))
     if not os.path.isdir(cwd):
         raise ValueError(f"Folder not found: {cwd}")
     if not inside_workspace(cwd):
         raise ValueError("The folder must be inside a workspace.")
-    return db().create_task(title, brief, agent, cwd, after)
+    if more.get("kind") == "code":
+        worktrees.need_repo(cwd)
+    return db().create_task(title, brief, agent, cwd, after, **more)
+
+
+def _shown(t: dict) -> dict:
+    return {k: v for k, v in t.items() if k != "token"}
 
 
 @router.get("/tasks")
 async def list_tasks(status: str = "", limit: int = 200):
-    return {"tasks": await _run(db().tasks, status or None, max(1, min(limit, 1000)))}
+    return {"tasks": [_shown(t) for t in await _run(db().tasks, status or None, max(1, min(limit, 1000)))], **db().limits()}
 
 
 @router.post("/tasks")
 async def add_task(body: TaskIn):
-    return await _run(create_task, body.title, body.brief, body.agent, body.cwd, body.after)
+    return _shown(await _run(lambda: create_task(body.title, body.brief, body.agent, body.cwd, body.after, kind=body.kind,
+                                                 criteria=body.criteria, minutes=body.minutes,
+                                                 token_budget=body.token_budget)))
 
 
 @router.get("/tasks/{task_id}")
@@ -221,7 +238,7 @@ async def get_task(task_id: int):
     t = await _run(db().task, task_id)
     if not t:
         raise HTTPException(404, "No such task")
-    return t
+    return _shown(t)
 
 
 def approve(task_id: int, agent: str = "") -> dict:
@@ -262,12 +279,103 @@ class ApproveIn(BaseModel):
 
 @router.post("/tasks/{task_id}/approve")
 async def approve_task(task_id: int, body: ApproveIn):
-    return await _run(approve, task_id, body.agent)
+    return _shown(await _run(approve, task_id, body.agent))
 
 
 @router.post("/tasks/{task_id}/cancel")
 async def cancel_task(task_id: int):
-    return await _run(cancel, task_id)
+    return _shown(await _run(cancel, task_id))
+
+
+@router.get("/tasks/{task_id}/diff")
+async def task_diff(task_id: int):
+    def read() -> dict:
+        t = db().task(task_id)
+        if not t:
+            raise KeyError(task_id)
+        if not t["branch"] or t["merge"] in ("merged", "discarded"):
+            raise ValueError("This task has no branch to show.")
+        return {"diff": worktrees.diff(t)}
+    return await _run(read)
+
+
+@router.post("/tasks/{task_id}/merge")
+async def merge_task(task_id: int):
+    return _shown(await _run(runner().merge, task_id))
+
+
+@router.post("/tasks/{task_id}/discard")
+async def discard_task(task_id: int):
+    return _shown(await _run(runner().discard, task_id))
+
+
+@router.post("/stop-all")
+async def stop_all():
+    return {"stopped": await _run(runner().stop_all)}
+
+
+class LimitsIn(BaseModel):
+    max_running: int | None = None
+    paused: bool | None = None
+
+
+@router.put("/limits")
+async def put_limits(body: LimitsIn):
+    if body.max_running is not None:
+        if not 1 <= body.max_running <= 20:
+            raise HTTPException(400, "Between 1 and 20 tasks can run at the same time.")
+        db().set_meta("max_running", body.max_running)
+    if body.paused is not None:
+        db().set_meta("paused", body.paused)
+    return db().limits()
+
+
+# ---------- MCP: workers and managers call in here with a token instead of the web sign-in ----------
+
+def connect_command() -> str:
+    """Connects any Claude Code session on this machine as a manager."""
+    import shlex
+    env = {"SIDUS_URL": pmrunner.sidus_url(), "SIDUS_TOKEN_FILE": str(pmrunner.manager_token_file(settings.data_dir)),
+           "PYTHONPATH": pmrunner.SIDUS_ROOT}
+    import sys
+    return " ".join(["claude mcp add sidus", *(f"-e {shlex.quote(f'{k}={v}')}" for k, v in env.items()), "--",
+                     shlex.quote(sys.executable), "-m sidus.pm.mcp manager"])
+
+
+def _output(t: dict) -> str:
+    try:
+        text = tmux.capture(t["session"], 30) if t["session"] else ""
+    except tmux.TmuxError:
+        return ""
+    return "\n".join(l.rstrip() for l in text.strip().splitlines() if l.strip())[-3000:]
+
+
+def mcp_server(token: str, manager: str) -> Server | None:
+    """Who a token belongs to: the manager token, or a worker's while its task is open."""
+    if not token:
+        return None
+    known = pmrunner.manager_token_file(settings.data_dir).read_text().strip()
+    if hmac.compare_digest(token.encode(), known.encode()):
+        return Server("manager", db(), manager=manager, workspaces=settings.workspaces, output=_output, notify=_notify)
+    t = db().task_by_token(token)
+    return Server("worker", db(), t["id"]) if t else None
+
+
+@router.post("/mcp")
+async def mcp(request: Request):
+    kind, _, token = (request.headers.get("authorization") or "").partition(" ")
+    srv = await asyncio.to_thread(mcp_server, token.strip(), request.headers.get("x-sidus-manager") or "another session") \
+        if kind.lower() == "bearer" else None
+    if not srv:
+        raise HTTPException(401, "Unknown token")
+    try:
+        msg = await request.json()
+    except ValueError:
+        raise HTTPException(400, "Not JSON")
+    if not isinstance(msg, dict):
+        raise HTTPException(400, "One message at a time")
+    out = await asyncio.to_thread(srv.handle, msg)
+    return out if out is not None else Response(status_code=204)
 
 
 # ---------- activity ----------
@@ -284,7 +392,7 @@ def pm_state() -> dict:
     pm = db().pm()
     return {"agent": pm, "session": live["name"] if live else None,
             "status": ((live or {}).get("claude") or {}).get("status") if live else None,
-            "needs_ok": len(db().tasks("needs_ok")), "open": len(db().tasks("open"))}
+            "needs_ok": len(db().tasks("needs_ok")) + sum(t["merge"] == "proposed" for t in db().tasks()), "open": len(db().tasks("open"))}
 
 
 REPORT_RE = re.compile(r'^\[Sidus\] Task #(\d+) ')

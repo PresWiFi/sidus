@@ -84,7 +84,13 @@ The project manager hands tasks to the workers on the **Team** page. A worker is
 | OpenCode | OpenCode | A provider set up with `opencode auth login` |
 | Gemini CLI | | Not available yet |
 
-- Sidus only hands a worker tasks in its allowed folders. Workers run without permission prompts, so this doesn't stop one from opening other files.
+- A task has a goal, a folder, what has to be true when it's done, and optionally a time and a token budget. Its result has a status, a summary, the checks that were run, the changed files, tokens and cost.
+- A **code** task needs a git repository with at least one commit. It gets its own worktree and branch (`sidus/task-N-...`) from the last commit, so uncommitted changes and ignored files aren't in it. Sidus commits the worker's changes when the task ends, also when it failed or was cancelled.
+- Nothing reaches your checkout until you press **Merge** on the Tasks page. The project manager can only suggest it. A merge with conflicts, or over your uncommitted changes, is refused and changes nothing.
+- A **read** task (research, review) sees its folder read-only.
+- Workers run in a [sandbox](security.md#worker-sandbox) and can't hand out tasks themselves.
+- **Stop everything** cancels every open task, closes the tabs and holds new tasks until you press Resume. "Tasks at the same time" limits all workers together; each worker also has its own limit.
+- Another Claude Code session on this machine can hand out tasks too: the Team page shows the `claude mcp add` command.
 - A task fails when its CLI exits with an error, or when it runs longer than `SIDUS_TASK_TIMEOUT_MIN`. Cancelling closes the tab and everything it started.
 - To add a platform, add a module to `sidus/pm/adapters/`. `base.py` describes the interface and `codex.py` is a full example.
 

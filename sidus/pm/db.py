@@ -4,6 +4,7 @@ Standard library only (agents' MCP servers use this too). Soul files live on dis
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -15,11 +16,15 @@ from pathlib import Path
 from . import adapters
 from .adapters.base import folder_allowed
 
+BRIEF_MAX = 30_000
+MAX_RUNNING = 4                          # tasks at the same time, all workers together, until the owner changes it
 ID_RE = re.compile(r"[a-z0-9][a-z0-9-]{0,39}")
 TIERS = ("local", "free", "paid", "plan")
 AUTO = ("ask", "auto", "under")          # the approval policy; under: starts on its own while the Claude 5-hour window is under auto_limit
 STATUSES = ("waiting", "needs_ok", "queued", "running", "needs_you", "done", "failed", "cancelled")
 OPEN = ("waiting", "needs_ok", "queued", "running", "needs_you")
+KINDS = ("code", "read")                 # code: own worktree and branch; read: looks, reports, changes nothing
+MERGE = ("proposed", "merged", "discarded")
 COLORS = ("#5b4fd6", "#1d5fb8", "#0f766e", "#8a5a00", "#be185d", "#c2410c", "#475569", "#1e293b")
 
 SCHEMA = """
@@ -42,7 +47,8 @@ CREATE TABLE IF NOT EXISTS agents (
     sort INTEGER NOT NULL DEFAULT 0,
     adapter TEXT NOT NULL DEFAULT 'claude',      -- the platform: a module in pm/adapters
     folders TEXT NOT NULL DEFAULT '[]',          -- folders it may be given work in; empty means any workspace
-    max_tasks INTEGER NOT NULL DEFAULT 1         -- tasks it may run at the same time
+    max_tasks INTEGER NOT NULL DEFAULT 1,        -- tasks it may run at the same time
+    homelab INTEGER NOT NULL DEFAULT 0           -- gets ~/.ssh in its sandbox
 );
 CREATE TABLE IF NOT EXISTS tasks (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -64,6 +70,7 @@ CREATE TABLE IF NOT EXISTS tasks (
     cost_usd REAL,
     tokens INTEGER
 );
+-- More task columns: see TASK_COLUMNS.
 CREATE INDEX IF NOT EXISTS tasks_status ON tasks (status);
 CREATE TABLE IF NOT EXISTS events (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -85,15 +92,32 @@ CREATE TABLE IF NOT EXISTS chats (                -- the PM's conversations, one
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT);   -- e.g. claude_pct, kept fresh by the runner
 """
 
+# Added after 0.18, so they are added to old files too. The defaults fit tasks from before them.
+TASK_COLUMNS = {
+    "kind": "TEXT NOT NULL DEFAULT 'read'",
+    "criteria": "TEXT NOT NULL DEFAULT '[]'",     # what has to be true when it's done
+    "minutes": "REAL",                            # time budget
+    "token_budget": "INTEGER",
+    "manager": "TEXT NOT NULL DEFAULT 'pm'",      # who handed it out: pm (gets results in its chat), or another session
+    "token": "TEXT",                              # sha256 of the worker's access token
+    "login_until": "REAL",                        # when the sign-in its CLI was started with runs out
+    "repo": "TEXT", "base": "TEXT", "base_branch": "TEXT", "branch": "TEXT", "worktree": "TEXT",   # see worktrees.py
+    "tests": "TEXT NOT NULL DEFAULT '[]'",        # [{command, passed, details}], from finish()
+    "files": "TEXT NOT NULL DEFAULT '[]'",        # [{path, status, added, removed}], from git
+    "collected": "REAL",                          # when Sidus gathered the result after it ended
+    "merge": "TEXT", "merge_note": "TEXT",        # MERGE, and why, or what went wrong
+}
+TASK_JSON = ("after", "criteria", "tests", "files")
+
 # Starter team. Local and OpenRouter workers start disabled: they need a model server or a key first.
 DEFAULT_AGENTS = [
     dict(id="project-manager", nick="Polaris", role="Project manager", color="#5b4fd6", adapter="claude", model="sonnet", tier="plan", is_pm=1,
          strengths="Answers questions, splits work, picks a worker for each task, checks results, keeps context files current.",
          limits="Never starts a worker that needs approval without it."),
-    dict(id="principal-engineer", nick="Sirius", role="Principal engineer", color="#1e293b", adapter="claude", model="opus", tier="plan", auto="under", auto_limit=60,
+    dict(id="principal-engineer", homelab=1, nick="Sirius", role="Principal engineer", color="#1e293b", adapter="claude", model="opus", tier="plan", auto="under", auto_limit=60,
          strengths="Hard problems only: unclear designs, risky changes that are hard to undo, and tasks the engineer failed.",
          limits="Uses Opus on your Claude plan, the most expensive worker."),
-    dict(id="engineer", nick="Procyon", role="Engineer", color="#0f766e", adapter="claude", model="sonnet", tier="plan", auto="under", auto_limit=60,
+    dict(id="engineer", homelab=1, nick="Procyon", role="Engineer", color="#0f766e", adapter="claude", model="sonnet", tier="plan", auto="under", auto_limit=60,
          strengths="The usual choice for real work: features, bug fixes, scripts and homelab jobs, including multi-file ones, when the goal is clear.",
          limits="Uses Sonnet on your Claude plan, much lighter than Opus."),
     dict(id="reviewer", nick="Vega", role="Reviewer", color="#c2410c", adapter="claude",
@@ -115,7 +139,8 @@ DEFAULT_AGENTS = [
          model="", tier="plan", strengths="Well-specified coding of any size, refactors and migrations.", limits="Uses your ChatGPT plan, not Claude."),
 ]
 AGENT_FIELDS = ("nick", "role", "color", "adapter", "server", "model", "tier", "strengths", "limits",
-                "auto", "auto_limit", "enabled", "sort", "folders", "max_tasks")
+                "auto", "auto_limit", "enabled", "sort", "folders", "max_tasks",
+                "homelab")
 
 
 # Texts of the first starter team, replaced on upgrade unless the owner changed them.
@@ -138,8 +163,16 @@ class DB:
             cols = {r[1] for r in self.con.execute("PRAGMA table_info(tasks)")}
             if "nudged" not in cols:
                 self.con.execute("ALTER TABLE tasks ADD COLUMN nudged REAL")
+            for name, kind in TASK_COLUMNS.items():
+                if name not in cols:
+                    self.con.execute(f'ALTER TABLE tasks ADD COLUMN "{name}" {kind}')
+            if "collected" not in cols:
+                self.con.execute("UPDATE tasks SET collected=finished WHERE status IN ('done', 'failed', 'cancelled')")
             if "adapter" not in {r[1] for r in self.con.execute("PRAGMA table_info(agents)")}:
                 self._add_adapters()
+            if "homelab" not in {r[1] for r in self.con.execute("PRAGMA table_info(agents)")}:
+                self.con.execute("ALTER TABLE agents ADD COLUMN homelab INTEGER NOT NULL DEFAULT 0")
+                self.con.execute("UPDATE agents SET homelab=1 WHERE id IN ('principal-engineer', 'engineer')")
             if not self.con.execute("SELECT 1 FROM agents LIMIT 1").fetchone():
                 for i, a in enumerate(DEFAULT_AGENTS):
                     self._insert_agent(dict(a, sort=i))
@@ -247,10 +280,12 @@ class DB:
             rows = self.q("SELECT * FROM tasks ORDER BY id DESC LIMIT ?", (limit,))
         return [_task(r) for r in rows]
 
-    def create_task(self, title: str, brief: str, agent: str, cwd: str, after: list[int] | None = None) -> dict:
+    def create_task(self, title: str, brief: str, agent: str, cwd: str, after: list[int] | None = None, *,
+                    kind: str = "read", criteria: list[str] | None = None, minutes: float | None = None,
+                    token_budget: int | None = None, manager: str = "pm") -> dict:
         title, brief = (title or "").strip(), (brief or "").strip()
         if not title or not brief:
-            raise ValueError("A task needs a title and a brief.")
+            raise ValueError("A task needs a title and a goal.")
         a = self.agent(agent)
         if not a or a["is_pm"]:
             raise ValueError(f"No worker called {agent}.")
@@ -261,19 +296,32 @@ class DB:
         for t in after:
             if not self.task(t):
                 raise ValueError(f"Task {t} doesn't exist.")
-        tid = self.x("INSERT INTO tasks (title, brief, agent, cwd, status, after, created) VALUES (?,?,?,?,?,?,?)",
-                     (title[:200], brief, agent, cwd, "waiting", json.dumps(after), time.time()))
+        if kind not in KINDS:
+            raise ValueError(f"A task's kind is {' or '.join(KINDS)}.")
+        criteria = [str(c).strip()[:500] for c in criteria or [] if str(c).strip()][:30]
+        if len(title) > 200 or len(brief) > BRIEF_MAX:
+            raise ValueError(f"The title can be 200 characters and the goal {BRIEF_MAX:,}. Put longer material in a file.")
+        if minutes is not None and not 1 <= float(minutes) <= 24 * 60:
+            raise ValueError("The time budget is 1 to 1440 minutes.")
+        if token_budget is not None and int(token_budget) < 1000:
+            raise ValueError("The token budget is at least 1000.")
+        tid = self.x("INSERT INTO tasks (title, brief, agent, cwd, status, after, created, kind, criteria, minutes, "
+                     "token_budget, manager) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+                     (title, brief, agent, cwd, "waiting", json.dumps(after), time.time(), kind, json.dumps(criteria),
+                      minutes, token_budget, (manager or "pm")[:60]))
         self.log("task", f"#{tid} {title} handed to {a['nick']}", task=tid, agent=agent)
         return self.task(tid)
 
     def set_task(self, task_id: int, **fields) -> dict:
         bad = set(fields) - {"status", "approved", "session", "conversation", "started", "finished", "result",
-                             "reported", "cost_usd", "tokens", "agent", "nudged"}
+                             "reported", "cost_usd", "tokens", "agent", "nudged", "token", "login_until", "repo", "base",
+                             "base_branch", "branch", "worktree", "tests", "files", "collected", "merge", "merge_note"}
         if bad:
             raise ValueError(f"Can't set {', '.join(sorted(bad))}")
         if "status" in fields and fields["status"] not in STATUSES:
             raise ValueError(f"Unknown status {fields['status']}")
-        self.x(f"UPDATE tasks SET {','.join(f'{k}=?' for k in fields)} WHERE id=?", [*fields.values(), task_id])
+        fields = {k: json.dumps(v) if k in TASK_JSON else v for k, v in fields.items()}
+        self.x(f"UPDATE tasks SET {','.join(f'\"{k}\"=?' for k in fields)} WHERE id=?", [*fields.values(), task_id])
         return self.task(task_id)
 
     def move_task(self, task_id: int, old: str, new: str) -> bool:
@@ -282,6 +330,10 @@ class DB:
             cur = self.con.execute("UPDATE tasks SET status=? WHERE id=? AND status=?", (new, task_id, old))
             self.con.commit()
             return cur.rowcount == 1
+
+    # ---------- limits ----------
+    def limits(self) -> dict:
+        return {"max_running": self.get_meta("max_running") or MAX_RUNNING, "paused": bool(self.get_meta("paused"))}
 
     # ---------- meta ----------
     def set_meta(self, key: str, value) -> None:
@@ -305,6 +357,11 @@ class DB:
         """The PM's current conversation."""
         r = self.q("SELECT * FROM chats ORDER BY id DESC LIMIT 1")
         return r[0] if r and not r[0]["ended"] else None
+
+    def task_by_token(self, token: str) -> dict | None:
+        """The task a worker's token belongs to, while the task is open."""
+        r = self.q("SELECT * FROM tasks WHERE token=?", (hashlib.sha256(token.encode()).hexdigest(),)) if token else []
+        return _task(r[0]) if r and r[0]["status"] in OPEN else None
 
     def task_for(self, conversation: str) -> dict | None:
         r = self.q("SELECT * FROM tasks WHERE conversation=? ORDER BY id DESC LIMIT 1", (conversation,))
@@ -330,7 +387,8 @@ class DB:
 
 
 def _task(r: dict) -> dict:
-    r["after"] = json.loads(r.get("after") or "[]")
+    for k in TASK_JSON:
+        r[k] = json.loads(r.get(k) or "[]")
     return r
 
 
@@ -393,8 +451,10 @@ def clean_agent(f: dict) -> dict:
             v = int(v)
             if not 0 <= v <= 100:
                 raise ValueError("The usage limit is a percentage, 0-100.")
-        elif k in ("enabled", "sort"):
-            v = int(bool(v)) if k == "enabled" else int(v)
+        elif k in ("enabled", "homelab"):
+            v = int(bool(v))
+        elif k == "sort":
+            v = int(v)
         out[k] = v
     return out
 

@@ -33,7 +33,7 @@ def test_task_flow_approve_cancel(client, monkeypatch):
     bad = client.post("/api/pm/tasks", json={"title": "t", "brief": "b", "agent": "reviewer", "cwd": "/etc"})
     assert bad.status_code == 400
     t = client.post("/api/pm/tasks", json={"title": "Review", "brief": "Look.", "agent": "reviewer",
-                                           "cwd": str(WORKSPACE)}).json()
+                                           "cwd": str(WORKSPACE), "kind": "read"}).json()
     assert t["status"] == "waiting"
     assert client.post(f"/api/pm/tasks/{t['id']}/approve", json={}).status_code == 400  # not waiting for OK yet
     pmapi.db().set_task(t["id"], status="needs_ok")

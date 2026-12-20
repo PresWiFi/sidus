@@ -19,6 +19,8 @@ class Job:
     soul_path: str
     mcp: dict           # the sidus MCP server: command, args, env
     data_dir: Path
+    cwd: str = ""       # where the worker works: the task's folder, or the one in its worktree
+    box: object = None  # sandbox.Box, or None without the sandbox
 
 
 @dataclass
@@ -35,6 +37,8 @@ class Launch:
     ollama: dict | None = None
     unattended: bool = False
     extra_args: list[str] = field(default_factory=list)
+    extra_env: dict = field(default_factory=dict)   # set by the caller; new_session adds it to the tab
+    box: object = None                              # sandbox.Box to run it in
 
 
 @dataclass
@@ -80,15 +84,28 @@ class Adapter:
         """tmux.new_session arguments that are specific to this platform."""
         raise NotImplementedError
 
+    def furnish(self, job: Job) -> dict:
+        """Put what the CLI needs into job.box: its login, and where it keeps its logs. Returns environment variables
+        to add. Called only for sandboxed tasks, before every start."""
+        return {}
+
+    def login_until(self) -> float | None:
+        """When the sign-in a sandboxed CLI gets runs out, if it can't renew it itself."""
+        return None
+
     def start(self, tabs, job: Job) -> dict:
         self.check(job.agent)
-        return tabs.new_session(job.task["cwd"], **self.kwargs(job))
+        return tabs.new_session(job.cwd or job.task["cwd"], **self.kwargs(job))
 
     def kwargs(self, job: Job) -> dict:
         t, a = job.task, job.agent
         kw = {"label": label(t, a), "name": f"task-{t['id']}", "prompt": job.prompt, "agent": self.cli,
               "unattended": True}
-        return {**kw, **self.session(job)}
+        kw.update(self.session(job))
+        if job.box:
+            kw["extra_env"] = {**kw.get("extra_env", {}), **self.furnish(job)}
+            kw["box"] = job.box
+        return kw
 
     def resume(self, job: Job, conversation: str, prompt: str) -> dict:
         """tmux.new_session arguments that reopen a task's conversation with its tools."""
@@ -118,6 +135,11 @@ class Adapter:
     def usage(self, task: dict) -> dict | None:
         """{"tokens": new tokens used, "cost_usd": money spent or None for plans and local}, or None if unknown."""
         return None
+
+
+def box_dir(session: dict) -> str | None:
+    """The state folder of the sandbox a tab runs in."""
+    return (session.get("launch") or {}).get("box")
 
 
 def label(task: dict, agent: dict) -> str:

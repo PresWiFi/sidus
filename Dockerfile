@@ -17,7 +17,8 @@ ENV LANG=C.UTF-8 \
     DISABLE_AUTOUPDATER=1 \
     SHELL=/bin/bash \
     SIDUS_DATA_DIR=/data \
-    SIDUS_PORT=7878
+    SIDUS_PORT=7878 \
+    SIDUS_SANDBOX=off
 
 RUN apt-get update \
  && apt-get install -y --no-install-recommends \

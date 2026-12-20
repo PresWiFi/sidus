@@ -23,6 +23,8 @@ services:
     environment:
       SIDUS_PASSWORD: ${SIDUS_PASSWORD:-${HANGAR_PASSWORD:-}}
       SIDUS_WORKSPACES: ${WORKSPACE:?Set WORKSPACE in .env}
+      # Docker blocks the namespaces the worker sandbox needs. See docs/security.md.
+      SIDUS_SANDBOX: ${SIDUS_SANDBOX:-off}
       SIDUS_AUTORESTORE: ${SIDUS_AUTORESTORE:-${HANGAR_AUTORESTORE:-true}}
       SIDUS_HOSTNAME: ${SIDUS_HOSTNAME:-${HANGAR_HOSTNAME:-}}
       SIDUS_CLAUDE_ARGS: ${SIDUS_CLAUDE_ARGS:-${HANGAR_CLAUDE_ARGS:-}}

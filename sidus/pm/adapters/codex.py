@@ -2,8 +2,9 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
 
-from .base import Adapter, Job, Launch, Started, log_usage, processes
+from .base import Adapter, Job, Launch, Started, box_dir, log_usage, processes
 
 MODES = {
     # Codex's sandbox can't run in Docker (no user namespaces). "ask": commands fail in the sandbox and
@@ -54,7 +55,10 @@ class Codex(Adapter):
         exe = codex.binary()
         if not exe:
             raise tmux.TmuxError("Codex isn't installed. Link ChatGPT in Settings first.")
-        return Started(tmux.cli_command(exe, args, self.label), env, conversation, remember)
+        if launch.box:
+            launch.box.ro(Path(exe).resolve().parents[1])   # it needs the other files of its package
+            exe = str(Path(exe).resolve())
+        return Started(tmux.cli_command(exe, args, self.label, launch.box, [*env, *launch.extra_env]), env, conversation, remember)
 
     def live(self, session: dict, pane_pid: int, scan: dict) -> None:
         """Finds the Codex process under the pane and the rollout log it has open, which names the session."""
@@ -69,7 +73,10 @@ class Codex(Adapter):
             try:
                 if "codex" not in p.name():
                     continue
-                files = [f.path for f in p.open_files() if f.path.startswith(root) and "/rollout-" in f.path]
+                if box_dir(session):   # paths in there aren't ours, but each task has its own folder of logs
+                    files = sorted((str(f) for f in self._logs(Path(box_dir(session))).rglob("rollout-*.jsonl")))[-1:]
+                else:
+                    files = [f.path for f in p.open_files() if f.path.startswith(root) and "/rollout-" in f.path]
             except psutil.Error:
                 continue
             sid = codex_index.session_for_file(files[0]) if files else None
@@ -77,16 +84,36 @@ class Codex(Adapter):
             session["claude"] = {"status": "busy" if log and log.task_open else "idle", "name": None, "pid": p.pid}
             if sid and sid != session["claude_id"]:
                 tmux.link(session, sid)
-                tmux.remember_launch(sid, {"agent": self.id, **{k: v for k, v in session["launch"].items() if k != "label"}})
+                tmux.remember_launch(sid, {"agent": self.id, **{k: v for k, v in session["launch"].items() if k not in ("label", "box")}})
                 # Codex has no --name, so the name typed in Sidus becomes the session's display name.
                 if session["launch"].get("label") and not (all_meta().get(sid) or {}).get("name"):
                     set_meta(sid, name=session["launch"]["label"])
             return
 
+    @staticmethod
+    def _logs(state: Path) -> Path:
+        """Where a sandboxed task's logs go: in Codex's own folder, so its conversation shows up like any other."""
+        from ...config import settings
+        return settings.codex_home / "sessions" / "sidus" / state.name
+
+    def furnish(self, job: Job) -> dict:
+        """Codex renews its sign-in itself, writing to auth.json in place, so the worker gets that one file."""
+        from ...config import settings
+        auth = settings.codex_home / "auth.json"
+        if not auth.is_file():
+            raise ValueError("Codex isn't signed in. Link ChatGPT in Settings.")
+        home = f"{job.box.inner_home}/.codex"
+        logs = self._logs(job.box.state)
+        logs.mkdir(parents=True, exist_ok=True)
+        job.box.rw(logs, f"{home}/sessions")
+        job.box.rw(auth, f"{home}/auth.json")
+        return {"CODEX_HOME": home}
+
     def session(self, job: Job) -> dict:
         mcp = job.mcp
         return {"codex_mode": "full", "model": job.agent["model"], "prompt": f"{job.soul}\n\n---\n\n{job.prompt}",
-                "extra_args": ["-c", f"mcp_servers.sidus.command={json.dumps(mcp['command'])}",
+                "extra_args": ["-c", 'cli_auth_credentials_store="file"',
+                               "-c", f"mcp_servers.sidus.command={json.dumps(mcp['command'])}",
                                # Codex asks before every MCP tool call, and nobody is there to allow finish().
                                "-c", 'mcp_servers.sidus.default_tools_approval_mode="approve"',
                                "-c", f"mcp_servers.sidus.args={json.dumps(mcp['args'])}",

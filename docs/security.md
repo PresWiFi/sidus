@@ -18,4 +18,20 @@ Sidus gives whoever signs in a shell on your machine, with Claude Code and your 
 - Codex is downloaded from a pinned GitHub release and installed only if its SHA-256 matches the one built into Sidus.
 - The Codex browser fallback only accepts `http://localhost:1455/auth/callback` addresses, so it can't be used to make Sidus request anything else.
 
+## Worker sandbox
+
+Workers run without permission prompts, inside [bubblewrap](https://github.com/containers/bubblewrap).
+
+- A worker sees its own copy of the project (writable), the repository's `.git` and its allowed folders (read-only), system programs, and its own home folder. It doesn't see other projects, Sidus's data, your terminals, or your `~/.ssh`, `~/.config` and Claude sign-in.
+- "Homelab access" on a worker's page shows it your `~/.ssh`, read-only. Only turn it on for workers that need it.
+- The network is **not** restricted. A worker can reach the internet and your LAN.
+- Claude workers get the current access token, not the refresh token. Codex workers can read and write Codex's `auth.json`, because Codex renews it there. OpenCode workers get their provider's key.
+- Anything that has `SIDUS_DATA_DIR/manager-token` can hand out tasks. Only the user Sidus runs as can read it.
+
+| Variable | Meaning |
+|---|---|
+| `SIDUS_SANDBOX` | `on` (default) or `off`. Without bubblewrap, tasks don't start unless this is `off`. Off means workers can open any file Sidus can. Docker Compose sets it to `off`, because Docker blocks the namespaces it needs. |
+| `SIDUS_SANDBOX_READ` | Extra folders every worker may read, separated by `:`, such as an Android SDK. |
+| `SIDUS_BWRAP` | Path to `bwrap`, if it isn't on `PATH`. |
+
 [Back to the README](../README.md)

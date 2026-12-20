@@ -1,0 +1,11 @@
+# Left behind by tools, and never part of a task's result. Used when Sidus commits a worker's changes, on top of the
+# repository's own .gitignore. Files that are already tracked are not affected.
+__pycache__/
+*.pyc
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.venv/
+node_modules/
+.gradle/
+.DS_Store
