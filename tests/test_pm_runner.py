@@ -156,3 +156,89 @@ def test_exited_worker_without_finish(env):
     r.tick(now=d.task(t["id"])["started"] + 30)
     got = d.task(t["id"])
     assert got["status"] == "done" and "without calling finish" in got["result"] and "9 tests pass" in got["result"]
+
+
+@pytest.fixture
+def rot(tmp_path):
+    """A runner whose PM chat 'c1' was last active at clock['last']; rotation hour 4."""
+    d = pmdb.DB(tmp_path / "pm.db")
+    fake = FakeTmux()
+    clock = {"last": None}
+    killed = []
+
+    def kill(name):
+        killed.append(name)
+        fake.live.pop(name, None)
+
+    r = pmrunner.Runner(d, tmp_path / "agents", tmp_path / "data", new_session=fake.new_session,
+                        list_sessions=fake.list_sessions, send_text=fake.send_text, kill=kill, pm_cwd=str(WORKSPACE),
+                        activity=lambda cid: clock["last"], title=lambda cid: "Fix the thing", rotate_at=lambda: 4)
+    fake.live["pm"] = {"name": "pm", "claude_id": "c1", "claude": {"status": "idle"}}
+    return d, r, fake, clock, killed
+
+
+def _at(day, hour, minute=0):
+    import time
+    return time.mktime((2026, 12, day, hour, minute, 0, 0, 0, -1))
+
+
+def test_daily_rotation_with_handoff_note(rot):
+    d, r, fake, clock, killed = rot
+    r.tick(now=_at(17, 15))                                   # first seen at 15:00 on the 17th
+    clock["last"] = _at(17, 22)
+    r.tick(now=_at(17, 23))                                   # same day: nothing
+    r.tick(now=_at(18, 3, 59))                                # before 4:00: nothing
+    assert fake.sent == [] and not killed
+    r.tick(now=_at(18, 4, 5))                                 # after 4:00, quiet since 22:00
+    assert "handoff note" in fake.sent[-1][1] and d.get_meta("rotation")
+    note = __import__("pathlib").Path(d.get_meta("rotation")["path"])
+    note.write_text("## Open\n- #3 restock: running\n")
+    fake.live["pm"]["claude"]["status"] = "busy"
+    r.tick(now=_at(18, 4, 6))
+    assert not killed                                         # still writing
+    fake.live["pm"]["claude"]["status"] = "idle"
+    r.tick(now=_at(18, 4, 7))
+    assert killed == ["pm"] and d.get_meta("rotation") is None
+    c = d.chat("c1")
+    assert c["ended"] and c["note"] == str(note) and c["title"] == "Fix the thing"
+    cwd, kw = fake.started[-1]
+    prompt = kw["extra_args"][-1]
+    assert kw["name"] == "pm" and "restock: running" in prompt and "Handoff from your previous chat" in prompt
+    assert "Edit(//" in kw["extra_args"][3] and "/handoffs/**)" in kw["extra_args"][3]
+
+
+def test_rotation_waits_for_quiet_and_reports(rot):
+    d, r, fake, clock, killed = rot
+    r.tick(now=_at(17, 15))
+    clock["last"] = _at(18, 3, 50)
+    r.tick(now=_at(18, 4, 5))                                 # active 15 min ago: wait
+    assert fake.sent == []
+    t = d.create_task("A", "a", "reviewer", str(WORKSPACE))
+    d.set_task(t["id"], status="done", result="ok", started=1, finished=1)
+    r.send_text = lambda *a: None                             # the report goes out on this tick...
+    r.tick(now=_at(18, 5))
+    assert d.task(t["id"])["reported"] and fake.sent == [] and not d.get_meta("rotation")
+    r.send_text = fake.send_text
+    r.tick(now=_at(18, 5, 1))                                 # ...the handoff on a later one
+    assert d.get_meta("rotation")
+
+
+def test_manual_new_chat_and_timeout(rot):
+    d, r, fake, clock, killed = rot
+    clock["last"] = _at(17, 15)
+    r.tick(now=_at(17, 15))
+    d.set_meta("rotate_now", True)
+    r.tick(now=_at(17, 15, 1))                                # same day, but asked for
+    assert d.get_meta("rotation") and d.get_meta("rotate_now") is None
+    r.tick(now=_at(17, 15, 5))
+    assert not killed                                         # no note yet, within the timeout
+    r.tick(now=_at(17, 15, 12))                               # 11 minutes: give up on the note
+    assert killed == ["pm"] and d.chat("c1")["note"] is None and fake.started
+
+
+def test_empty_chat_restarts_without_note(rot):
+    d, r, fake, clock, killed = rot
+    r.tick(now=_at(17, 15))
+    d.set_meta("rotate_now", True)
+    r.tick(now=_at(17, 16))                                   # nothing said in it: no handoff prompt
+    assert fake.sent == [] and killed == ["pm"]

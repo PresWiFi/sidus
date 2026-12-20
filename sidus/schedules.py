@@ -309,7 +309,7 @@ def run(task_id: str) -> dict:
             if agent and agent.get("status") == "busy":
                 return _log(task_id, "skipped", "Still working on the previous run.")
             if agent:
-                tmux.send_text(live["name"], task["prompt"])
+                tmux.send_message(live["name"], task["prompt"])
                 return _log(task_id, "sent", f"Sent to {live['name']}.")
             if time.time() - live.get("created", 0) < STARTUP_GRACE:
                 return _log(task_id, "skipped", "The session is still starting.")

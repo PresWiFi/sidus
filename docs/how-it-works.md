@@ -60,6 +60,17 @@ If you can't use the device code, choose **Use a token instead** and paste a cla
 
 To start on a repo, open **New session**, pick the parent folder, open **Clone from GitHub**, and pick a repo (or type `owner/name`). Sidus clones it into that folder and selects it for the session.
 
+## Chats
+
+Every Claude Code and Codex session opens as a chat. The agent still runs as a normal CLI in a tmux tab: Sidus shows its transcript and types your messages into the tab. Plain shells and OpenCode tabs open as a terminal.
+
+- **New chat** starts Claude with your message. Pick the folder, model and permission mode under the message box. Codex, local models, plain shells and cloning are under **More options**.
+- Replies appear a block at a time, when Claude Code writes them to its log, not word by word.
+- A message sent while Claude works is queued, and Claude reads it at its next step. **Stop** interrupts it.
+- A message to a stopped chat resumes it. If the agent has exited and something else is running in its tab, Sidus refuses to type there.
+- **Cards.** Sidus starts Claude with two hooks (`PreToolUse` for questions, `PermissionRequest` for everything else). They pass the request to Sidus through files in `<data>/asks` and wait for your answer. Permission prompts also stay open in the terminal, and you can answer in either place. A question shows only in the chat until you choose **Answer in the terminal**.
+- Sessions started before this version, and Codex, have no hooks. Their prompts show as a copy of the terminal screen with buttons for the keys.
+
 ## How sessions work
 
 - **New session** opens a folder picker (limited to `WORKSPACE`). For Claude it starts `claude --session-id <uuid>` inside a new tmux session, and Sidus uses that ID to link the terminal to the conversation log.
