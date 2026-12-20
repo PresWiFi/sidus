@@ -90,6 +90,15 @@ class Codex(Adapter):
                     set_meta(sid, name=session["launch"]["label"])
             return
 
+    trouble_signs = (r"You.ve hit your usage limit", r"Selected model is at capacity", r"exceeded retry limit",
+                     r"log out and sign in again")
+
+    def check(self, agent: dict) -> None:
+        from ...config import settings
+        from ...providers import codex
+        if not codex.binary() or not (settings.codex_home / "auth.json").is_file():
+            raise ValueError("Codex isn't signed in. Link ChatGPT in Settings.")
+
     @staticmethod
     def _logs(state: Path) -> Path:
         """Where a sandboxed task's logs go: in Codex's own folder, so its conversation shows up like any other."""

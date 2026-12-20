@@ -118,6 +118,13 @@ class Claude(Adapter):
             raise ValueError("The Claude sign-in has to be renewed. Send any message to a Claude chat, then try again.")
         return o
 
+    trouble_signs = (r"You.ve (hit|reached) your .*limit", r"out of (extra )?usage", r"Please run /login", r"529 Overloaded")
+
+    def check(self, agent: dict) -> None:
+        from .. import sandbox
+        if sandbox.enabled():
+            self._login()
+
     def login_until(self) -> float | None:
         return self._login()["expiresAt"] / 1000
 

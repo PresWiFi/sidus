@@ -134,7 +134,7 @@ def test_task_from_start_to_merge(run, client, monkeypatch):
     assert [f["path"] for f in a["files"]] == ["x.txt"]
     assert "1 file changed. Checks: 0 of 1 passed; failed: pytest." in fake.sent[0][1]
     seen = Path(fake.started[1][0])                                  # the reviewer sees the unmerged change
-    assert (seen / "x.txt").exists() and d.task(review["id"])["branch"] is None and "read-only" in fake.started[1][1]["prompt"]
+    assert (seen / "x.txt").exists() and d.task(review["id"])["branch"] is None and "throwaway copy" in fake.started[1][1]["prompt"]
     done = finish(d, r, fake, review)
     assert done["collected"] and not seen.exists() and f"task-{review['id']}" in fake.killed
 

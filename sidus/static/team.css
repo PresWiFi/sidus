@@ -238,3 +238,5 @@
 .tm-diff .a { color: var(--good-ink); }
 .tm-diff .r { color: var(--critical-ink); }
 .tm-diff .h { color: var(--text-2); }
+.tm-down { color: var(--critical-ink); }
+.tm-task-actions .check { font-size: 13px; }

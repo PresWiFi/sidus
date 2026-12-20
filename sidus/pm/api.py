@@ -21,7 +21,7 @@ from .. import asks, tmux
 from . import adapters
 from . import db as pmdb
 from . import runner as pmrunner
-from . import sandbox, souls, worktrees
+from . import routing, sandbox, souls, worktrees
 from .mcp import Server
 
 router = APIRouter(prefix="/api/pm")
@@ -50,7 +50,7 @@ def _notify(title: str, body: str) -> None:
 def runner() -> pmrunner.Runner:
     global _runner
     if _runner is None or _runner.d is not db():
-        _runner = pmrunner.Runner(db(), agents_dir(), settings.data_dir, claude_pct=claude_pct, usage=usage, notify=_notify,
+        _runner = pmrunner.Runner(db(), agents_dir(), settings.data_dir, claude_pct=claude_pct, usage=usage, plans=plans, notify=_notify,
                                   pm_cwd=settings.workspaces[0], activity=_last_activity, title=_chat_title)
     return _runner
 
@@ -82,10 +82,44 @@ def usage() -> dict:
             out["claude_7d_pct"] = week
     codex = kv_get("last_codex_usage") or {}
     if time.time() - (codex.get("as_of") or 0) < 86400:
-        week = next((w.get("used_percent") for w in codex.get("windows") or [] if w.get("window_minutes") == 10080), None)
-        if week is not None:
-            out["chatgpt_7d_pct"] = week
+        for w in codex.get("windows") or []:   # a free plan has one window of 30 days, the others 5 hours and a week
+            m = w.get("window_minutes")
+            if m and w.get("used_percent") is not None:
+                out[f"chatgpt_{m // 1440}d_pct" if m >= 1440 else f"chatgpt_{m // 60}h_pct"] = w["used_percent"]
     return out
+
+
+def plans() -> dict:
+    """Every Claude and ChatGPT limit window, for routing.py."""
+    from datetime import datetime
+    out: dict = {"claude": [], "codex": []}
+    u = kv_get("last_usage") or {}
+    try:
+        as_of = datetime.fromisoformat(u["fetched_at"]).timestamp()
+        for l in u.get("limits", []):
+            minutes = 300 if l["key"] == "five_hour" else 10080 if l["key"].startswith("seven_day") else None
+            if minutes:
+                model = "" if minutes == 300 else l["key"].removeprefix("seven_day").strip("_")
+                if model and model not in ("opus", "sonnet", "haiku", "fable"):
+                    continue   # a window for something else, such as other apps
+                out["claude"].append({"name": "Claude 5-hour" if minutes == 300 else f"Claude weekly{' ' + model.title() if model else ''}",
+                                      "minutes": minutes, "pct": l["utilization"], "as_of": as_of, "only": model,
+                                      "resets": datetime.fromisoformat(l["resets_at"]).timestamp() if l.get("resets_at") else None})
+    except (KeyError, TypeError, ValueError):
+        pass
+    c = kv_get("last_codex_usage") or {}
+    for w in c.get("windows") or []:
+        m = w.get("window_minutes")
+        if w.get("used_percent") is not None:
+            out["codex"].append({"name": f"ChatGPT {_span(m)}", "minutes": m or 10080, "pct": w["used_percent"],
+                                 "as_of": c.get("as_of") or 0, "resets": w.get("resets_at")})
+    return out
+
+
+def _span(minutes: int | None) -> str:
+    if not minutes:
+        return "plan"
+    return "weekly" if minutes == 10080 else f"{minutes // 1440}-day" if minutes >= 1440 else f"{minutes // 60}-hour"
 
 
 async def _run(fn, *args):
@@ -99,7 +133,8 @@ async def _run(fn, *args):
 
 def _agent_view(a: dict, pct: float | None) -> dict:
     a = dict(a)
-    a["needs_approval"] = pmdb.needs_approval(a, pct) if not a["is_pm"] else False
+    a["needs_approval"] = pmdb.needs_approval(a, pct, plans()) if not a["is_pm"] else False
+    a["unavailable"] = (routing.unavailable(db(), a) or (None,))[0] if a["enabled"] else None
     a["soul_path"] = str(souls.path(agents_dir(), a["id"]))
     return a
 
@@ -123,6 +158,7 @@ class AgentIn(BaseModel):
     folders: list[str] | None = None
     max_tasks: int | None = None
     homelab: bool | None = None
+    fallback: list[str] | None = None
 
 
 def _fields(body: AgentIn) -> dict:
@@ -204,6 +240,10 @@ class TaskIn(BaseModel):
     criteria: list[str] = []
     minutes: float | None = None
     token_budget: int | None = None
+    difficulty: str = "normal"
+    private: bool | None = None
+    homelab: bool = False
+    review: bool = False
 
 
 def create_task(title: str, brief: str, agent: str, cwd: str, after: list[int], **more) -> dict:
@@ -230,7 +270,9 @@ async def list_tasks(status: str = "", limit: int = 200):
 async def add_task(body: TaskIn):
     return _shown(await _run(lambda: create_task(body.title, body.brief, body.agent, body.cwd, body.after, kind=body.kind,
                                                  criteria=body.criteria, minutes=body.minutes,
-                                                 token_budget=body.token_budget)))
+                                                 token_budget=body.token_budget, difficulty=body.difficulty,
+                                                 private=body.private, homelab=body.homelab, review=body.review,
+                                                 why="You picked this worker")))
 
 
 @router.get("/tasks/{task_id}")
@@ -254,7 +296,9 @@ def approve(task_id: int, agent: str = "") -> dict:
         if not a or a["is_pm"] or not a["enabled"]:
             raise ValueError(f"No worker called {agent}.")
         pmdb.check_folder(a, t["cwd"])
-        fields["agent"] = agent
+        if t["homelab"] and not a["homelab"]:
+            raise ValueError(f"{a['nick']} has no homelab access, and this task needs it.")
+        fields.update(agent=agent, why="You picked this worker")
     t = d.set_task(task_id, **fields)
     who = d.agent(t["agent"])
     d.log("approval", f"You approved #{task_id} for {who['nick'] if who else t['agent']}", task=task_id, agent=t["agent"])
@@ -285,6 +329,15 @@ async def approve_task(task_id: int, body: ApproveIn):
 @router.post("/tasks/{task_id}/cancel")
 async def cancel_task(task_id: int):
     return _shown(await _run(cancel, task_id))
+
+
+class ReviewIn(BaseModel):
+    on: bool = True
+
+
+@router.post("/tasks/{task_id}/review")
+async def review_task(task_id: int, body: ReviewIn):
+    return _shown(await _run(runner().ask_review, task_id, body.on))
 
 
 @router.get("/tasks/{task_id}/diff")

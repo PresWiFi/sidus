@@ -5,6 +5,7 @@ a platform fills in how its CLI starts, how to tell what it is doing, and what a
 from __future__ import annotations
 
 import os
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -61,6 +62,7 @@ class Adapter:
     needs_model = False
     model_hint = "default"
     exits_when_done = False   # the CLI ends by itself when the model stops
+    trouble_signs: tuple = () # regular expressions for trouble()
     note = ""                 # shown on the Team page
 
     def info(self) -> dict:
@@ -78,7 +80,8 @@ class Adapter:
 
     # ---------- a task ----------
     def check(self, agent: dict) -> None:
-        """Raise ValueError if a task can't start now. Called right before start()."""
+        """Raise ValueError if the platform can't take a task now. Called right before start(); another worker may then
+        get the task."""
 
     def session(self, job: Job) -> dict:
         """tmux.new_session arguments that are specific to this platform."""
@@ -94,7 +97,6 @@ class Adapter:
         return None
 
     def start(self, tabs, job: Job) -> dict:
-        self.check(job.agent)
         return tabs.new_session(job.cwd or job.task["cwd"], **self.kwargs(job))
 
     def kwargs(self, job: Job) -> dict:
@@ -124,6 +126,17 @@ class Adapter:
         if session.get("claude"):
             return session["claude"].get("status") or "busy"
         return "starting" if session.get("exit") is None else "exited"
+
+    def trouble(self, screen: str, status: str) -> str | None:
+        """What the platform says when it stopped serving this worker: a limit, no credit, signed out, or not
+        answering. `status` is from status()."""
+        if status == "busy":
+            return None
+        for pattern in self.trouble_signs:
+            for line in reversed(screen.strip().splitlines()[-25:]):
+                if re.search(pattern, line):
+                    return f"{self.label}: {line.strip(' ⎿│●■⚠·>')[:200]}"
+        return None
 
     def question(self, screen: str, task: dict) -> str | None:
         """What the CLI is stuck on before it starts working, if the owner has to answer it in the tab."""

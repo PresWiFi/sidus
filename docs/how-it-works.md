@@ -92,6 +92,9 @@ The project manager hands tasks to the workers on the **Team** page. A worker is
 - **Stop everything** cancels every open task, closes the tabs and holds new tasks until you press Resume. "Tasks at the same time" limits all workers together; each worker also has its own limit.
 - Another Claude Code session on this machine can hand out tasks too: the Team page shows the `claude mcp add` command.
 - A task fails when its CLI exits with an error, or when it runs longer than `SIDUS_TASK_TIMEOUT_MIN`. Cancelling closes the tab and everything it started.
+- **Routing.** A task is easy, normal or hard. Without a named worker, Sidus takes the cheapest one that fits: local and free models only for easy work, Opus only for hard work with a stated risk. From 70% of a week (or 80% of a shorter window) on one plan, the other plan is preferred; from 95% nothing new starts on it. The reason for every handoff is in the activity log and on the task.
+- **Fallback.** Each worker has a list of who takes over when its platform is down, signed out or at its limit, before or during a task. The new worker continues in the same copy of the project, and needs your OK if its own approval setting says so. Opus only takes over hard tasks, and free models only tasks marked as not private. If nobody can take over, the task waits for the limit to reset. The report to the project manager says who was replaced and why.
+- **Review.** With "Review when done" (or "Have it reviewed" on a finished task), the reviewer and the tester each check the branch in a throwaway copy before the result is reported, and it can't be merged until they are done. Whoever wrote the code doesn't review it. A reviewer set to ask first still asks.
 - To add a platform, add a module to `sidus/pm/adapters/`. `base.py` describes the interface and `codex.py` is a full example.
 
 ## How sessions work

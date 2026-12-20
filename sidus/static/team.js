@@ -51,6 +51,7 @@
             <span class="tm-dot${running ? " busy" : ""}" title="${running ? "Working" : "Idle"}"></span></span>
           <span class="tm-meta">${esc(data.adapters.find((p) => p.id === a.adapter)?.label || a.adapter)} · ${esc(a.model || "default model")}</span>
           <span class="tm-meta"><span class="tm-tier tm-t-${esc(a.tier)}">${esc(TIER[a.tier])}</span>${a.enabled ? (a.needs_approval ? " · asks first" : " · starts on its own") : " · turned off"}${open.length ? ` · ${open.length} open` : ""}</span>
+          ${a.unavailable ? `<span class="tm-meta tm-down">${esc(a.unavailable)}</span>` : ""}
         </a>`;
       };
       document.getElementById("tm").innerHTML = `<div class="page-head"><h1>Team</h1>
@@ -121,13 +122,15 @@
             <label>Cost<select name="tier">${opts(TIER, a.tier)}</select></label>
             <label>Approval<select name="auto">${opts(AUTO, a.auto)}</select></label>
           </div>
-          <label class="tm-limit"${a.auto === "under" ? "" : " hidden"}>Claude 5-hour usage limit (%)<input name="auto_limit" type="number" min="0" max="100" value="${a.auto_limit}"></label>
+          <label class="tm-limit"${a.auto === "under" ? "" : " hidden"}>Usage limit (%): Claude's 5-hour window, or the ChatGPT plan for Codex<input name="auto_limit" type="number" min="0" max="100" value="${a.auto_limit}"></label>
           <div class="tm-row">
             <label>Tasks at the same time<input name="max_tasks" type="number" min="1" max="10" value="${a.max_tasks}"></label>
           </div>
           <label>Allowed folders, one per line (empty: any workspace folder)<textarea name="folders" rows="2" spellcheck="false">${esc(a.folders.join("\n"))}</textarea></label>
           <p class="muted tm-note">${data.sandbox.on ? "A worker sees only its own copy of the project, and these folders read-only." : "The sandbox is off, so a running worker can open any file."}</p>
           <label class="check"><input type="checkbox" name="homelab"${a.homelab ? " checked" : ""}> Can use this computer's SSH keys (homelab access)</label>
+          <div class="tm-row">${[0, 1, 2].map((i) => `<label>${["If unavailable, give it to", "then", "then"][i]}<select name="fallback"><option value="">Nobody</option>${data.agents.filter((x) => !x.is_pm && x.id !== a.id).map((x) => `<option value="${esc(x.id)}"${a.fallback[i] === x.id ? " selected" : ""}>${esc(x.nick)} (${esc(x.role)})</option>`).join("")}</select></label>`).join("")}</div>
+          <p class="muted tm-note">Used when the platform is down or at its limit. Their own approval setting still counts. Free models never take over private work, and Opus only takes hard tasks.</p>
           <label>Good at (the project manager reads this)<textarea name="strengths" rows="2">${esc(a.strengths)}</textarea></label>
           <label>Limits<textarea name="limits" rows="2">${esc(a.limits)}</textarea></label>
           <label class="check"><input type="checkbox" name="enabled"${a.enabled ? " checked" : ""}> Turned on</label>`}
@@ -166,6 +169,7 @@
         if (fd.has("auto_limit")) body.auto_limit = Number(fd.get("auto_limit"));
         if (fd.has("max_tasks")) body.max_tasks = Number(fd.get("max_tasks"));
         if (fd.has("folders")) body.folders = fd.get("folders").split("\n").map((x) => x.trim()).filter(Boolean);
+        if (fd.has("fallback")) body.fallback = fd.getAll("fallback").filter(Boolean);
         if (f.elements.homelab) body.homelab = f.elements.homelab.checked;
         if (!a.is_pm) body.enabled = !!f.elements.enabled.checked;
         try { await api(`/api/pm/agents/${encodeURIComponent(id)}`, { method: "PATCH", body }); toast("Saved"); load(); }
@@ -202,6 +206,12 @@
       if (t.manager !== "pm") out.push(`from ${t.manager}`);
       return out.map((x) => ` · ${esc(x)}`).join("");
     };
+    const OPEN = ["waiting", "needs_ok", "queued", "running", "needs_you"];
+    const reviewText = (t, all, by) => {
+      const made = all.filter((r) => r.review_of === t.id).reverse();
+      if (!made.length) return t.reviewed ? "Review: nobody could take it." : "Review: starts when the task is done.";
+      return "Review: " + made.map((r) => `${esc(by[r.agent]?.nick || r.agent)} (#${r.id}) ${r.verdict === "approve" ? "approves" : r.verdict === "changes" ? "<b>wants changes</b>" : OPEN.includes(r.status) ? (r.status === "needs_ok" ? "needs your OK" : "is working on it") : "gave no verdict"}`).join(", ");
+    };
     const diffHtml = (text) => text.split("\n").map((l) => {
       const c = /^(\+\+\+|---|diff |index )/.test(l) ? "h" : l[0] === "+" ? "a" : l[0] === "-" ? "r" : l.startsWith("@@") ? "h" : "";
       return c ? `<span class="${c}">${esc(l)}</span>` : esc(l);
@@ -220,17 +230,23 @@
           <div class="tm-task-head">${avatar(a, 28)}<div class="tm-task-main"><b>#${t.id} ${esc(t.title)}</b>
             <span class="muted">${esc(a.nick)}${a.role ? `, ${esc(a.role)}` : ""} · ${esc(when(t.started || t.created))}${t.after.length ? ` · after #${t.after.join(", #")}` : ""}${facts(t)}</span></div>${chip(t.status)}</div>
           ${t.result ? `<p class="tm-result${openResult.has(t.id) ? " open" : ""}" data-toggle>${esc(t.result)}</p>` : ""}
+          ${t.attempts.map((x) => `<p class="tm-note">Moved on from ${esc(by[x.agent]?.nick || x.agent)}: ${esc(x.why)}</p>`).join("")}
+          ${t.held ? `<p class="tm-note">Waiting: ${esc(t.held)}</p>` : ""}
+          ${t.verdict ? `<p class="tm-note"><b>${t.verdict === "approve" ? "Approved" : "Wants changes"}</b></p>` : ""}
+          ${t.review && !t.review_of ? `<p class="tm-note">${reviewText(t, tasks.tasks, by)}</p>` : ""}
           ${t.tests.length ? `<ul class="tm-tests">${t.tests.map((x) => `<li class="${x.passed ? "ok" : "bad"}"><b>${x.passed ? "Passed" : "Failed"}</b> <code>${esc(x.command)}</code>${x.details ? ` ${esc(x.details)}` : ""}</li>`).join("")}</ul>` : ""}
           ${t.merge_note ? `<p class="tm-note ${t.merge === "merged" ? "muted" : ""}">${t.merge === "proposed" ? `${esc(t.manager === "pm" ? pmNick() : t.manager[0].toUpperCase() + t.manager.slice(1))} suggests merging: ` : ""}${esc(t.merge_note)}</p>` : ""}
           ${hasBranch(t) ? `<details class="tm-brief" data-diff${openDiff.has(t.id) ? " open" : ""}><summary>${t.files.length} file${t.files.length === 1 ? "" : "s"} on <code>${esc(t.branch)}</code></summary><pre class="tm-diff">${diffs.has(t.id) ? diffHtml(diffs.get(t.id)) : "Loading…"}</pre></details>` : ""}
           <div class="tm-task-actions">
-            ${hasBranch(t) ? `<button class="btn small" data-act="merge">Merge into ${esc(t.base_branch || "?")}</button><button class="btn small ghost" data-act="discard">Discard changes</button>` : ""}
+            ${hasBranch(t) ? `<button class="btn small" data-act="merge"${t.review && !t.reviewed ? " disabled" : ""}>Merge into ${esc(t.base_branch || "?")}</button><button class="btn small ghost" data-act="discard">Discard changes</button>` : ""}
+            ${t.kind === "code" && !t.review && hasBranch(t) ? `<button class="btn small ghost" data-act="review">Have it reviewed</button>` : ""}
+            ${t.kind === "code" && OPEN.includes(t.status) ? `<label class="check"><input type="checkbox" data-review${t.review ? " checked" : ""}> Review when done</label>` : ""}
             ${t.session ? `<a class="btn small ghost" href="#/t/${esc(t.session)}">Open tab</a>` : ""}
             ${t.status === "needs_ok" ? `<button class="btn small" data-act="approve">Approve</button>
               <select data-pick aria-label="Give it to someone else"><option value="">or give it to…</option>${others.filter((o) => o.id !== t.agent).map((o) => `<option value="${esc(o.id)}">${esc(o.nick)} (${esc(o.role)})</option>`).join("")}</select>` : ""}
-            ${["waiting", "needs_ok", "queued", "running", "needs_you"].includes(t.status) ? `<button class="btn small ghost" data-act="cancel">Cancel</button>` : ""}
+            ${OPEN.includes(t.status) ? `<button class="btn small ghost" data-act="cancel">Cancel</button>` : ""}
           </div>
-          <details class="tm-brief" data-goal${openGoal.has(t.id) ? " open" : ""}><summary>Goal</summary><pre>${esc(t.brief)}</pre>${t.criteria.length ? `<b>Done when</b><ul>${t.criteria.map((c) => `<li>${esc(c)}</li>`).join("")}</ul>` : ""}<span class="muted">${esc(t.cwd)}</span></details>
+          <details class="tm-brief" data-goal${openGoal.has(t.id) ? " open" : ""}><summary>Goal</summary>${t.why ? `<p class="tm-note">Why ${esc(a.nick)}: ${esc(t.why)}</p>` : ""}${t.risk ? `<p class="tm-note">Why it's hard: ${esc(t.risk)}</p>` : ""}<pre>${esc(t.brief)}</pre>${t.criteria.length ? `<b>Done when</b><ul>${t.criteria.map((c) => `<li>${esc(c)}</li>`).join("")}</ul>` : ""}<span class="muted">${esc(t.cwd)}</span></details>
         </li>`;
       };
       const groups = [["Needs your OK", (t) => t.status === "needs_ok" || (t.merge === "proposed" && hasBranch(t))], ["Blocked", (t) => t.status === "needs_you"],
@@ -262,6 +278,7 @@
         if (b.dataset.act === "approve") await api(`/api/pm/tasks/${id}/approve`, { method: "POST", body: {} });
         if (b.dataset.act === "cancel") await api(`/api/pm/tasks/${id}/cancel`, { method: "POST" });
         if (act === "merge" || act === "discard") { await api(`/api/pm/tasks/${id}/${act}`, { method: "POST" }); toast(act === "merge" ? "Merged" : "Discarded"); }
+        if (act === "review") await api(`/api/pm/tasks/${id}/review`, { method: "POST", body: { on: true } });
         if (act === "stop-all") { const r = await api("/api/pm/stop-all", { method: "POST" }); toast(`Stopped ${r.stopped} task${r.stopped === 1 ? "" : "s"}`); }
         if (act === "resume") await api("/api/pm/limits", { method: "PUT", body: { paused: false } });
         await load(); pollState();
@@ -284,6 +301,13 @@
         const v = Number(e.target.value);
         e.target.blur();
         try { await api("/api/pm/limits", { method: "PUT", body: { max_running: v } }); toast("Saved"); } catch (ex) { toast(ex.message, 6000); }
+        return;
+      }
+      if (e.target.matches("[data-review]")) {
+        const box = e.target, on = box.checked;
+        box.blur();
+        try { await api(`/api/pm/tasks/${box.closest("[data-task]").dataset.task}/review`, { method: "POST", body: { on } }); } catch (ex) { toast(ex.message, 6000); }
+        load();
         return;
       }
       const sel = e.target.closest("select[data-pick]");

@@ -94,7 +94,7 @@ def test_status():
 def test_local_server_is_checked_before_starting(env, monkeypatch):
     d, r, fake, pct, notes = env
     monkeypatch.setattr(ollama, "get", lambda sid: SERVER)
-    d.update_agent("local-coder", {"enabled": True, "server": "z"})
+    d.update_agent("local-coder", {"enabled": True, "server": "z", "fallback": []})
     answers = iter([{"ok": False, "error": "Can't reach http://zombie:11434: no answer"},
                     {"ok": True, "models": [{"name": "other"}]}])
     monkeypatch.setattr(ollama, "probe", lambda *a: next(answers))
@@ -120,7 +120,7 @@ def test_keys_stay_out_of_config_files(tmp_path, monkeypatch):
 def test_openrouter_without_a_key(env, monkeypatch):
     d, r, fake, pct, notes = env
     monkeypatch.delenv("SIDUS_OPENROUTER_KEY", raising=False)
-    d.update_agent("tester", {"enabled": True})
+    d.update_agent("tester", {"enabled": True, "fallback": []})
     t = d.create_task("T", "t", "tester", str(WORKSPACE))
     r.tick()
     assert d.task(t["id"])["status"] == "failed" and "OpenRouter key" in d.task(t["id"])["result"]

@@ -82,9 +82,10 @@ def test_homelab_only_for_those_allowed(on, tmp_path, monkeypatch):
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
     (tmp_path / ".ssh").mkdir()
     d = pmdb.DB(tmp_path / "pm.db")
-    ssh = lambda a: any(i.endswith("/.ssh") and m == "ro" for m, _, i in pmrunner.make_box(  # noqa: E731
-        d.create_task("T", "t", a, "/usr"), d.agent(a), "/usr", tmp_path / "data").mounts)
+    ssh = lambda a, need=True: any(i.endswith("/.ssh") and m == "ro" for m, _, i in pmrunner.make_box(  # noqa: E731
+        d.create_task("T", "t", a, "/usr", homelab=need and a in ("engineer", "principal-engineer")), d.agent(a), "/usr", tmp_path / "data").mounts)
     assert ssh("engineer") and ssh("principal-engineer") and not ssh("reviewer") and not ssh("refactorer")
+    assert not ssh("engineer", need=False)                        # only for a task that asks for it
 
 
 def test_no_sandbox_no_start(on, env, monkeypatch):

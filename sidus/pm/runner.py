@@ -2,7 +2,8 @@
 
 waiting -> needs_ok (Blake approves) or queued -> running (a tab opens) -> done / failed / needs_you (the worker
 called finish(), its CLI ended, its tab closed or it ran out of time) -> collected (changes committed to the task's
-branch) -> reported (the result was typed into the PM's chat while it was idle).
+branch) -> reviewed, if that was asked for (more tasks, made here) -> reported (the result was typed into the PM's chat
+while it was idle). A task whose worker can't start or go on moves to the next worker in its fallback list.
 """
 from __future__ import annotations
 
@@ -20,7 +21,7 @@ from .. import tmux
 from ..config import env, settings
 from . import adapters
 from . import db as pmdb
-from . import sandbox, souls, worktrees
+from . import routing, sandbox, souls, worktrees
 
 PM_SESSION = "pm"
 STARTUP_GRACE = 90       # a new tab may not show a live agent yet
@@ -119,8 +120,16 @@ def worker_prompt(t: dict, a: dict, cwd: str) -> str:
     else:
         where = f"Work in {cwd}. It is read-only: report what you find, don't try to change files. /tmp is yours to use."
         if t["worktree"]:
-            where += f"\nIt shows {t['cwd']} with the changes of task #{max(t['after'])} in it, which aren't merged yet."
+            where = (f"Work in {cwd}. It is a throwaway copy of {t['cwd']} with the changes of task #{max(t['after'])} in it, "
+                     "which aren't merged yet. You can build and run things there, but nothing you change is kept: report "
+                     "what you find.")
     parts.append("## Where\n" + where)
+    if t["kind"] == "code" and any(x.get("started") for x in t["attempts"]):
+        parts.append("Another worker started this and couldn't go on. What it changed is already in the folder, unfinished "
+                     "and unchecked. Look at `git status` and `git diff` first, then carry on from there.")
+    if t["review_of"]:
+        parts.append("Give your verdict in `finish`: approve if it can be merged as it is, changes if something has to be "
+                     "fixed first.")
     if t["minutes"]:
         parts.append(f"You have {t['minutes']:g} minutes. Sidus stops the task after that.")
     parts.append("When the task is complete, or you can't go on, call the sidus `finish` tool exactly once, with a short "
@@ -153,9 +162,9 @@ def make_box(t: dict, a: dict, cwd: str, data_dir: Path) -> sandbox.Box | None:
     if t["repo"]:
         box.ro(worktrees.common_dir(t))
     if t["worktree"]:
-        (box.rw if t["kind"] == "code" else box.ro)(t["worktree"])
+        box.rw(t["worktree"])   # for a read task it is a copy that gets thrown away
         box.ro(os.path.join(t["worktree"], ".git"))
-    if a["homelab"] and (Path.home() / ".ssh").is_dir():
+    if a["homelab"] and t["homelab"] and (Path.home() / ".ssh").is_dir():
         box.ro(Path.home() / ".ssh")
     return box
 
@@ -173,7 +182,7 @@ def job(t: dict, a: dict, d: pmdb.DB, base: Path, data_dir: Path) -> adapters.Jo
                         mcp=_mcp_server("worker", SIDUS_TOKEN=token), data_dir=data_dir, cwd=cwd, box=box)
 
 
-def report_text(t: dict, a: dict | None) -> str:
+def report_text(t: dict, a: dict | None, d: pmdb.DB | None = None) -> str:
     who = f"{a['nick']} ({a['role']})" if a else t["agent"]
     state = {"done": "is done", "failed": "failed", "needs_you": "is blocked and needs an answer"}[t["status"]]
     summary = (t.get("result") or "No summary.").strip().replace("\n", " ")
@@ -187,19 +196,26 @@ def report_text(t: dict, a: dict | None) -> str:
     if t["tests"]:
         bad = [x["command"] for x in t["tests"] if not x["passed"]]
         facts += f" Checks: {len(t['tests']) - len(bad)} of {len(t['tests'])} passed" + (f"; failed: {'; '.join(bad)[:300]}." if bad else ".")
+    nick = lambda i: (d.agent(i) or {}).get("nick", i) if d else i  # noqa: E731
+    for x in t["attempts"]:
+        facts += f" {nick(x['agent'])} couldn't do it: {x['why'].rstrip('.')}."
+    for r in d.reviews(t["id"]) if d and t["review"] else []:
+        says = {"approve": "approves", "changes": "wants changes"}.get(r["verdict"], "gave no verdict")
+        facts += f" {nick(r['agent'])} ({r['title'].split()[0].lower()}, #{r['id']}) {says}"
+        facts += "." if r["verdict"] == "approve" else f": {(r['result'] or 'no reason given').strip()[:600]}".replace("\n", " ").rstrip(".") + "."
     return (f"[Sidus] Task #{t['id']} \"{t['title']}\" {state} ({who}).{facts} Summary: {summary} "
             f"Check it with collect({t['id']}) before you tell the owner" + (", then propose_merge." if t["branch"] else "."))
 
 
 class Runner:
-    def __init__(self, d: pmdb.DB, base: Path, data_dir: Path, *, claude_pct=lambda: None, usage=dict, notify=None,
+    def __init__(self, d: pmdb.DB, base: Path, data_dir: Path, *, claude_pct=lambda: None, usage=dict, plans=dict, notify=None,
                  new_session=tmux.new_session, list_sessions=tmux.list_sessions, send_text=tmux.send_message,
                  capture=tmux.capture, kill=tmux.stop, pm_cwd: str | None = None,
                  activity=lambda claude_id: None, title=lambda claude_id: None, rotate_at=rotate_hour,
                  timeout=task_timeout):
         self.d, self.base, self.data_dir = d, base, data_dir
         self.kill, self.pm_cwd, self.activity, self.title, self.rotate_at = kill, pm_cwd, activity, title, rotate_at
-        self.usage, self.timeout = usage, timeout
+        self.usage, self.plans, self.timeout = usage, plans, timeout
         self.lock = threading.RLock()      # a tick, or a merge or stop from the web page: one at a time
         self._budget_seen: dict[int, float] = {}
         self.claude_pct, self.notify = claude_pct, notify or (lambda title, body: None)
@@ -214,10 +230,12 @@ class Runner:
         pct = self.claude_pct()
         d.set_meta("claude_pct", pct)
         d.set_meta("usage", self.usage())
+        d.set_meta("plans", self.plans())
         live = {s["name"]: s for s in self.list_sessions()}
         self._close_cancelled(live)
         self._collect(live, now)
-        self._settle_waiting(pct)
+        self._review(now)
+        self._settle_waiting(now)
         self._start_queued(live, now)
         self._watch_running(live, now)
         self._record_usage(now)
@@ -284,7 +302,7 @@ class Runner:
                 return
         d.log("chat", f"{pm['nick']} started a new chat" + ("" if written else " (no handoff note)"))
 
-    def _settle_waiting(self, pct) -> None:
+    def _settle_waiting(self, now: float) -> None:
         d = self.d
         for t in d.tasks("waiting"):
             deps = [d.task(i) for i in t["after"]]
@@ -293,15 +311,14 @@ class Runner:
                 d.set_task(t["id"], status="failed", finished=time.time(),
                            result=f"Not started: task #{broken[0]['id'] if broken[0] else '?'} it depends on didn't finish.")
                 continue
-            if any(x["status"] != "done" or not x["collected"] for x in deps):
+            if any(x["status"] != "done" or not x["collected"] or x["id"] != t["review_of"] and not routing.settled(x)
+                   for x in deps):
                 continue
             a = d.agent(t["agent"])
-            if a and pmdb.needs_approval(a, pct) and not t["approved"]:
-                d.set_task(t["id"], status="needs_ok")
-                d.log("approval", f"#{t['id']} {t['title']} needs your OK for {a['nick']}", task=t["id"], agent=a["id"])
-                self.notify(f"{a['nick']} needs your OK", f"#{t['id']} {t['title']}")
-            else:
-                d.set_task(t["id"], status="queued")
+            # Find out now if its worker can't take it, so the owner is asked about the one who can.
+            why, _ = routing.unavailable(d, a, now) or (None, None)
+            if not why or not self._move(t, why, now):
+                self._ready(t, a)
 
     def _adapter(self, t: dict) -> adapters.Adapter:
         a = self.d.agent(t["agent"])
@@ -343,7 +360,7 @@ class Runner:
                 continue
             if t["worktree"]:
                 self._gather(t, tab)
-            d.set_task(t["id"], collected=now, token=None)
+            d.set_task(t["id"], collected=now, token=None, held=None)
 
     def _gather(self, t: dict, tab: dict | None) -> None:
         d, a = self.d, self.d.agent(t["agent"])
@@ -369,7 +386,118 @@ class Runner:
             raise KeyError(task_id)
         if not t["branch"] or not t["collected"] or t["merge"] in ("merged", "discarded"):
             raise ValueError("This task has no finished branch.")
+        if not routing.settled(t):
+            raise ValueError("Its review isn't finished. Wait for it, or cancel the review tasks first.")
         return t
+
+    # ---------- reviews ----------
+    def _review(self, now: float) -> None:
+        """Have finished code checked before it is reported: one task for the reviewer and one for the tester."""
+        d = self.d
+        for t in d.tasks():
+            if not t["review"] or t["reviewed"] or not t["collected"]:
+                continue
+            made = d.reviews(t["id"])
+            if not made and t["status"] == "done" and t["branch"] and t["merge"] not in ("merged", "discarded"):
+                made = self._start_reviews(t, now)
+            if any(r["status"] in pmdb.OPEN or not r["collected"] for r in made):
+                continue
+            d.set_task(t["id"], reviewed=now)
+            for r in made:
+                d.set_task(r["id"], reported=now)   # the PM hears it with the task itself
+            if made:
+                good = sum(r["verdict"] == "approve" for r in made)
+                d.log("task", f"#{t['id']} reviewed: {good} of {len(made)} approve", task=t["id"], agent=t["agent"])
+
+    def _start_reviews(self, t: dict, now: float) -> list[dict]:
+        d, made = self.d, []
+        for kind, a in routing.reviewers(d, t, now):
+            try:
+                made.append(d.create_task(
+                    f"{'Review' if kind == 'review' else 'Test'} #{t['id']}: {t['title']}"[:200], routing.review_brief(kind, t),
+                    a["id"], t["cwd"], [t["id"]], kind="read", minutes=t["minutes"], manager=t["manager"],
+                    why=f"{'Review' if kind == 'review' else 'Test'} asked for with #{t['id']}", difficulty=t["difficulty"],
+                    private=None if t["private"] is None else bool(t["private"]), review_of=t["id"]))
+            except ValueError as e:
+                d.log("task", f"#{t['id']}: couldn't have it checked by {a['nick']}: {e}", task=t["id"], agent=a["id"])
+        if not made:
+            d.log("task", f"#{t['id']} wasn't reviewed: no reviewer or tester can take it", task=t["id"], agent=t["agent"])
+        return made
+
+    def ask_review(self, task_id: int, on: bool) -> dict:
+        """The owner's switch on the Tasks page. On a finished task, the review starts right away."""
+        with self.lock:
+            t = self.d.task(task_id)
+            if not t:
+                raise KeyError(task_id)
+            if t["kind"] != "code" or t["collected"] and (not t["branch"] or t["merge"] in ("merged", "discarded")):
+                raise ValueError("There are no changes to review.")
+            if t["collected"] and t["review"]:
+                raise ValueError("It already has a review.")
+            return self.d.set_task(task_id, review=int(on), **({"reported": None} if t["collected"] else {}))
+
+    # ---------- who does it ----------
+    def _move(self, t: dict, why: str, now: float) -> bool:
+        """Give a task to the next worker in line. Its worker can't start it, or can't go on."""
+        d, old = self.d, t["status"]
+        a = routing.successor(d, t, now, routing.authors(d, t))
+        if not a:
+            return False
+        attempt = {"agent": t["agent"], "why": why}
+        if t["started"]:
+            used = self._used(t) or {}
+            attempt.update(started=t["started"], ended=now, tokens=used.get("tokens"), cost_usd=used.get("cost_usd"))
+            if any(s["name"] == t["session"] for s in self.list_sessions()):
+                self._stop(t)
+        if not d.move_task(t["id"], old, "queued"):
+            return True   # it finished or was cancelled at the last moment
+        t = d.set_task(t["id"], agent=a["id"], attempts=[*t["attempts"], attempt], approved=None, held=None, token=None,
+                       session=None, conversation=None, started=None, nudged=None, login_until=None, result=None)
+        before = d.agent(attempt["agent"])
+        d.log("routing", f"#{t['id']} moved from {before['nick'] if before else attempt['agent']} to {a['nick']}: {why}",
+              task=t["id"], agent=a["id"])
+        self._ready(t, a)
+        return True
+
+    def _ready(self, t: dict, a: dict | None) -> None:
+        """Everything it waited for is done: start it, or ask the owner."""
+        d = self.d
+        if a and not t["approved"] and pmdb.needs_approval(a, d.get_meta("claude_pct"), d.get_meta("plans")):
+            if d.move_task(t["id"], t["status"], "needs_ok"):
+                d.log("approval", f"#{t['id']} {t['title']} needs your OK for {a['nick']}", task=t["id"], agent=a["id"])
+                self.notify(f"{a['nick']} needs your OK", f"#{t['id']} {t['title']}")
+        elif t["status"] != "queued":
+            d.move_task(t["id"], t["status"], "queued")
+
+    def _blocked(self, t: dict, why: str, until: float | None, now: float) -> bool:
+        """Its worker can't start it: move it, or keep it until the limit resets. False if neither is possible."""
+        if self._move(t, why, now):
+            return True
+        if not until:
+            return False
+        if t["held"] != why:
+            self.d.set_task(t["id"], held=why)
+            if not t["held"]:
+                self.d.log("routing", f"#{t['id']} waits: {why}", task=t["id"], agent=t["agent"])
+                self.notify("A task is waiting for a limit", f"#{t['id']} {t['title']}: {why}")
+        return True
+
+    def _trouble(self, t: dict, why: str, now: float, ended: bool) -> None:
+        """The platform stopped serving a running worker."""
+        d, a = self.d, self.d.agent(t["agent"])
+        if a:
+            routing.mark_down(d, a, why, now)
+        if self._move(t, why, now):
+            return
+        if ended or self._adapter(t).exits_when_done:
+            if not ended:
+                self._stop(t)
+            d.set_task(t["id"], status="failed", finished=now, result=f"{why}. No other worker could take over.")
+        else:
+            d.set_task(t["id"], status="needs_you", result=f"{why}. No other worker can take over. When it works again, open "
+                                                           "the tab and tell it to carry on, or cancel the task.")
+            self.notify("A task is stuck", f"#{t['id']} {t['title']}: {why}")
+        d.log("task", f"#{t['id']} stopped: {why}", task=t["id"], agent=t["agent"])
 
     def _clear(self, t: dict, drop_branch: bool) -> None:
         if any(s["name"] == t["session"] for s in self.list_sessions()):
@@ -408,6 +536,8 @@ class Runner:
         repo = worktrees.repo_of(t["cwd"]) if t["kind"] == "code" or t["after"] else None
         earlier = [x for x in (self.d.task(i) for i in sorted(t["after"], reverse=True))
                    if x and repo and x["branch"] and x["repo"] == repo.top and x["merge"] not in ("merged", "discarded")]
+        if t["review_of"] and not earlier:
+            raise ValueError("The changes it should check are gone.")
         if t["kind"] != "code" and not earlier:
             return t
         made = worktrees.create(t, self.data_dir / "worktrees", earlier[0]["branch"] if earlier else None)
@@ -466,14 +596,24 @@ class Runner:
             if a and busy[a["id"]] >= a["max_tasks"]:
                 continue
             try:
-                if not a or not a["enabled"]:
-                    raise ValueError("Its worker was removed or turned off.")
-                pmdb.check_folder(a, t["cwd"])   # it may have changed since the task was made
-                adapter = adapters.get(a["adapter"])
+                adapter = adapters.get(a["adapter"] if a else "claude")
+                why, until = routing.unavailable(d, a, now) or (None, None)
+                if not why:
+                    if sandbox.enabled() and (p := sandbox.problem()):
+                        raise ValueError(p)
+                    pmdb.check_folder(a, t["cwd"])   # it may have changed since the task was made
+                    try:
+                        adapter.check(a)
+                    except ValueError as e:
+                        why = str(e)
+                if why:
+                    if self._blocked(t, why, until, now):
+                        continue
+                    raise ValueError(why)
                 t = self._place(t)
                 j = job(t, a, d, self.base, self.data_dir)
                 started = adapter.start(self, j)
-                d.set_task(t["id"], login_until=adapter.login_until() if j.box else None)
+                d.set_task(t["id"], login_until=adapter.login_until() if j.box else None, held=None)
             except (ValueError, OSError, tmux.TmuxError) as e:
                 d.set_task(t["id"], status="failed", finished=now, result=f"Couldn't start: {e}")
                 d.log("task", f"#{t['id']} couldn't start: {e}", task=t["id"], agent=t["agent"])
@@ -501,9 +641,13 @@ class Runner:
                     d.set_task(t["id"], conversation=tab["claude_id"])   # Codex's is only known once it runs
                 status = self._adapter(t).status(tab)
                 age = now - (t["started"] or now)
-                if status in ("starting", "exited") and age > 20:
+                renew = status == "idle" and t["login_until"] and now > t["login_until"] and t["conversation"]
+                if age > 10 and not renew and (status != "busy" or self._adapter(t).exits_when_done) \
+                        and (why := self._says(t, status)):
+                    self._trouble(t, why, now, status == "exited")
+                elif status in ("starting", "exited") and age > 20:
                     self._ended_or_stuck(t, tab, now)
-                elif status == "idle" and t["login_until"] and now > t["login_until"] and t["conversation"]:
+                elif renew:
                     self._renew_login(t)
                 elif status == "idle" and age > IDLE_NUDGE:
                     self._idle(t, now)
@@ -514,13 +658,21 @@ class Runner:
                        result="The tab closed before the worker called finish().")
             d.log("task", f"#{t['id']} failed: its tab closed", task=t["id"], agent=t["agent"])
 
+    def _says(self, t: dict, status: str) -> str | None:
+        adapter = self._adapter(t)
+        try:
+            return adapter.trouble(adapter.output(self, t, 40), status)
+        except tmux.TmuxError:
+            return None
+
     def _over_budget(self, t: dict, now: float) -> str | None:
         limits = [x for x in (self.timeout(), (t["minutes"] or 0) * 60) if x]
-        if limits and now - (t["started"] or now) > min(limits):
+        before = sum(x["ended"] - x["started"] for x in t["attempts"] if x.get("started"))   # the budget is for all of them
+        if limits and before + now - (t["started"] or now) > min(limits):
             return f"after {min(limits) / 60:g} minutes"
         if t["token_budget"] and now - self._budget_seen.get(t["id"], 0) >= BUDGET_EVERY:
             self._budget_seen[t["id"]] = now
-            used = (self._used(t) or {}).get("tokens") or 0
+            used = ((self._used(t) or {}).get("tokens") or 0) + sum(x.get("tokens") or 0 for x in t["attempts"])
             if used > t["token_budget"]:
                 return f"at {used:,} of {t['token_budget']:,} tokens"
         return None
@@ -583,8 +735,8 @@ class Runner:
             return False  # results wait until the PM's chat is open and not mid-reply
         for t in sorted(d.tasks(), key=lambda t: t["id"]):
             if t["manager"] == "pm" and not t["reported"] and (
-                    t["status"] == "needs_you" or t["status"] in ("done", "failed") and t["collected"]):
-                self.send_text(PM_SESSION, report_text(t, d.agent(t["agent"])))
+                    t["status"] == "needs_you" or t["status"] in ("done", "failed") and routing.settled(t) and not t["review_of"]):
+                self.send_text(PM_SESSION, report_text(t, d.agent(t["agent"]), d))
                 d.set_task(t["id"], reported=time.time())
                 return True  # one per tick, so the PM reads them in order
         return False
@@ -592,21 +744,26 @@ class Runner:
 
 ROUTING = """## Choosing who does the work
 
-A handoff has a cost: the worker starts from nothing and you check its result. Size the request before calling workers().
+A handoff has a cost: the worker starts from nothing and you check its result. Size the request before delegating.
 
 1. Do it yourself: questions, lookups, planning, and edits to a file or two you can finish in a few steps.
-2. Small and exactly specified, in one project: a local worker, or a free one if nothing in it is private.
-3. Real work with a clear goal (features, bug fixes, scripts, homelab jobs), even when long or across many files: the engineer.
-4. Well-specified coding when claude_7d_pct is 70 or more: the worker on the ChatGPT plan, even if that needs the owner's approval.
-5. The principal engineer, only when the design itself is unclear, a mistake would be hard to undo (data loss, lockout, security), or the engineer failed. Size alone is not a reason.
+2. difficulty "easy": small and exactly specified, in one project. Local and free models can do it.
+3. "normal": real work with a clear goal (features, bug fixes, scripts, homelab jobs), even when long or across many files.
+4. "hard": only when the design itself is unclear, a mistake would be hard to undo (data loss, lockout, security), or a normal worker failed. Say which in risk. Only this gets Opus. Size alone is not a reason.
 
+- Leave worker out and Sidus takes the cheapest one that fits, counting how full the Claude and ChatGPT limits are. Name a role for a specialist (reviewer, tester), or a worker when you have a reason. Always say why.
+- Set private to false only if nothing in the goal or the project is private. Without it, free models are left out.
+- Set homelab to true only for jobs that need `ssh cc`.
+- Set review to true when a mistake would matter: security, data, money, or changes across several files. A reviewer and a tester check the branch first, and you get one report with their verdicts. It costs two more tasks, so leave it off for small changes.
+- If a worker's platform is down or at its limit, Sidus gives the task to the next worker in line and the report says so. Don't hand the same task out again. If one is held, it starts when the limit resets.
+- If a reviewer wants changes, hand out a fix with after set to the reviewed task.
 - kind "code" is for changing files in a git repository: the worker gets its own branch. Everything else is "read", including homelab jobs, which only workers with homelab true can do.
 - A worker sees only its own copy of the project, without anything git ignores and without other projects. Put what it needs from elsewhere in the goal.
 - criteria say when it's done. Make each one something the worker can check.
 - After checking a code task, call propose_merge. The owner merges; never merge a sidus/ branch yourself.
 - If only part of a job is hard, give that part to the stronger worker and the rest to a cheaper one. Keep closely linked work in one task; every extra worker has to learn the project again.
-- If a worker fails, fix the goal and retry once if the goal was the problem. Otherwise move up one level.
-- Never give local or free workers homelab access, credentials or personal data.
+- If a worker fails, fix the goal and retry once if the goal was the problem. Otherwise use the next difficulty.
+- Never put credentials or personal data in a goal.
 - Put what you already know in the goal: exact files, findings, commands, how to check. It saves the worker finding it again.
 - Check results in proportion: read the summary and run the one check that matters. Don't redo the work.
 - If the owner names a worker, use that one."""

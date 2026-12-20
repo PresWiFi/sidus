@@ -3,11 +3,15 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import sqlite3
 from pathlib import Path
 
 from .base import Adapter, Job, Launch, Started, label, processes
+
+
+RETRIES = 4   # about 15 seconds of retrying
 
 
 class OpenCode(Adapter):
@@ -27,7 +31,8 @@ class OpenCode(Adapter):
         model = ["-m", launch.model] if launch.model else []
         if launch.unattended:
             # `opencode run` exits when the model stops, so Sidus can tell the task ended; the tab keeps its output.
-            args = ["run", "--dir", launch.cwd, *model, *launch.extra_args,
+            # Its error log goes there too: it retries forever without saying so otherwise.
+            args = ["run", "--print-logs", "--log-level", "ERROR", "--dir", launch.cwd, *model, *launch.extra_args,
                     *(["--title", launch.label] if launch.label else []), *([launch.prompt] if launch.prompt else [])]
         else:
             args = [launch.cwd, *model, *launch.extra_args, *(["--prompt", launch.prompt] if launch.prompt else [])]
@@ -48,6 +53,18 @@ class OpenCode(Adapter):
                     return
             except psutil.Error:
                 continue
+
+    def trouble(self, screen: str, status: str) -> str | None:
+        """OpenCode retries a limit or a dead server forever, so several errors in a row at the end count. Other errors
+        make it exit."""
+        log = screen.strip().split("timestamp=")
+        errors = [x for x in log if "stream error" in x and "small=true" not in x]
+        last = re.search(r'error\.error="?(?:AI_\w+: )?([^"]+)', " ".join(errors[-1].split())) if errors else None
+        if status == "busy":
+            stuck = len(errors) >= RETRIES and log[-1] is errors[-1] and log[-1].rstrip().endswith('"')
+        else:
+            stuck = errors and re.search(r"Error: ", log[-1])
+        return f"{self.label}: {last.group(1)[:200] if last else 'it keeps failing'}" if stuck else None
 
     # ---------- what the local and OpenRouter adapters change ----------
     def model(self, agent: dict) -> str:

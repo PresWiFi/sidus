@@ -98,7 +98,7 @@ def test_one_task_at_a_time_per_worker(env):
 
 def test_local_worker_without_server_fails_cleanly(env):
     d, r, fake, pct, notes = env
-    d.update_agent("local-coder", {"enabled": True})
+    d.update_agent("local-coder", {"enabled": True, "fallback": []})
     t = d.create_task("Edit", "e", "local-coder", str(WORKSPACE))
     r.tick()
     assert d.task(t["id"])["status"] == "failed" and "no model server" in d.task(t["id"])["result"]

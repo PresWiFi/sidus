@@ -48,7 +48,8 @@ CREATE TABLE IF NOT EXISTS agents (
     adapter TEXT NOT NULL DEFAULT 'claude',      -- the platform: a module in pm/adapters
     folders TEXT NOT NULL DEFAULT '[]',          -- folders it may be given work in; empty means any workspace
     max_tasks INTEGER NOT NULL DEFAULT 1,        -- tasks it may run at the same time
-    homelab INTEGER NOT NULL DEFAULT 0           -- gets ~/.ssh in its sandbox
+    homelab INTEGER NOT NULL DEFAULT 0,          -- may be given tasks that get ~/.ssh in the sandbox
+    fallback TEXT NOT NULL DEFAULT '[]'          -- who takes over when it can't start or go on, in order
 );
 CREATE TABLE IF NOT EXISTS tasks (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -106,8 +107,17 @@ TASK_COLUMNS = {
     "files": "TEXT NOT NULL DEFAULT '[]'",        # [{path, status, added, removed}], from git
     "collected": "REAL",                          # when Sidus gathered the result after it ended
     "merge": "TEXT", "merge_note": "TEXT",        # MERGE, and why, or what went wrong
+    "why": "TEXT",                                # why this worker
+    "difficulty": "TEXT NOT NULL DEFAULT 'normal'", "risk": "TEXT",     # see routing.py; risk: why it needs Opus
+    "private": "INTEGER",                         # 0: a free model may read it; empty: nobody said
+    "homelab": "INTEGER NOT NULL DEFAULT 0",      # it needs ~/.ssh
+    "attempts": "TEXT NOT NULL DEFAULT '[]'",     # earlier workers: [{agent, why, started, ended, tokens, cost_usd}]
+    "held": "TEXT",                               # why it isn't starting yet
+    "review": "INTEGER NOT NULL DEFAULT 0",       # have the result reviewed and tested before it is reported
+    "reviewed": "REAL",                           # when that was finished
+    "review_of": "INTEGER", "verdict": "TEXT",    # on a review: the task it checks, and approve or changes
 }
-TASK_JSON = ("after", "criteria", "tests", "files")
+TASK_JSON = ("after", "criteria", "tests", "files", "attempts")
 
 # Starter team. Local and OpenRouter workers start disabled: they need a model server or a key first.
 DEFAULT_AGENTS = [
@@ -140,7 +150,17 @@ DEFAULT_AGENTS = [
 ]
 AGENT_FIELDS = ("nick", "role", "color", "adapter", "server", "model", "tier", "strengths", "limits",
                 "auto", "auto_limit", "enabled", "sort", "folders", "max_tasks",
-                "homelab")
+                "homelab", "fallback")
+# Who takes over for the starter team. The principal engineer has nobody: hard work waits instead.
+FALLBACK = {
+    "engineer": ["refactorer", "builder"],
+    "reviewer": ["refactorer", "engineer"],
+    "refactorer": ["engineer", "builder"],
+    "local-coder": ["tester", "builder", "engineer"],
+    "local-writer": ["tester", "engineer"],
+    "tester": ["builder", "refactorer", "engineer"],
+    "builder": ["refactorer", "engineer"],
+}
 
 
 # Texts of the first starter team, replaced on upgrade unless the owner changed them.
@@ -173,9 +193,13 @@ class DB:
             if "homelab" not in {r[1] for r in self.con.execute("PRAGMA table_info(agents)")}:
                 self.con.execute("ALTER TABLE agents ADD COLUMN homelab INTEGER NOT NULL DEFAULT 0")
                 self.con.execute("UPDATE agents SET homelab=1 WHERE id IN ('principal-engineer', 'engineer')")
+            if "fallback" not in {r[1] for r in self.con.execute("PRAGMA table_info(agents)")}:
+                self.con.execute("ALTER TABLE agents ADD COLUMN fallback TEXT NOT NULL DEFAULT '[]'")
+                for agent_id, chain in FALLBACK.items():
+                    self.con.execute("UPDATE agents SET fallback=? WHERE id=?", (json.dumps(chain), agent_id))
             if not self.con.execute("SELECT 1 FROM agents LIMIT 1").fetchone():
                 for i, a in enumerate(DEFAULT_AGENTS):
-                    self._insert_agent(dict(a, sort=i))
+                    self._insert_agent(dict(a, sort=i, fallback=FALLBACK.get(a["id"], [])))
             elif not self.con.execute("SELECT 1 FROM meta WHERE key='team_v2'").fetchone():
                 self._upgrade_team()
             self.con.execute("INSERT OR IGNORE INTO meta (key, value) VALUES ('team_v2', 'true')")
@@ -282,7 +306,9 @@ class DB:
 
     def create_task(self, title: str, brief: str, agent: str, cwd: str, after: list[int] | None = None, *,
                     kind: str = "read", criteria: list[str] | None = None, minutes: float | None = None,
-                    token_budget: int | None = None, manager: str = "pm") -> dict:
+                    token_budget: int | None = None, manager: str = "pm", why: str = "", difficulty: str = "normal",
+                    risk: str = "", private: bool | None = None, homelab: bool = False, review: bool = False,
+                    review_of: int | None = None) -> dict:
         title, brief = (title or "").strip(), (brief or "").strip()
         if not title or not brief:
             raise ValueError("A task needs a title and a goal.")
@@ -305,17 +331,27 @@ class DB:
             raise ValueError("The time budget is 1 to 1440 minutes.")
         if token_budget is not None and int(token_budget) < 1000:
             raise ValueError("The token budget is at least 1000.")
-        tid = self.x("INSERT INTO tasks (title, brief, agent, cwd, status, after, created, kind, criteria, minutes, "
-                     "token_budget, manager) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
-                     (title, brief, agent, cwd, "waiting", json.dumps(after), time.time(), kind, json.dumps(criteria),
-                      minutes, token_budget, (manager or "pm")[:60]))
+        if difficulty not in ("easy", "normal", "hard"):
+            raise ValueError("difficulty is easy, normal or hard.")
+        if homelab and not a["homelab"]:
+            raise ValueError(f"{a['nick']} has no homelab access.")
+        if review and kind != "code":
+            raise ValueError("Only code tasks can be reviewed.")
+        row = dict(title=title, brief=brief, agent=agent, cwd=cwd, status="waiting", after=json.dumps(after),
+                   created=time.time(), kind=kind, criteria=json.dumps(criteria), minutes=minutes, token_budget=token_budget,
+                   manager=(manager or "pm")[:60], why=(why or "").strip()[:500] or None, difficulty=difficulty,
+                   risk=(risk or "").strip()[:500] or None, private=None if private is None else int(private),
+                   homelab=int(homelab), review=int(review), review_of=review_of)
+        tid = self.x(f"INSERT INTO tasks ({','.join(f'\"{k}\"' for k in row)}) VALUES ({','.join('?' * len(row))})",
+                     tuple(row.values()))
         self.log("task", f"#{tid} {title} handed to {a['nick']}", task=tid, agent=agent)
         return self.task(tid)
 
     def set_task(self, task_id: int, **fields) -> dict:
         bad = set(fields) - {"status", "approved", "session", "conversation", "started", "finished", "result",
                              "reported", "cost_usd", "tokens", "agent", "nudged", "token", "login_until", "repo", "base",
-                             "base_branch", "branch", "worktree", "tests", "files", "collected", "merge", "merge_note"}
+                             "base_branch", "branch", "worktree", "tests", "files", "collected", "merge", "merge_note", "why",
+                             "attempts", "held", "review", "reviewed", "verdict"}
         if bad:
             raise ValueError(f"Can't set {', '.join(sorted(bad))}")
         if "status" in fields and fields["status"] not in STATUSES:
@@ -330,6 +366,9 @@ class DB:
             cur = self.con.execute("UPDATE tasks SET status=? WHERE id=? AND status=?", (new, task_id, old))
             self.con.commit()
             return cur.rowcount == 1
+
+    def reviews(self, task_id: int) -> list[dict]:
+        return [_task(r) for r in self.q("SELECT * FROM tasks WHERE review_of=? ORDER BY id", (task_id,))]
 
     # ---------- limits ----------
     def limits(self) -> dict:
@@ -393,15 +432,17 @@ def _task(r: dict) -> dict:
 
 
 def _agent(r: dict) -> dict:
-    r["folders"] = json.loads(r.get("folders") or "[]")
+    for k in ("folders", "fallback"):
+        r[k] = json.loads(r.get(k) or "[]")
     return r
 
 
 def _stored(a: dict) -> dict:
     """An agent's fields as columns."""
     a = dict(a)
-    if "folders" in a:
-        a["folders"] = json.dumps(a["folders"])
+    for k in ("folders", "fallback"):
+        if k in a:
+            a[k] = json.dumps(a[k])
     if "adapter" in a:
         p = adapters.get(a["adapter"])
         a.update(runtime=p.cli, provider=p.provider)
@@ -439,6 +480,10 @@ def clean_agent(f: dict) -> dict:
             for f in v:
                 if not os.path.isdir(f):
                     raise ValueError(f"Folder not found: {f}")
+        elif k == "fallback":
+            v = list(dict.fromkeys(str(x) for x in v if x))[:5]
+            if not all(ID_RE.fullmatch(x) for x in v):
+                raise ValueError("A fallback is a worker's id.")
         elif k == "max_tasks":
             v = int(v)
             if not 1 <= v <= 10:
@@ -459,11 +504,15 @@ def clean_agent(f: dict) -> dict:
     return out
 
 
-def needs_approval(agent: dict, claude_pct: float | None) -> bool:
-    """Whether a task for this agent waits for the owner. 'under' checks the Claude 5-hour window (unknown usage
-    counts as over the limit)."""
+def needs_approval(agent: dict, claude_pct: float | None, plans: dict | None = None) -> bool:
+    """Whether a task for this agent waits for the owner. 'under' checks the short window of the worker's plan, or
+    its longest if it has no short one (unknown usage counts as over the limit), and asks anyway when a week is nearly
+    used up."""
     if agent["auto"] == "auto":
         return False
     if agent["auto"] == "under":
-        return claude_pct is None or claude_pct >= agent["auto_limit"]
+        from . import routing
+        short, week = (routing._pct(agent, plans, None, s) for s in (True, False))
+        pct = claude_pct if agent["adapter"] == "claude" else short if short is not None else week
+        return pct is None or pct >= agent["auto_limit"] or (week or 0) >= routing.WEEK_ASK
     return True

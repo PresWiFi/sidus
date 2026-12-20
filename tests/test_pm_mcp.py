@@ -25,6 +25,7 @@ def value(r):
 
 
 TASK = dict(title="Fix it", goal="Fix the bug.", criteria=["Tests pass"], why="fits", kind="read")
+HARD = dict(difficulty="hard", risk="unclear design")
 
 
 def test_delegate_finish_collect(tmp_path):
@@ -37,7 +38,7 @@ def test_delegate_finish_collect(tmp_path):
     pe = next(x for x in w["workers"] if x["id"] == "principal-engineer")
     assert pe["needs_approval_now"] is False and pe["homelab"] and w["claude_5h_pct"] == 20.0 and w["max_running"] == 4
     assert all(x["id"] != "local-coder" for x in w["workers"])  # disabled workers are hidden
-    tid = value(call(pm, "delegate", **TASK, worker="principal-engineer", folder=str(tmp_path), minutes=30, tokens=50000))["task"]
+    tid = value(call(pm, "delegate", **TASK, **HARD, worker="principal-engineer", folder=str(tmp_path), minutes=30, tokens=50000))["task"]
     t = d.task(tid)
     assert (t["criteria"], t["minutes"], t["token_budget"], t["kind"], t["manager"]) == (["Tests pass"], 30, 50000, "read", "pm")
     assert call(pm, "delegate", **TASK, worker="nobody", folder=str(tmp_path))["isError"]
@@ -59,19 +60,6 @@ def test_delegate_finish_collect(tmp_path):
     got = value(call(pm, "collect", id=tid))
     assert got["ended"] and got["summary"] == "Fixed and tested." and got["tests"][0]["details"] == "9 passed" and got["minutes"] == 1.0
     assert call(pm, "propose_merge", id=tid, why="x")["isError"]       # no branch
-
-
-def test_pick_by_role_and_platform(tmp_path):
-    d = pmdb.DB(tmp_path / "pm.db")
-    pm = Server("manager", d)
-    give = lambda **kw: call(pm, "delegate", **TASK, folder=str(tmp_path), **kw)  # noqa: E731
-    assert value(give(role="engineer"))["worker"] == "principal-engineer"      # both fit and cost the same: first on the team
-    assert value(give(role="engineer"))["worker"] == "engineer"                # now the less busy one
-    assert value(give(platform="codex"))["worker"] == "refactorer"
-    d.update_agent("tester", {"enabled": True})
-    d.update_agent("builder", {"enabled": True})
-    assert value(give(platform="OpenRouter"))["worker"] == "tester"            # free before paid
-    assert give(role="astronaut")["isError"] and give()["isError"]
 
 
 def test_status_shows_screen_and_limits(tmp_path):

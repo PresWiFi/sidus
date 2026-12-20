@@ -15,6 +15,8 @@ import time
 import urllib.error
 import urllib.request
 
+from . import routing
+
 PROTOCOL = "2025-06-18"
 OUTAGE = 120          # seconds to keep trying while Sidus restarts
 WAIT_MAX = 50         # longest collect(wait=...), under the tool time limits of the CLIs
@@ -49,7 +51,7 @@ MANAGER_TOOLS = [
     {"name": "delegate", "description": "Hand a task to a worker. It must stand on its own: the worker hasn't seen "
      "this chat. A code task gets its own git branch; nothing reaches the real checkout until the owner approves a "
      "merge. The branch starts from what is committed, so uncommitted changes aren't in it.",
-     "inputSchema": {"type": "object", "required": ["title", "goal", "folder", "criteria", "why"], "properties": {
+     "inputSchema": {"type": "object", "required": ["title", "goal", "folder", "criteria", "difficulty", "why"], "properties": {
          "title": {**_str, "description": "Short, e.g. 'Add a theme toggle to Settings'."},
          "goal": {**_str, "description": "What to do, files involved, constraints, what you already know."},
          "criteria": {"type": "array", "items": _str, "description": "What has to be true when it's done, each one "
@@ -57,10 +59,18 @@ MANAGER_TOOLS = [
          "folder": {**_str, "description": "Absolute path of the project folder."},
          "kind": {**_str, "enum": ["code", "read"], "description": "code (default): changes files in a git "
                   "repository. read: research, review or commands elsewhere; the folder is read-only."},
-         "worker": {**_str, "description": "Worker id from workers(). Or leave it out and give a role or platform."},
-         "role": {**_str, "description": "Preferred role, e.g. 'tester'. Sidus takes the cheapest worker that fits."},
+         "difficulty": {**_str, "enum": ["easy", "normal", "hard"], "description": "easy: small and exactly specified. "
+                        "normal: a clear goal. hard: unclear design, or a mistake would be hard to undo."},
+         "risk": {**_str, "description": "For hard: what makes it hard or risky. Opus needs this."},
+         "private": {"type": "boolean", "description": "false if a free model's provider may keep what it reads. "
+                     "Anything else keeps the task off free models."},
+         "homelab": {"type": "boolean", "description": "true if it needs this computer's SSH keys."},
+         "review": {"type": "boolean", "description": "Code tasks: have a reviewer and a tester check the result before you "
+                    "get it."},
+         "worker": {**_str, "description": "Worker id from workers(). Leave it out to get the cheapest one that fits."},
+         "role": {**_str, "description": "Preferred role, e.g. 'tester'."},
          "platform": {**_str, "description": "Preferred platform, e.g. 'codex' or 'local'."},
-         "why": {**_str, "description": "One line: why this worker, and for Opus why the engineer wouldn't do."},
+         "why": {**_str, "description": "One line for the log: why hand this off, and why this worker if you name one."},
          "after": {"type": "array", "items": _int, "description": "Task ids that must finish first. A code task "
                    "builds on the branch of the last one in the same repository; a read task sees that branch."},
          "minutes": {"type": "number", "description": "Time budget. Sidus stops the task after it."},
@@ -90,7 +100,7 @@ def view(t: dict, d) -> dict:
     """A task's result as managers see it."""
     a = d.agent(t["agent"])
     files = t["files"]
-    out = {"id": t["id"], "title": t["title"], "status": t["status"], "ended": bool(t["collected"]) or t["status"] == "needs_you",
+    out = {"id": t["id"], "title": t["title"], "status": t["status"], "ended": routing.settled(t) or t["status"] == "needs_you",
            "worker": a["nick"] if a else t["agent"], "kind": t["kind"], "folder": t["cwd"], "summary": t["result"],
            "tests": t["tests"], "tokens": t["tokens"], "cost_usd": t["cost_usd"],
            "minutes": round((t["finished"] - t["started"]) / 60, 1) if t["finished"] and t["started"] else None}
@@ -100,6 +110,17 @@ def view(t: dict, d) -> dict:
                    files_changed=len(files))
     elif t["kind"] == "code" and t["collected"]:
         out["files_changed"] = 0
+    if t["attempts"]:
+        out["earlier_workers"] = [{"worker": (d.agent(x["agent"]) or {}).get("nick", x["agent"]), "stopped_because": x["why"]}
+                                  for x in t["attempts"]]
+    if t["held"]:
+        out["held"] = t["held"]
+    if t["review"]:
+        out["review"] = [{"task": r["id"], "by": (d.agent(r["agent"]) or {}).get("nick", r["agent"]), "status": r["status"],
+                          "verdict": r["verdict"], "summary": r["result"], "tests": r["tests"]} for r in d.reviews(t["id"])] \
+            or ("no reviewer could take it" if t["reviewed"] else "starts when the task is done")
+    if t["review_of"]:
+        out["verdict"] = t["verdict"]
     if t["merge_note"]:
         out["merge_note"] = t["merge_note"]
     return out
@@ -119,7 +140,17 @@ class Server:
         return self.d.get_meta("claude_pct")
 
     def tools(self) -> list[dict]:
-        return WORKER_TOOLS if self.role == "worker" else MANAGER_TOOLS
+        if self.role != "worker":
+            return MANAGER_TOOLS
+        t = self.d.task(self.task_id or 0)
+        if not t or not t["review_of"]:
+            return WORKER_TOOLS
+        tool = json.loads(json.dumps(WORKER_TOOLS[0]))
+        tool["inputSchema"]["properties"]["verdict"] = {
+            **_str, "enum": ["approve", "changes"], "description": "approve: can be merged as it is. changes: something has to be "
+                                                                  "fixed first; say what in summary."}
+        tool["inputSchema"]["required"].append("verdict")
+        return [tool]
 
     def call(self, name: str, a: dict):
         if name not in {t["name"] for t in self.tools()}:
@@ -127,7 +158,7 @@ class Server:
         return getattr(self, "t_" + name)(**a)
 
     # ---------- worker ----------
-    def t_finish(self, summary: str, status: str = "done", tests: list | None = None):
+    def t_finish(self, summary: str, status: str = "done", tests: list | None = None, verdict: str | None = None):
         t = self.d.task(self.task_id or 0)
         if not t:
             raise ValueError("Sidus has no task for this session.")
@@ -136,6 +167,8 @@ class Server:
         new = {"done": "done", "failed": "failed", "blocked": "needs_you"}.get(status)
         if not new:
             raise ValueError("status must be done, failed or blocked")
+        if t["review_of"] and new == "done" and verdict not in ("approve", "changes"):
+            raise ValueError("verdict must be approve or changes")
         if len(summary) > 8000:
             raise ValueError(f"The summary is {len(summary):,} characters; the limit is 8,000. Shorten it and call finish again.")
         checks = []
@@ -144,6 +177,7 @@ class Server:
                 raise ValueError("Each test needs a command and passed (true or false).")
             checks.append({"command": str(x["command"])[:500], "passed": x["passed"], "details": str(x.get("details") or "")[:2000]})
         self.d.set_task(t["id"], status=new, result=summary.strip(), tests=checks, reported=None,
+                        verdict=verdict if t["review_of"] and new == "done" else None,
                         finished=time.time() if new != "needs_you" else None)
         who = self.d.agent(t["agent"])
         self.d.log("task", f"#{t['id']} {new.replace('_', ' ')} by {who['nick'] if who else t['agent']}",
@@ -165,29 +199,16 @@ class Server:
                         "model": a["model"] or "(default)", "tier": a["tier"], "good_at": a["strengths"],
                         "limits": a["limits"], "only_in": a["folders"] or "any workspace folder",
                         "runs_at_once": a["max_tasks"], "homelab": bool(a["homelab"]),
-                        "needs_approval_now": pmdb.needs_approval(a, self.claude_pct),
+                        "needs_approval_now": pmdb.needs_approval(a, self.claude_pct, self.d.get_meta("plans")),
+                        "only_for_hard_work": routing.premium(a), "falls_back_to": a["fallback"],
+                        "unavailable": (routing.unavailable(self.d, a) or (None,))[0],
                         "open_tasks": open_by.get(a["id"], [])})
         return {"workers": out, **self.d.limits(), "claude_5h_pct": self.claude_pct, **(self.d.get_meta("usage") or {})}
 
-    def _pick(self, role: str, platform: str, cwd: str) -> str:
-        """The cheapest worker for a role or platform; of equals, the one with the least to do."""
-        from . import adapters
-        cost = {"local": 0, "free": 1, "plan": 2, "paid": 3}
-        fits = []
-        for a in self.d.agents():
-            p = adapters.get(a["adapter"])
-            if (a["is_pm"] or not a["enabled"] or not adapters.base.folder_allowed(a, cwd)
-                    or role and role.lower() not in (a["id"], a["nick"].lower()) and role.lower() not in a["role"].lower()
-                    or platform and platform.lower() not in (p.id, p.label.lower())):
-                continue
-            fits.append((cost[a["tier"]], sum(t["agent"] == a["id"] for t in self.d.tasks("open")), a["sort"], a["id"]))
-        if not fits:
-            raise ValueError("No worker that is turned on fits that role, platform and folder. See workers().")
-        return min(fits)[-1]
-
     def t_delegate(self, title: str, goal: str, folder: str, criteria: list | None = None, kind: str = "code",
                    worker: str = "", role: str = "", platform: str = "", why: str = "", after: list | None = None,
-                   minutes: float | None = None, tokens: int | None = None):
+                   minutes: float | None = None, tokens: int | None = None, difficulty: str = "normal", risk: str = "",
+                   private: bool | None = None, homelab: bool = False, review: bool = False):
         cwd = os.path.realpath(os.path.expanduser(folder))
         if not os.path.isdir(cwd):
             raise ValueError(f"Folder not found: {cwd}")
@@ -196,15 +217,26 @@ class Server:
         if kind == "code":
             from .worktrees import need_repo
             need_repo(cwd)
-        if not worker and not role and not platform:
-            raise ValueError("Give a worker, a role or a platform.")
-        worker = worker or self._pick(role, platform, cwd)
+        if not why.strip():
+            raise ValueError("Say why in one line. Every handoff is logged with its reason.")
+        if difficulty not in routing.DIFFICULTY:
+            raise ValueError("difficulty is easy, normal or hard.")
+        if difficulty == "hard" and not risk.strip():
+            raise ValueError("Hard work needs risk: what is unclear, or what would be hard to undo.")
+        spec = {"cwd": cwd, "difficulty": difficulty, "private": private, "homelab": homelab}
+        if worker:
+            a = self.d.agent(worker)
+            if a and (no := routing.unfit(a, spec)):
+                raise ValueError(f"{a['nick']} {no}.")
+        else:
+            a, how = routing.pick(self.d, spec, role, platform)
+            worker, why = a["id"], f"{why.strip()[:300]} ({a['nick']}: {how})"
         t = self.d.create_task(title, goal, worker, cwd, after or [], kind=kind, criteria=criteria, minutes=minutes,
-                               token_budget=tokens, manager=self.manager)
-        if why.strip():
-            self.d.log("routing", f"#{t['id']}: {why.strip()[:300]}", task=t["id"], agent=worker)
+                               token_budget=tokens, manager=self.manager, why=why, difficulty=difficulty, risk=risk,
+                               private=private, homelab=homelab, review=review)
+        self.d.log("routing", f"#{t['id']}: {t['why']}" + (f" Hard: {t['risk']}" if t["risk"] else ""), task=t["id"], agent=worker)
         paused = " Sidus is paused, so it waits until the owner resumes." if self.d.limits()["paused"] else ""
-        return {"task": t["id"], "worker": worker,
+        return {"task": t["id"], "worker": worker, "why": t["why"],
                 "status": "handed off; Sidus starts it (or asks the owner) within a few seconds." + paused}
 
     def _task(self, id) -> dict:
@@ -219,7 +251,8 @@ class Server:
             ended = [t for t in self.d.tasks(limit=60) if t["status"] in ("done", "failed", "cancelled")][:10]
             return {"open": [short(t) for t in self.d.tasks("open")], "ended": [short(t) for t in ended], **self.d.limits()}
         t = self._task(id)
-        out = {**view(t, self.d), "goal": t["brief"], "criteria": t["criteria"], "after": t["after"]}
+        out = {**view(t, self.d), "goal": t["brief"], "criteria": t["criteria"], "after": t["after"],
+               "why": t["why"], "difficulty": t["difficulty"]}
         if t["status"] in ("running", "needs_you") and (tail := self.output(t)):
             out["screen"] = tail
         return out
@@ -248,6 +281,8 @@ class Server:
         t = self._task(id)
         if not t["branch"] or not t["collected"] or t["merge"] in ("merged", "discarded"):
             raise ValueError(f"Task #{t['id']} has no finished branch to merge.")
+        if not routing.settled(t):
+            raise ValueError(f"The review of task #{t['id']} isn't finished.")
         self.d.set_task(t["id"], merge="proposed", merge_note=why.strip()[:1000])
         self.d.log("approval", f"#{t['id']} {t['title']}: merge proposed", task=t["id"], agent=t["agent"])
         self.notify("A merge needs your OK", f"#{t['id']} {t['title']}")
