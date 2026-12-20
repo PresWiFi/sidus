@@ -111,13 +111,14 @@ TASK_COLUMNS = {
     "difficulty": "TEXT NOT NULL DEFAULT 'normal'", "risk": "TEXT",     # see routing.py; risk: why it needs Opus
     "private": "INTEGER",                         # 0: a free model may read it; empty: nobody said
     "homelab": "INTEGER NOT NULL DEFAULT 0",      # it needs ~/.ssh
-    "attempts": "TEXT NOT NULL DEFAULT '[]'",     # earlier workers: [{agent, why, started, ended, tokens, cost_usd}]
+    "attempts": "TEXT NOT NULL DEFAULT '[]'",     # earlier workers: [{agent, why, ran_as, started, ended, tokens, cost_usd}]
+    "ran_as": "TEXT NOT NULL DEFAULT '{}'",       # {adapter, model, tier} when it started; the worker may change later
     "held": "TEXT",                               # why it isn't starting yet
     "review": "INTEGER NOT NULL DEFAULT 0",       # have the result reviewed and tested before it is reported
     "reviewed": "REAL",                           # when that was finished
     "review_of": "INTEGER", "verdict": "TEXT",    # on a review: the task it checks, and approve or changes
 }
-TASK_JSON = ("after", "criteria", "tests", "files", "attempts")
+TASK_JSON = ("after", "criteria", "tests", "files", "attempts", "ran_as")
 
 # Starter team. Local and OpenRouter workers start disabled: they need a model server or a key first.
 DEFAULT_AGENTS = [
@@ -294,6 +295,15 @@ class DB:
         r = self.q("SELECT * FROM tasks WHERE id=?", (task_id,))
         return _task(r[0]) if r else None
 
+    def tree(self, before: int | None = None, limit: int = 100) -> tuple[list[dict], bool]:
+        """The newest tasks with all their reviews, and whether there are older ones."""
+        rows = self.q("SELECT * FROM tasks WHERE review_of IS NULL AND id<? ORDER BY id DESC LIMIT ?",
+                      (before or 1 << 60, limit + 1))
+        more, rows = len(rows) > limit, rows[:limit]
+        ids = [r["id"] for r in rows]
+        rows += self.q(f"SELECT * FROM tasks WHERE review_of IN ({','.join('?' * len(ids))})", ids) if ids else []
+        return [_task(r) for r in rows], more
+
     def tasks(self, status: str | None = None, limit: int = 200) -> list[dict]:
         if status == "open":
             rows = self.q(f"SELECT * FROM tasks WHERE status IN ({','.join('?' * len(OPEN))}) ORDER BY id DESC LIMIT ?",
@@ -351,7 +361,7 @@ class DB:
         bad = set(fields) - {"status", "approved", "session", "conversation", "started", "finished", "result",
                              "reported", "cost_usd", "tokens", "agent", "nudged", "token", "login_until", "repo", "base",
                              "base_branch", "branch", "worktree", "tests", "files", "collected", "merge", "merge_note", "why",
-                             "attempts", "held", "review", "reviewed", "verdict"}
+                             "attempts", "ran_as", "held", "review", "reviewed", "verdict"}
         if bad:
             raise ValueError(f"Can't set {', '.join(sorted(bad))}")
         if "status" in fields and fields["status"] not in STATUSES:

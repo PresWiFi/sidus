@@ -2165,7 +2165,7 @@ function viewerView(params) {
 // Pages kept in their own file (agents.js) add hash routes through window.sidus.
 const pageRoutes = [];
 window.sidus = {
-  api, esc, toast, fmt, state, topbar, setMain, toggleSide, loadSessions, loadOverview, copyWithToast,
+  api, esc, toast, fmt, level, state, topbar, setMain, toggleSide, loadSessions, loadOverview, copyWithToast,
   localPath, viewHref, fileLinks, uploadFile, openNewSession, liveStatus, sessionHref, STATUS_TEXT, renderSideNav: () => renderSideNav(),
   registerRoute(pattern, view) { pageRoutes.push({ pattern, view }); },
 };
@@ -2178,6 +2178,7 @@ function renderSideNav() {
   $("#new-session").textContent = `Message ${pm?.agent?.nick || "project manager"}`;
   const links = [{ href: "#/dashboard", label: "Dashboard" }, { href: "#/pm", label: pm?.agent?.nick || "Project manager" },
     { href: "#/tasks", label: "Tasks", badge: pm?.needs_ok || 0, badgeTip: pm?.needs_ok ? `${pm.needs_ok} waiting for your OK` : "" },
+    { href: "#/activity", label: "Activity" }, { href: "#/costs", label: "Costs" },
     { href: "#/team", label: "Team" },
     { href: "#/agents", label: "Agents", badge: alert, badgeTip: a ? agentsBadgeTip(a) : "" },
     { href: "#/scheduled", label: "Scheduled tasks" }, { href: "#/phone", label: "Phone" }];

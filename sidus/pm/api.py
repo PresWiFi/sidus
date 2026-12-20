@@ -21,7 +21,7 @@ from .. import asks, tmux
 from . import adapters
 from . import db as pmdb
 from . import runner as pmrunner
-from . import routing, sandbox, souls, worktrees
+from . import costs, routing, sandbox, souls, worktrees
 from .mcp import Server
 
 router = APIRouter(prefix="/api/pm")
@@ -436,6 +436,35 @@ async def mcp(request: Request):
 @router.get("/activity")
 async def activity(limit: int = 100, before: int = 0):
     return {"events": await _run(db().events, max(1, min(limit, 500)), before or None)}
+
+
+@router.get("/tree")
+async def tree(before: int = 0):
+    """Tasks for the Activity page: who gave them out, who did them, and their reviews."""
+    def read() -> dict:
+        tasks, more = db().tree(before or None)
+        for t in tasks:
+            if t["started"] and not t["finished"] and t["tokens"] is None:
+                t.update(runner().used(t) or {})
+        return {"tasks": [{k: v for k, v in _shown(t).items() if k not in ("brief", "criteria", "files", "tests", "result")}
+                          | {"result": (t["result"] or "")[:400]} for t in tasks],
+                "more": more, "pm": db().pm(), "agents": {a["id"]: a for a in db().agents()},
+                "platforms": {p.id: p.label for p in adapters.adapters().values()}}
+    return await _run(read)
+
+
+def _chat_tokens(claude_id: str) -> int | None:
+    from ..sessions import index
+    return (adapters.base.log_usage(index.get(claude_id)) or {}).get("tokens")
+
+
+@router.get("/costs")
+async def get_costs(days: int = 30):
+    since = time.time() - days * 86400 if days > 0 else 0
+    def read() -> dict:
+        return {**costs.summary(db(), since, _chat_tokens, runner().used), "plans": plans(),
+                "agents": {a["id"]: {k: a[k] for k in ("nick", "role", "color")} for a in db().agents()}}
+    return await _run(read)
 
 
 # ---------- the PM's own tab ----------

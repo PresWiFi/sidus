@@ -16,6 +16,9 @@
 
   const platforms = (list, cur) => list.map((p) => `<option value="${esc(p.id)}"${p.id === cur ? " selected" : ""}>${esc(p.label)}${p.stub ? " (not available yet)" : ""}</option>`).join("");
 
+  const span = (s) => (s < 60 ? `${Math.max(1, Math.round(s))} s` : s < 3600 ? `${Math.round(s / 60)} min` : `${Math.floor(s / 3600)} h ${Math.round((s % 3600) / 60)} min`);
+  window.sidus.team = { avatar, chip, when, span };   // for activity.js and costs.js
+
   /* ---------------- sidebar badge ---------------- */
   async function pollState() {
     if (document.hidden) return;
@@ -190,11 +193,12 @@
     return { dispose() { disposed = true; } };
   }
 
-  /* ---------------- #/tasks ---------------- */
-  function tasksView() {
+  /* ---------------- #/tasks, #/tasks/<id> to point at one ---------------- */
+  function tasksView(wanted) {
     setMain(`${topbar("Tasks")}<div class="scroll"><div class="page tm-page" id="tm"><p class="muted">Loading…</p></div></div>`);
     let disposed = false;
     const openResult = new Set(), openDiff = new Set(), openGoal = new Set(), diffs = new Map();
+    let found = false;
     const hasBranch = (t) => t.branch && t.collected && !["merged", "discarded"].includes(t.merge);
     const pmNick = () => state.pm?.agent?.nick || "The project manager";
     const facts = (t) => {
@@ -221,6 +225,9 @@
       let tasks, agents;
       try { [tasks, agents] = await Promise.all([api("/api/pm/tasks?limit=100"), api("/api/pm/agents")]); }
       catch (e) { if (!disposed) document.getElementById("tm").innerHTML = `<p>${esc(e.message)}</p>`; return; }
+      if (wanted && !tasks.tasks.some((t) => t.id === wanted)) {
+        try { tasks.tasks.push(await api(`/api/pm/tasks/${wanted}`)); } catch { /* no such task */ }
+      }
       if (disposed) return;
       const by = Object.fromEntries(agents.agents.map((a) => [a.id, a]));
       const others = agents.agents.filter((a) => !a.is_pm && a.enabled);
@@ -263,6 +270,8 @@
           : `<button class="btn small danger" data-act="stop-all">Stop everything</button>`}
           <label>Tasks at the same time <input type="number" id="tm-max" min="1" max="20" value="${tasks.max_running}"></label></section>
         ${html || `<section class="ag-card"><p>No tasks yet. Ask the project manager for something and it hands the work out from here.</p></section>`}`;
+      const hit = wanted && document.querySelector(`[data-task="${wanted}"]`);
+      if (hit) { hit.classList.add("hit"); if (!found) { found = true; hit.scrollIntoView({ block: "center" }); } }
     }
     const root = () => document.getElementById("tm");
     const onClick = async (e) => {
@@ -327,4 +336,5 @@
   window.sidus.registerRoute(/^#\/team\/?$/, () => teamView());
   window.sidus.registerRoute(/^#\/team\/([a-z0-9-]+)$/, (m) => agentView(m[1]));
   window.sidus.registerRoute(/^#\/tasks\/?$/, () => tasksView());
+  window.sidus.registerRoute(/^#\/tasks\/(\d+)$/, (m) => tasksView(Number(m[1])));
 })();

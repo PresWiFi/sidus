@@ -217,6 +217,7 @@ class Runner:
         self.kill, self.pm_cwd, self.activity, self.title, self.rotate_at = kill, pm_cwd, activity, title, rotate_at
         self.usage, self.plans, self.timeout = usage, plans, timeout
         self.lock = threading.RLock()      # a tick, or a merge or stop from the web page: one at a time
+        self._no_usage: set[int] = set()   # ended long ago and nothing in the logs
         self._budget_seen: dict[int, float] = {}
         self.claude_pct, self.notify = claude_pct, notify or (lambda title, body: None)
         self.new_session, self.list_sessions, self.send_text, self.capture = new_session, list_sessions, send_text, capture
@@ -445,6 +446,7 @@ class Runner:
             return False
         attempt = {"agent": t["agent"], "why": why}
         if t["started"]:
+            attempt["ran_as"] = t["ran_as"]
             used = self._used(t) or {}
             attempt.update(started=t["started"], ended=now, tokens=used.get("tokens"), cost_usd=used.get("cost_usd"))
             if any(s["name"] == t["session"] for s in self.list_sessions()):
@@ -452,7 +454,7 @@ class Runner:
         if not d.move_task(t["id"], old, "queued"):
             return True   # it finished or was cancelled at the last moment
         t = d.set_task(t["id"], agent=a["id"], attempts=[*t["attempts"], attempt], approved=None, held=None, token=None,
-                       session=None, conversation=None, started=None, nudged=None, login_until=None, result=None)
+                       session=None, conversation=None, started=None, nudged=None, login_until=None, result=None, ran_as={})
         before = d.agent(attempt["agent"])
         d.log("routing", f"#{t['id']} moved from {before['nick'] if before else attempt['agent']} to {a['nick']}: {why}",
               task=t["id"], agent=a["id"])
@@ -618,7 +620,8 @@ class Runner:
                 d.set_task(t["id"], status="failed", finished=now, result=f"Couldn't start: {e}")
                 d.log("task", f"#{t['id']} couldn't start: {e}", task=t["id"], agent=t["agent"])
                 continue
-            d.set_task(t["id"], started=now, session=started["name"], conversation=started.get("claude_id"))
+            d.set_task(t["id"], started=now, session=started["name"], conversation=started.get("claude_id"),
+                       ran_as={k: a[k] for k in ("adapter", "model", "tier")})
             if not d.move_task(t["id"], "queued", "running"):
                 continue   # cancelled while its tab was opening; the next tick closes the tab
             d.log("task", f"#{t['id']} {t['title']} started: {a['nick']}", task=t["id"], agent=a["id"])
@@ -677,6 +680,9 @@ class Runner:
                 return f"at {used:,} of {t['token_budget']:,} tokens"
         return None
 
+    def used(self, t: dict) -> dict | None:
+        return self._used(t)
+
     def _used(self, t: dict) -> dict | None:
         a = self.d.agent(t["agent"])
         if not a:
@@ -721,12 +727,14 @@ class Runner:
 
     def _record_usage(self, now: float) -> None:
         d = self.d
-        for t in d.tasks(limit=50):
-            if t["tokens"] is not None or not t["started"] or not t["finished"] \
-                    or not USAGE_AFTER <= now - t["finished"] <= USAGE_UNTIL:
+        for t in d.tasks(limit=1000):
+            if t["tokens"] is not None or not t["started"] or not t["finished"] or t["id"] in self._no_usage \
+                    or now - t["finished"] < USAGE_AFTER:
                 continue
             if used := self._used(t):
                 d.set_task(t["id"], **used)
+            elif now - t["finished"] > USAGE_UNTIL:
+                self._no_usage.add(t["id"])
 
     def _report(self, live: dict) -> bool:
         d = self.d

@@ -240,3 +240,40 @@
 .tm-diff .h { color: var(--text-2); }
 .tm-down { color: var(--critical-ink); }
 .tm-task-actions .check { font-size: 13px; }
+
+/* ---------- Activity and Costs (activity.js, costs.js) ---------- */
+.av-tree, .av-tree ul, .av-log { list-style: none; margin: 0; padding: 0; }
+.av-tree ul { margin-left: 12px; padding-left: 18px; border-left: 2px solid var(--border); }
+.av-row { display: flex; align-items: flex-start; gap: 10px; padding: 7px 0; }
+.av-main { flex: 1; min-width: 0; display: grid; gap: 1px; }
+.av-title { overflow-wrap: anywhere; }
+.av-title a { color: var(--text); }
+.av-sub, .av-out { font-size: 13px; }
+.av-out { overflow: hidden; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow-wrap: anywhere; }
+.av-log { display: grid; gap: 6px; font-size: 13px; }
+.av-log li { display: grid; grid-template-columns: 120px 70px 1fr; gap: 8px; }
+.av-log li > :last-child { overflow-wrap: anywhere; }
+.av-kind { font-weight: 600; }
+.av-more { margin-top: 8px; justify-self: start; }
+.cv-two { display: grid; grid-template-columns: repeat(auto-fit, minmax(270px, 1fr)); gap: 14px; }
+.cv-big { margin: 0 0 12px; font-size: 26px; font-weight: 650; font-variant-numeric: tabular-nums; }
+.cv-big span { font-size: 13px; font-weight: 400; color: var(--text-2); }
+.cv-line { margin: 0 0 6px; font-size: 13.5px; }
+.cv-days { display: flex; gap: 6px; }
+.cv-wrap { overflow-x: auto; }
+table.cv-table { font-size: 13.5px; }
+table.cv-table th { font-weight: 500; color: var(--text-2); font-size: 12.5px; }
+table.cv-table td { padding: 7px 6px; vertical-align: top; white-space: nowrap; }
+table.cv-table td:first-child { white-space: normal; min-width: 150px; overflow-wrap: anywhere; }
+.cv-who { display: flex; align-items: center; gap: 8px; color: var(--text); text-decoration: none; }
+.cv-who > span:last-child { display: grid; line-height: 1.3; }
+.cv-who .muted, .cv-sub { font-size: 12.5px; }
+.cv-task { color: var(--text); }
+.cv-sub { display: block; }
+.tm-task.hit { outline: 2px solid var(--accent); outline-offset: 6px; border-radius: 4px; }
+@media (max-width: 560px) {
+  .av-tree ul { margin-left: 6px; padding-left: 10px; }
+  .av-log li { grid-template-columns: 1fr; gap: 0; }
+  .cv-time { display: none; }
+  table.cv-table td:first-child { min-width: 110px; }
+}
