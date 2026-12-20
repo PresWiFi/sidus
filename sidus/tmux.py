@@ -13,11 +13,13 @@ import re
 import shlex
 import shutil
 import subprocess
+import threading
 import uuid
 from pathlib import Path
 
 import psutil
 
+from . import asks
 from .config import settings
 from .codex_sessions import codex_index
 from .sessions import live_claude_processes
@@ -96,6 +98,7 @@ def list_sessions(with_live: bool = True) -> list[dict]:
     panes = run("list-panes", "-a", "-F", SEP.join(["#{session_name}", "#{pane_pid}", "#{pane_current_command}",
                                                     "#{pane_current_path}"]), check=False)
     live = live_claude_processes()
+    open_asks = asks.pending()
     for line in panes.splitlines():
         parts = line.split(SEP)
         if len(parts) < 4 or parts[0] not in sessions:
@@ -118,6 +121,10 @@ def list_sessions(with_live: bool = True) -> list[dict]:
             if info.get("sessionId") and info["sessionId"] != s["claude_id"]:
                 s["claude_id"] = info["sessionId"]
                 run("set-option", "-t", f"={s['name']}:", "@sidus_claude", s["claude_id"], check=False)
+            s["screen_status"] = info.get("status")
+            if any(a["kind"] == "question" for a in open_asks.get(s["claude_id"], [])):
+                s["asking"] = True
+                s["claude"]["status"] = "waiting"   # Claude Code says busy while the question's hook waits
     _remember_open(list(sessions.values()))
     return list(sessions.values())
 
@@ -227,10 +234,28 @@ def dismiss_restore() -> None:
     kv_set("restore_candidates", [])
 
 
-def claude_command(extra: list[str]) -> str:
+LONG_PROMPT = 4000   # characters; tmux refuses commands over about 16 KB
+
+
+def _prompt_word(prompt: str) -> str:
+    """The opening message as one shell word. A long one goes through a file the shell reads and deletes."""
+    if len(prompt) <= LONG_PROMPT:
+        return shlex.quote(prompt)
+    folder = settings.data_dir / "prompts"
+    folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+    path = folder / f"{uuid.uuid4().hex}.txt"
+    path.write_text(prompt, encoding="utf-8")
+    path.chmod(0o600)
+    p = shlex.quote(str(path))
+    return f'"$(cat {p}; rm -f {p})"'
+
+
+def claude_command(extra: list[str], prompt: str = "") -> str:
     """Shell command that runs Claude and then leaves a shell behind, so the session stays usable."""
-    args = shlex.split(settings.claude_base_args) + shlex.split(settings.claude_args) + extra
+    args = asks.with_hooks(shlex.split(settings.claude_base_args) + shlex.split(settings.claude_args) + extra)
     claude = " ".join([shlex.quote(settings.claude_cmd)] + [shlex.quote(a) for a in args])
+    if prompt:
+        claude += f" -- {_prompt_word(prompt)}"  # "--" so options that take several values can't swallow the prompt
     note = "Claude exited. This is a shell in the same folder. Type exit to close the session."
     return f"{claude}; printf '\\n\\033[2m%s\\033[0m\\n' {shlex.quote(note)}; exec \"${{SHELL:-/bin/bash}}\" -l"
 
@@ -262,11 +287,21 @@ def codex_command(args: list[str]) -> str:
     return f"{cmd}; printf '\\n\\033[2m%s\\033[0m\\n' {shlex.quote(note)}; exec \"${{SHELL:-/bin/bash}}\" -l"
 
 
-def new_session(cwd: str, *, label: str = "", resume: str | None = None, fork: bool = False,
-                model: str = "", permission_mode: str = "", shell_only: bool = False, prompt: str = "",
-                agent: str = "claude", codex_mode: str = "ask", ollama: dict | None = None,
-                name: str | None = None, task: str | None = None, unattended: bool = False,
-                extra_args: list[str] | None = None, extra_env: dict | None = None) -> dict:
+_new_lock = threading.Lock()
+
+
+def new_session(cwd: str, **kw) -> dict:
+    """Start an agent or a shell in a new tab (see _new_session). One at a time: two started together in the same
+    folder would pick the same free name."""
+    with _new_lock:
+        return _new_session(cwd, **kw)
+
+
+def _new_session(cwd: str, *, label: str = "", resume: str | None = None, fork: bool = False,
+                 model: str = "", permission_mode: str = "", shell_only: bool = False, prompt: str = "",
+                 agent: str = "claude", codex_mode: str = "ask", ollama: dict | None = None,
+                 name: str | None = None, task: str | None = None, unattended: bool = False,
+                 extra_args: list[str] | None = None, extra_env: dict | None = None) -> dict:
     """Start Claude, Codex, or a plain shell in a new tmux session. `prompt` is sent as the opening message.
     `ollama` is {"server": id, "url": base url, "model": name, "kind": "ollama" | "llamacpp", "api_key": ""}
     to run the agent on a local model server's model.
@@ -366,9 +401,7 @@ def new_session(cwd: str, *, label: str = "", resume: str | None = None, fork: b
         if unattended and permission_mode == "bypassPermissions":
             # Otherwise Claude Code stops at a confirmation screen nobody is there to answer.
             extra += ["--settings", '{"skipDangerousModePermissionPrompt":true}']
-        if prompt:
-            extra += ["--", prompt]  # "--" so options that take several values can't swallow the prompt
-        command = claude_command(extra)
+        command = claude_command(extra, prompt)
 
     env.update(extra_env or {})
     env_args = [a for k, v in env.items() for a in ("-e", f"{k}={v}")]
@@ -410,9 +443,33 @@ def send_text(name: str, text: str, enter: bool = True) -> None:
         run("send-keys", "-t", f"={name}:", "Enter")
 
 
+PASTE_LINES, PASTE_CHARS = 3, 400   # Claude Code takes a paste up to about this size as typed text
+BURST = 150                         # characters per keystroke burst; a big burst counts as a paste too
+
+
+def send_message(name: str, text: str) -> None:
+    """Send a message as the person's own words. Claude Code marks longer pastes as pasted material, which it
+    doesn't treat as instructions, so those are typed instead, with Ctrl+J for line breaks."""
+    agent = run("display-message", "-p", "-t", f"={name}:", _opt("agent"), check=False).strip()
+    if agent != "claude" or (text.count("\n") < PASTE_LINES and len(text) <= PASTE_CHARS):
+        return send_text(name, text)
+    target = f"={name}:"
+    for i, line in enumerate(text.replace("\r\n", "\n").replace("\t", "    ").split("\n")):
+        if i:
+            run("send-keys", "-t", target, "C-j")
+        for n in range(0, len(line), BURST):
+            part = line[n:n + BURST]
+            if part.endswith(";"):
+                part = part[:-1] + "\\;"   # tmux takes a bare ; at the end of an argument as its own separator
+            run("send-keys", "-t", target, "-l", "--", part)
+    if text.split()[-1].startswith("@"):
+        run("send-keys", "-t", target, "Space")   # closes the file suggestions, which would take the Enter
+    run("send-keys", "-t", target, "Enter")
+
+
 def send_key(name: str, key: str) -> None:
     allowed = {"Escape", "Tab", "BTab", "Up", "Down", "Left", "Right", "Enter", "C-c", "C-d", "C-l", "C-o",
-               "C-r", "C-t", "C-b", "PageUp", "PageDown", "Space", "y", "n", "1", "2", "3"}
+               "C-r", "C-t", "C-b", "PageUp", "PageDown", "Space", "y", "n", *"123456789"}
     if key not in allowed:
         raise TmuxError(f"Key not allowed: {key}")
     run("send-keys", "-t", f"={name}:", key)

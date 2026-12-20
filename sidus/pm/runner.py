@@ -155,7 +155,7 @@ def report_text(t: dict, a: dict | None) -> str:
 
 class Runner:
     def __init__(self, d: pmdb.DB, base: Path, data_dir: Path, *, claude_pct=lambda: None, notify=None,
-                 new_session=tmux.new_session, list_sessions=tmux.list_sessions, send_text=tmux.send_text,
+                 new_session=tmux.new_session, list_sessions=tmux.list_sessions, send_text=tmux.send_message,
                  capture=tmux.capture, kill=tmux.kill, pm_cwd: str | None = None,
                  activity=lambda claude_id: None, title=lambda claude_id: None, rotate_at=rotate_hour):
         self.d, self.base, self.data_dir = d, base, data_dir

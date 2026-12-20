@@ -82,9 +82,9 @@ def test_chat_marks_handoffs_and_reports(client, tmp_path, monkeypatch):
 
 
 def test_uploads_folder(client):
-    r = client.post("/api/pm/uploads").json()
+    r = client.post("/api/chat/uploads").json()
     from pathlib import Path
-    assert Path(r["dir"]).is_dir() and "/.sidus/uploads/" in r["dir"] and r["dir"].startswith(r["cwd"])
+    assert Path(r["dir"]).is_dir() and "/.sidus/uploads/" in r["dir"]
     up = client.post("/api/files/upload", params={"dir": r["dir"], "name": "shot.png"}, content=b"\x89PNG")
     assert up.status_code == 200 and up.json()["path"].endswith("shot.png")
 

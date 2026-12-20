@@ -147,7 +147,7 @@ def test_reply_types_into_waiting_session(n, monkeypatch):
     sent = []
     monkeypatch.setattr(service.tmux, "list_sessions", lambda: [
         {"name": "work", "claude_id": "abc", "claude": {"status": "idle"}}])
-    monkeypatch.setattr(service.tmux, "send_text", lambda name, text, enter: sent.append((name, text, enter)))
+    monkeypatch.setattr(service.tmux, "send_message", lambda name, text: sent.append((name, text, True)))
     key = n.pair()
     i = n.add("work is waiting", target={"kind": "tmux", "name": "work", "sid": "abc"}, target_key="tmux:work",
               level="needs")
@@ -170,7 +170,7 @@ def test_reply_types_into_waiting_session(n, monkeypatch):
 def test_reply_not_typed_when_session_moved_on(n, monkeypatch, live, error):
     from sidus.notify import service
     monkeypatch.setattr(service.tmux, "list_sessions", lambda: live)
-    monkeypatch.setattr(service.tmux, "send_text", lambda *a: pytest.fail("typed into the wrong state"))
+    monkeypatch.setattr(service.tmux, "send_message", lambda *a: pytest.fail("typed into the wrong state"))
     i = n.add("w", target={"kind": "tmux", "name": "work", "sid": "abc"}, target_key="tmux:work")
     assert error in n.answer(i, "yes")
     note = n.q(ndb.get, i)

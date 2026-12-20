@@ -18,6 +18,7 @@ from .config import settings
 from .usage import parse_time
 
 SEARCH_TEXT_LIMIT = 20_000
+PASTED_RE = re.compile(r'\n*</?pasted_content id="[^"]*">\n?')
 COMMAND_RE = re.compile(r"<command-name>(.*?)</command-name>", re.S)
 
 
@@ -44,7 +45,7 @@ def _user_text(content) -> str | None:
         return m.group(1).strip() if m else None
     if text.startswith("<") and not text.startswith("<pasted"):
         return None  # system reminders, local command output, task notifications
-    return text
+    return PASTED_RE.sub("\n", text).strip() or None   # Claude Code's marks around pasted text
 
 
 @dataclass
@@ -301,59 +302,117 @@ def _result_text(content) -> str:
     return ""
 
 
-def transcript(sess: Session, limit: int = 400) -> list[dict]:
-    """Conversation as a list of display items: user prompts, assistant text, and tool calls with results."""
-    items: list[dict] = []
-    tools: dict[str, dict] = {}
-    seen_text: set[tuple] = set()
-    try:
-        fh = sess.path.open(encoding="utf-8", errors="replace")
-    except OSError:
-        return items
-    with fh:
-        for line in fh:
-            if '"type":"user"' not in line and '"type":"assistant"' not in line and '"type": "user"' not in line \
-                    and '"type": "assistant"' not in line:
+def _queued_text(a: dict) -> str | None:
+    """A message typed while Claude was working, which it reads mid-turn."""
+    if a.get("type") != "queued_command" or a.get("commandMode") not in (None, "prompt"):
+        return None
+    if (a.get("origin") or {}).get("kind") not in (None, "human"):
+        return None
+    return _user_text(a.get("prompt"))
+
+
+class _Transcript:
+    """Display items of one log. Remembers how far it has read, so following a long chat only parses what's new."""
+
+    def __init__(self) -> None:
+        self.file = _File()
+        self.lock = threading.Lock()
+        self.items: list[dict] = []
+        self.tools: dict[str, dict] = {}
+        self.seen: set[tuple] = set()
+
+    def read(self, path: Path) -> bool:
+        """Parse what was appended. False if the file was rewritten and must be read again from the start."""
+        f = self.file
+        if path.stat().st_size < f.offset:
+            return False
+        with path.open("rb") as fh:
+            fh.seek(f.offset)
+            chunk = fh.read()
+        f.offset += len(chunk)
+        lines = (f.partial + chunk).split(b"\n")
+        f.partial = lines.pop()
+        for raw in lines:
+            if not any(t in raw for t in (b'"user"', b'"assistant"', b'queued_command', b'compact_boundary')):
                 continue
             try:
-                o = json.loads(line)
+                o = json.loads(raw.decode("utf-8", "replace"))
             except ValueError:
                 continue
-            if o.get("isSidechain"):
+            if isinstance(o, dict) and not o.get("isSidechain"):
+                self.apply(o)
+        return True
+
+    def apply(self, o: dict) -> None:
+        kind, ts = o.get("type"), o.get("timestamp")
+        msg = o.get("message") if isinstance(o.get("message"), dict) else {}
+        if kind == "user":
+            self._user(o, msg.get("content"), ts)
+        elif kind == "assistant":
+            self._assistant(msg, ts)
+        elif kind == "attachment":
+            text = _queued_text(o.get("attachment") or {})
+            if text:
+                self.items.append({"role": "user", "text": text, "ts": ts})
+        elif kind == "system" and o.get("subtype") == "compact_boundary":
+            self.items.append({"role": "note", "text": "Earlier messages were summarized to make room", "ts": ts})
+
+    def _user(self, o: dict, content, ts) -> None:
+        if isinstance(content, list):
+            for b in content:
+                if isinstance(b, dict) and b.get("type") == "tool_result" and b.get("tool_use_id") in self.tools:
+                    text = _result_text(b.get("content"))
+                    tool = self.tools[b["tool_use_id"]]
+                    tool["result"] = text[:4000] + ("\n... (truncated)" if len(text) > 4000 else "")
+                    tool["error"] = bool(b.get("is_error"))
+                    res = o.get("toolUseResult")
+                    if tool["name"] == "AskUserQuestion" and isinstance(res, dict) and isinstance(res.get("answers"), dict):
+                        tool["answers"] = [{"q": str(q), "a": str(v)} for q, v in res["answers"].items()]
+        if o.get("isMeta") or o.get("isCompactSummary"):
+            return
+        text = _user_text(content)
+        if text and text.startswith("[Request interrupted by user"):
+            self.items.append({"role": "note", "text": "Stopped", "ts": ts})
+        elif text:
+            self.items.append({"role": "user", "text": text, "ts": ts})
+
+    def _assistant(self, msg: dict, ts) -> None:
+        for b in msg.get("content") if isinstance(msg.get("content"), list) else []:
+            if not isinstance(b, dict):
                 continue
-            msg = o.get("message") or {}
-            ts = o.get("timestamp")
-            if o.get("type") == "user":
-                content = msg.get("content")
-                if isinstance(content, list):
-                    for b in content:
-                        if isinstance(b, dict) and b.get("type") == "tool_result" and b.get("tool_use_id") in tools:
-                            text = _result_text(b.get("content"))
-                            tool = tools[b["tool_use_id"]]
-                            tool["result"] = text[:4000] + ("\n... (truncated)" if len(text) > 4000 else "")
-                            tool["error"] = bool(b.get("is_error"))
-                if o.get("isMeta"):
-                    continue
-                text = _user_text(content)
-                if text:
-                    items.append({"role": "user", "text": text, "ts": ts})
-            else:
-                for b in msg.get("content") or []:
-                    if not isinstance(b, dict):
-                        continue
-                    if b.get("type") == "text" and b.get("text", "").strip():
-                        key = (msg.get("id"), b["text"][:200])
-                        if key in seen_text:
-                            continue
-                        seen_text.add(key)
-                        items.append({"role": "assistant", "text": b["text"], "ts": ts, "model": msg.get("model")})
-                    elif b.get("type") == "tool_use" and b.get("id") not in tools:
-                        inp = b.get("input") if isinstance(b.get("input"), dict) else {}
-                        tool = {"role": "tool", "name": b.get("name"), "summary": _tool_summary(b.get("name", ""), inp),
-                                "input": json.dumps(inp, indent=2)[:4000], "result": None, "ts": ts}
-                        tools[b["id"]] = tool
-                        items.append(tool)
-    return items[-limit:]
+            if b.get("type") == "text" and b.get("text", "").strip():
+                key = (msg.get("id"), b["text"][:200])
+                if key not in self.seen:
+                    self.seen.add(key)
+                    self.items.append({"role": "assistant", "text": b["text"], "ts": ts, "model": msg.get("model")})
+            elif b.get("type") == "tool_use" and b.get("id") not in self.tools:
+                inp = b.get("input") if isinstance(b.get("input"), dict) else {}
+                tool = {"role": "tool", "name": b.get("name"), "summary": _tool_summary(b.get("name", ""), inp),
+                        "input": json.dumps(inp, indent=2)[:4000], "result": None, "ts": ts}
+                self.tools[b["id"]] = tool
+                self.items.append(tool)
+
+
+_open_transcripts: dict[Path, _Transcript] = {}   # most recently used last
+_open_lock = threading.Lock()
+KEEP_OPEN = 12
+
+
+def transcript(sess: Session, limit: int = 400) -> list[dict]:
+    """Conversation as a list of display items: user prompts, assistant text, tool calls with results, and notes
+    (compaction, interruptions)."""
+    with _open_lock:
+        t = _open_transcripts[sess.path] = _open_transcripts.pop(sess.path, None) or _Transcript()
+        while len(_open_transcripts) > KEEP_OPEN:
+            del _open_transcripts[next(iter(_open_transcripts))]
+    with t.lock:
+        try:
+            if not t.read(sess.path):
+                t.file, t.items, t.tools, t.seen = _File(), [], {}, set()
+                t.read(sess.path)
+        except OSError:
+            return []
+        return [dict(i) for i in t.items[-limit:]]   # copies: callers add to them
 
 
 def live_claude_processes() -> dict[int, dict]:

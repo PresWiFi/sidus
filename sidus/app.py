@@ -19,6 +19,7 @@ from .schedule_api import router as schedules_router
 from .agents import api as agents
 from .notify.api import router as notify_router
 from .pm.api import router as pm_router
+from .chat import MAX_TEXT, router as chat_router
 from .notify.service import notifier
 from . import schedules
 from .config import settings
@@ -109,6 +110,7 @@ app.include_router(schedules_router)
 app.include_router(agents.router)
 app.include_router(notify_router)
 app.include_router(pm_router)
+app.include_router(chat_router)
 
 
 def _authed(request_or_ws) -> bool:
@@ -542,6 +544,7 @@ class NewIn(BaseModel):
     codex_mode: str = "ask"
     ollama_server: str = ""     # run on this local server's model (Ollama or llama.cpp) instead of the agent's own service
     ollama_model: str = ""
+    prompt: str = ""            # the opening message
 
 
 @app.post("/api/tmux/new")
@@ -567,7 +570,7 @@ async def tmux_new(body: NewIn):
         return await asyncio.to_thread(tmux.new_session, body.cwd, label=body.label.strip()[:60],
                                        model=body.model.strip(), permission_mode=body.permission_mode,
                                        shell_only=body.shell, agent=body.agent, codex_mode=body.codex_mode,
-                                       ollama=ollama)
+                                       ollama=ollama, prompt=body.prompt.strip()[:MAX_TEXT])
     except tmux.TmuxError as e:
         _err(e)
 
