@@ -88,8 +88,12 @@ DEFAULT_AGENTS = [
          limits="Never starts a worker that needs approval without it."),
     dict(id="principal-engineer", nick="Sirius", role="Principal engineer", color="#1e293b", runtime="claude",
          provider="anthropic", model="opus", tier="plan", auto="under", auto_limit=60,
-         strengths="Complex features, multi-file changes and architecture calls. Takes over tasks other workers failed twice. Keeps the coding standards.",
-         limits="Uses Opus on your Claude plan."),
+         strengths="Hard problems only: unclear designs, risky changes that are hard to undo, and tasks the engineer failed.",
+         limits="Uses Opus on your Claude plan, the most expensive worker."),
+    dict(id="engineer", nick="Procyon", role="Engineer", color="#0f766e", runtime="claude",
+         provider="anthropic", model="sonnet", tier="plan", auto="under", auto_limit=60,
+         strengths="The usual choice for real work: features, bug fixes, scripts and homelab jobs, including multi-file ones, when the goal is clear.",
+         limits="Uses Sonnet on your Claude plan, much lighter than Opus."),
     dict(id="reviewer", nick="Vega", role="Reviewer", color="#c2410c", runtime="claude", provider="anthropic",
          model="sonnet", tier="plan", strengths="Reviews diffs, tricky bugs, anything security-related.",
          limits="Uses your Claude plan."),
@@ -106,10 +110,18 @@ DEFAULT_AGENTS = [
          model="deepseek/deepseek-v4.1-flash", tier="paid", enabled=0, strengths="Longer multi-file changes when Claude is busy.",
          limits="Paid per token."),
     dict(id="refactorer", nick="Castor", role="Refactorer", color="#475569", runtime="codex", provider="openai",
-         model="", tier="plan", strengths="Large refactors and migrations.", limits="Uses your ChatGPT plan."),
+         model="", tier="plan", strengths="Well-specified coding of any size, refactors and migrations.", limits="Uses your ChatGPT plan, not Claude."),
 ]
 AGENT_FIELDS = ("nick", "role", "color", "runtime", "provider", "server", "model", "tier", "strengths", "limits",
                 "auto", "auto_limit", "enabled", "sort")
+
+
+# Texts of the first starter team, replaced on upgrade unless the owner changed them.
+OLD_TEXTS = {
+    "principal-engineer": ("Complex features, multi-file changes and architecture calls. Takes over tasks other "
+                           "workers failed twice. Keeps the coding standards.", "Uses Opus on your Claude plan."),
+    "refactorer": ("Large refactors and migrations.", "Uses your ChatGPT plan."),
+}
 
 
 class DB:
@@ -127,6 +139,9 @@ class DB:
             if not self.con.execute("SELECT 1 FROM agents LIMIT 1").fetchone():
                 for i, a in enumerate(DEFAULT_AGENTS):
                     self._insert_agent(dict(a, sort=i))
+            elif not self.con.execute("SELECT 1 FROM meta WHERE key='team_v2'").fetchone():
+                self._upgrade_team()
+            self.con.execute("INSERT OR IGNORE INTO meta (key, value) VALUES ('team_v2', 'true')")
             self.con.commit()
 
     # ---------- helpers ----------
@@ -141,6 +156,15 @@ class DB:
             return cur.lastrowid
 
     # ---------- agents ----------
+    def _upgrade_team(self) -> None:
+        """Once, for teams from before the engineer: add it, and refresh texts the owner left alone."""
+        new = {a["id"]: a for a in DEFAULT_AGENTS}
+        if not self.con.execute("SELECT 1 FROM agents WHERE id='engineer'").fetchone():
+            self._insert_agent(dict(new["engineer"], sort=1))
+        for agent_id, (strengths, limits) in OLD_TEXTS.items():
+            self.con.execute("UPDATE agents SET strengths=?, limits=? WHERE id=? AND strengths=? AND limits=?",
+                             (new[agent_id]["strengths"], new[agent_id]["limits"], agent_id, strengths, limits))
+
     def _insert_agent(self, a: dict) -> None:
         cols = ["id", "is_pm"] + [f for f in AGENT_FIELDS if f in a]
         self.con.execute(f"INSERT INTO agents ({','.join(cols)}) VALUES ({','.join('?' * len(cols))})",

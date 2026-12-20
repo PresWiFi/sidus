@@ -105,3 +105,16 @@ def test_chat_history_and_new_chat(client, tmp_path):
     assert client.post("/api/pm/new-chat").json()["ok"] and d.get_meta("rotate_now")
     d.set_meta("rotation", {"path": "x"})
     assert client.post("/api/pm/new-chat").status_code == 409
+
+
+def test_usage_for_the_pm_skips_old_readings(monkeypatch):
+    import time
+    from datetime import datetime, timezone
+    kv = {"last_usage": {"limits": [{"key": "five_hour", "utilization": 5.0}, {"key": "seven_day", "utilization": 72.0}],
+                         "fetched_at": datetime.now(timezone.utc).isoformat()},
+          "last_codex_usage": {"as_of": time.time(), "windows": [{"window_minutes": 10080, "used_percent": 3.0}]}}
+    monkeypatch.setattr(pmapi, "kv_get", lambda k, d=None: kv.get(k, d))
+    assert pmapi.usage() == {"claude_7d_pct": 72.0, "chatgpt_7d_pct": 3.0}
+    kv["last_codex_usage"]["as_of"] = 0
+    kv["last_usage"] = None
+    assert pmapi.usage() == {}

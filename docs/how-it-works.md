@@ -64,7 +64,7 @@ To start on a repo, open **New session**, pick the parent folder, open **Clone f
 
 Every Claude Code and Codex session opens as a chat. The agent still runs as a normal CLI in a tmux tab: Sidus shows its transcript and types your messages into the tab. Plain shells and OpenCode tabs open as a terminal.
 
-- **New chat** starts Claude with your message. Pick the folder, model and permission mode under the message box. Codex, local models, plain shells and cloning are under **More options**.
+- Sidus opens on the project manager (Polaris by default), who answers or hands the work to a worker. **Direct chat with Claude** skips that and starts Claude with your message. Pick the folder, model and permission mode under the message box. Codex, local models, plain shells and cloning are under **More options**.
 - Replies appear a block at a time, when Claude Code writes them to its log, not word by word.
 - A message sent while Claude works is queued, and Claude reads it at its next step. **Stop** interrupts it.
 - A message to a stopped chat resumes it. If the agent has exited and something else is running in its tab, Sidus refuses to type there.

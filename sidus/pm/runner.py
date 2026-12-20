@@ -154,12 +154,13 @@ def report_text(t: dict, a: dict | None) -> str:
 
 
 class Runner:
-    def __init__(self, d: pmdb.DB, base: Path, data_dir: Path, *, claude_pct=lambda: None, notify=None,
+    def __init__(self, d: pmdb.DB, base: Path, data_dir: Path, *, claude_pct=lambda: None, usage=dict, notify=None,
                  new_session=tmux.new_session, list_sessions=tmux.list_sessions, send_text=tmux.send_message,
                  capture=tmux.capture, kill=tmux.kill, pm_cwd: str | None = None,
                  activity=lambda claude_id: None, title=lambda claude_id: None, rotate_at=rotate_hour):
         self.d, self.base, self.data_dir = d, base, data_dir
         self.kill, self.pm_cwd, self.activity, self.title, self.rotate_at = kill, pm_cwd, activity, title, rotate_at
+        self.usage = usage
         self.claude_pct, self.notify = claude_pct, notify or (lambda title, body: None)
         self.new_session, self.list_sessions, self.send_text, self.capture = new_session, list_sessions, send_text, capture
 
@@ -168,6 +169,7 @@ class Runner:
         d = self.d
         pct = self.claude_pct()
         d.set_meta("claude_pct", pct)
+        d.set_meta("usage", self.usage())
         live = {s["name"]: s for s in self.list_sessions()}
         self._settle_waiting(pct)
         self._start_queued(now)
@@ -331,10 +333,29 @@ class Runner:
         return False
 
 
+ROUTING = """## Choosing who does the work
+
+A handoff has a cost: the worker starts from nothing and you check its result. Size the request before calling workers().
+
+1. Do it yourself: questions, lookups, planning, and edits to a file or two you can finish in a few steps.
+2. Small and exactly specified, in one project: a local worker, or a free one if nothing in it is private.
+3. Real work with a clear goal (features, bug fixes, scripts, homelab jobs), even when long or across many files: the engineer.
+4. Well-specified coding when claude_7d_pct is 70 or more: the worker on the ChatGPT plan, even if that needs the owner's approval.
+5. The principal engineer, only when the design itself is unclear, a mistake would be hard to undo (data loss, lockout, security), or the engineer failed. Size alone is not a reason.
+
+- If only part of a job is hard, give that part to the stronger worker and the rest to a cheaper one. Keep closely linked work in one task; every extra worker has to learn the project again.
+- If a worker fails, fix the brief and retry once if the brief was the problem. Otherwise move up one level.
+- Never give local or free workers homelab access, credentials or personal data.
+- Put what you already know in the brief: exact files, findings, commands, how to check. It saves the worker finding it again.
+- Check results in proportion: read the summary and run the one check that matters. Don't redo the work.
+- If the owner names a worker, use that one."""
+
+
 def pm_session_kwargs(d: pmdb.DB, base: Path) -> dict:
     """Arguments for the PM's own tab: Claude Code with the PM tools and its soul file."""
     pm = d.pm()
     prompt = souls.read(base, pm)["text"]
+    prompt += "\n\n" + ROUTING
     note = latest_note(base, pm)
     if note:
         text = note.read_text(encoding="utf-8", errors="replace")[:NOTE_MAX]

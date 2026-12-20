@@ -47,7 +47,7 @@ def _notify(title: str, body: str) -> None:
 def runner() -> pmrunner.Runner:
     global _runner
     if _runner is None or _runner.d is not db():
-        _runner = pmrunner.Runner(db(), agents_dir(), settings.data_dir, claude_pct=claude_pct, notify=_notify,
+        _runner = pmrunner.Runner(db(), agents_dir(), settings.data_dir, claude_pct=claude_pct, usage=usage, notify=_notify,
                                   pm_cwd=settings.workspaces[0], activity=_last_activity, title=_chat_title)
     return _runner
 
@@ -67,6 +67,22 @@ def claude_pct() -> float | None:
     if age > USAGE_FRESH:
         return None
     return next((l["utilization"] for l in u.get("limits", []) if l.get("key") == "five_hour"), None)
+
+
+def usage() -> dict:
+    """Weekly limits for the PM, leaving out readings that are missing or old."""
+    out: dict = {}
+    if claude_pct() is not None:
+        week = next((l["utilization"] for l in (kv_get("last_usage") or {}).get("limits", [])
+                     if l.get("key") == "seven_day"), None)
+        if week is not None:
+            out["claude_7d_pct"] = week
+    codex = kv_get("last_codex_usage") or {}
+    if time.time() - (codex.get("as_of") or 0) < 86400:
+        week = next((w.get("used_percent") for w in codex.get("windows") or [] if w.get("window_minutes") == 10080), None)
+        if week is not None:
+            out["chatgpt_7d_pct"] = week
+    return out
 
 
 async def _run(fn, *args):

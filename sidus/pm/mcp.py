@@ -31,14 +31,16 @@ WORKER_TOOLS = [{
 
 PM_TOOLS = [
     {"name": "workers", "description": "The workers you can hand tasks to: name, role, model, tier, what they're "
-     "good at, limits, whether a task for them needs the owner's approval right now, open tasks, and the Claude "
-     "5-hour usage.", "inputSchema": {"type": "object", "properties": {}}},
+     "good at, limits, whether a task for them needs the owner's approval right now, open tasks, and how much of "
+     "the Claude and ChatGPT limits is used (percent).", "inputSchema": {"type": "object", "properties": {}}},
     {"name": "delegate", "description": "Hand a task to a worker. Sidus opens a tab for it and posts the result "
      "into this chat when it finishes. The brief must stand on its own: the worker hasn't seen this chat.",
-     "inputSchema": {"type": "object", "required": ["title", "brief", "worker", "cwd"], "properties": {
+     "inputSchema": {"type": "object", "required": ["title", "brief", "worker", "why", "cwd"], "properties": {
          "title": {"type": "string", "description": "Short, e.g. 'Add a theme toggle to Settings'."},
          "brief": {"type": "string", "description": "Goal, files involved, constraints, how to check the result."},
          "worker": {"type": "string", "description": "Worker id from workers()."},
+         "why": {"type": "string", "description": "One line: why this worker, and for Opus why the engineer "
+                                                    "wouldn't do."},
          "cwd": {"type": "string", "description": "Absolute path of the project folder to work in."},
          "after": {"type": "array", "items": {"type": "integer"},
                    "description": "Task ids that must finish first."}}}},
@@ -106,9 +108,9 @@ class Server:
                         "model": a["model"] or "(default)", "tier": a["tier"], "good_at": a["strengths"],
                         "limits": a["limits"], "needs_approval_now": pmdb.needs_approval(a, self.claude_pct),
                         "open_tasks": open_by.get(a["id"], [])})
-        return {"workers": out, "claude_5h_pct": self.claude_pct}
+        return {"workers": out, "claude_5h_pct": self.claude_pct, **(self.d.get_meta("usage") or {})}
 
-    def t_delegate(self, title: str, brief: str, worker: str, cwd: str, after: list | None = None):
+    def t_delegate(self, title: str, brief: str, worker: str, cwd: str, after: list | None = None, why: str = ""):
         cwd = os.path.realpath(os.path.expanduser(cwd))
         if not os.path.isdir(cwd):
             raise ValueError(f"Folder not found: {cwd}")
@@ -117,6 +119,8 @@ class Server:
                                for w in allowed):
             raise ValueError("The folder must be inside a Sidus workspace.")
         t = self.d.create_task(title, brief, worker, cwd, after or [])
+        if why.strip():
+            self.d.log("routing", f"#{t['id']}: {why.strip()[:300]}", task=t["id"], agent=worker)
         return {"task": t["id"], "status": "handed off; Sidus starts it (or asks the owner) within a few seconds"}
 
     def t_tasks(self, status: str = ""):

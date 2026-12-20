@@ -11,10 +11,10 @@ def d(tmp_path):
 
 def test_seeds_default_team_once(d, tmp_path):
     ids = [a["id"] for a in d.agents()]
-    assert ids[0] == "project-manager" and "principal-engineer" in ids and len(ids) == 8
+    assert ids[0] == "project-manager" and "principal-engineer" in ids and len(ids) == 9
     d.update_agent("reviewer", {"nick": "Nova"})
     again = pmdb.DB(tmp_path / "pm.db")
-    assert again.agent("reviewer")["nick"] == "Nova" and len(again.agents()) == 8
+    assert again.agent("reviewer")["nick"] == "Nova" and len(again.agents()) == 9
 
 
 def test_principal_engineer_auto_starts_under_limit(d):
@@ -74,3 +74,20 @@ def test_souls_default_write_reset(d, tmp_path):
     with pytest.raises(ValueError):
         souls.path(tmp_path, "../etc")
     assert "project manager" in souls.read(tmp_path, d.pm())["text"]
+
+
+def test_older_teams_get_the_engineer_once(tmp_path):
+    from sidus.pm import db as pmdb
+    path = tmp_path / "old.db"
+    d = pmdb.DB(path)
+    old = pmdb.OLD_TEXTS["principal-engineer"]
+    d.update_agent("principal-engineer", {"strengths": old[0], "limits": old[1]})
+    d.update_agent("refactorer", {"strengths": "My own words"})
+    d.delete_agent("engineer")
+    d.x("DELETE FROM meta WHERE key='team_v2'")
+    d = pmdb.DB(path)
+    assert d.agent("engineer")["model"] == "sonnet"
+    assert d.agent("principal-engineer")["strengths"].startswith("Hard problems only")
+    assert d.agent("refactorer")["strengths"] == "My own words"
+    d.delete_agent("engineer")
+    assert pmdb.DB(path).agent("engineer") is None   # removed by the owner: stays removed
