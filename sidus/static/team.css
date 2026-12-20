@@ -224,3 +224,5 @@
 .pc-md th, .pc-md td { word-break: normal; overflow-wrap: break-word; min-width: 60px; }
 .side-direct { display: block; text-align: center; padding: 7px 10px 3px; font-size: 13px; color: var(--text-2); text-decoration: none; }
 .side-direct:hover { color: var(--text); text-decoration: underline; }
+.tm-form input:not([type="checkbox"]):not([type="radio"]) { width: 100%; font: inherit; padding: 8px 10px; border: 1px solid var(--border);
+  border-radius: 8px; background: var(--surface); color: var(--text); }

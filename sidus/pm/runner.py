@@ -7,14 +7,14 @@ from __future__ import annotations
 
 import json
 import os
-import shlex
 import sys
 import time
+from collections import Counter
 from pathlib import Path
 
 from .. import tmux
 from ..config import env, settings
-from ..providers import ollama as local_servers
+from . import adapters
 from . import db as pmdb
 from . import souls
 
@@ -28,6 +28,7 @@ RESUMED = ("[Sidus] The computer restarted while you were on this task. Check wh
            "Call the sidus finish tool when the task is complete.")
 SIDUS_ROOT = str(Path(__file__).resolve().parents[2])
 QUIET_BEFORE_ROTATE = 30 * 60   # the daily new chat waits until the PM's chat has been quiet this long
+USAGE_AFTER, USAGE_UNTIL = 20, 600   # look up what a finished task used in this window, once its log has settled
 HANDOFF_TIMEOUT = 10 * 60       # give up waiting for the handoff note after this long and start fresh anyway
 NOTE_MAX = 12_000
 HANDOFF_PROMPT = ("[Sidus] This chat is ending; Sidus starts a fresh one next. Write a handoff note for your next "
@@ -84,13 +85,6 @@ def _mcp_server(role: str, d: pmdb.DB, task_id: int | None = None) -> dict:
     return {"command": sys.executable, "args": ["-m", "sidus.pm.mcp", role], "env": env}
 
 
-def openrouter_key() -> str:
-    key = env("OPENROUTER_KEY", "")
-    if not key:
-        raise ValueError("No OpenRouter key. Set SIDUS_OPENROUTER_KEY in sidus.env.")
-    return key
-
-
 def worker_prompt(t: dict, a: dict) -> str:
     return (f"You are {a['nick']} ({a['role'] or 'worker'}), working for Sidus on task #{t['id']}: {t['title']}\n\n"
             f"{t['brief']}\n\n"
@@ -98,62 +92,13 @@ def worker_prompt(t: dict, a: dict) -> str:
             f"exactly once with a short summary of what you changed and how you checked it.")
 
 
-def opencode_config(path: Path, a: dict, mcp: dict, soul_path: str) -> str:
-    """Write an OpenCode config for one task: the model's provider, the sidus MCP server and the soul file."""
-    cfg: dict = {"$schema": "https://opencode.ai/config.json", "instructions": [soul_path],
-                 "mcp": {"sidus": {"type": "local", "command": [mcp["command"], *mcp["args"]],
-                                   "environment": mcp["env"], "enabled": True}}}
-    model = a["model"]
-    if a["provider"] == "local":
-        server = local_servers.get(a["server"])
-        if not server:
-            raise ValueError(f"{a['nick']} has no model server. Pick one on the Team page.")
-        cfg["provider"] = {"local": {"npm": "@ai-sdk/openai-compatible", "name": server.get("name") or "Local",
-                                     "options": {"baseURL": server["url"].rstrip("/") + "/v1"},
-                                     "models": {model: {}}}}
-        model = f"local/{model}"
-    elif a["provider"] == "openrouter":
-        model = model if model.startswith("openrouter/") else f"openrouter/{model}"
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(cfg, indent=1))
-    return model
-
-
-def start_kwargs(t: dict, a: dict, d: pmdb.DB, base: Path, data_dir: Path) -> dict:
-    """tmux.new_session arguments for a task's tab."""
+def job(t: dict, a: dict, d: pmdb.DB, base: Path, data_dir: Path) -> adapters.Job:
+    """Everything an adapter needs to start a task."""
     soul = souls.read(base, a)
     if not soul["custom"]:
-        souls.write(base, a, soul["text"])  # the runtimes read it from disk
-    mcp = _mcp_server("worker", d, t["id"])
-    kw: dict = {"label": f"#{t['id']} {a['nick']}: {t['title']}"[:80], "name": f"task-{t['id']}",
-                "prompt": worker_prompt(t, a), "agent": a["runtime"], "unattended": True}
-    if a["runtime"] == "claude":
-        kw.update(permission_mode="bypassPermissions", model=a["model"],
-                  extra_args=["--mcp-config", json.dumps({"mcpServers": {"sidus": mcp}}),
-                              "--append-system-prompt", soul["text"]])
-        if a["provider"] == "local":
-            server = local_servers.get(a["server"])
-            if not server:
-                raise ValueError(f"{a['nick']} has no model server. Pick one on the Team page.")
-            kw["ollama"] = local_servers.launch_info(server, a["model"])
-            kw["model"] = ""
-        elif a["provider"] == "openrouter":
-            kw["extra_env"] = {"ANTHROPIC_BASE_URL": "https://openrouter.ai/api", "ANTHROPIC_API_KEY": "",
-                               "ANTHROPIC_AUTH_TOKEN": openrouter_key()}
-    elif a["runtime"] == "codex":
-        kw.update(codex_mode="full", model=a["model"], prompt=soul["text"] + "\n\n---\n\n" + kw["prompt"],
-                  extra_args=["-c", f"mcp_servers.sidus.command={json.dumps(mcp['command'])}",
-                              "-c", f"mcp_servers.sidus.args={json.dumps(mcp['args'])}",
-                              *[x for k, v in mcp["env"].items()
-                                for x in ("-c", f"mcp_servers.sidus.env.{k}={json.dumps(v)}")]])
-    elif a["runtime"] == "opencode":
-        cfg = data_dir / "pm" / "opencode" / f"task-{t['id']}.json"
-        kw["model"] = opencode_config(cfg, a, mcp, soul["path"])
-        kw["extra_args"] = ["--auto"]
-        kw["extra_env"] = {"OPENCODE_CONFIG": str(cfg)}
-        if a["provider"] == "openrouter":
-            kw["extra_env"]["OPENROUTER_API_KEY"] = openrouter_key()
-    return kw
+        souls.write(base, a, soul["text"])  # some CLIs read it from disk
+    return adapters.Job(task=t, agent=a, prompt=worker_prompt(t, a), soul=soul["text"], soul_path=soul["path"],
+                        mcp=_mcp_server("worker", d, t["id"]), data_dir=data_dir)
 
 
 def report_text(t: dict, a: dict | None) -> str:
@@ -187,6 +132,7 @@ class Runner:
         self._settle_waiting(pct)
         self._start_queued(live, now)
         self._watch_running(live, now)
+        self._record_usage(now)
         if not self._report(live):    # the PM is busy with a report this tick
             self._rotate(live, now)
 
@@ -268,9 +214,13 @@ class Runner:
             else:
                 d.set_task(t["id"], status="queued")
 
+    def _adapter(self, t: dict) -> adapters.Adapter:
+        a = self.d.agent(t["agent"])
+        return adapters.get(a["adapter"] if a else "claude")   # a removed worker's tab still has to close
+
     def _stop(self, t: dict) -> None:
         try:
-            self.kill(t["session"])
+            self._adapter(t).stop(self, t)
         except tmux.TmuxError as e:
             self.d.log("task", f"#{t['id']}: couldn't close its tab: {e}", task=t["id"], agent=t["agent"])
 
@@ -294,30 +244,28 @@ class Runner:
         if t["status"] not in ("running", "needs_you") or not a:
             return False
         try:
-            kw = start_kwargs(t, a, d, self.base, self.data_dir)
+            # A blocked one was waiting for an answer, and still is.
+            kw = adapters.get(a["adapter"]).resume(job(t, a, d, self.base, self.data_dir), cid,
+                                                   RESUMED if t["status"] == "running" else "")
         except ValueError:
             return False
-        if t["status"] == "running":
-            d.set_task(t["id"], nudged=None)
-            kw["prompt"] = RESUMED
-        else:
-            kw["prompt"] = ""   # it was waiting for an answer, and still is
-        return {**kw, "resume": cid}
+        d.set_task(t["id"], nudged=None)
+        return kw
 
     def _start_queued(self, live: dict, now: float) -> None:
         d = self.d
-        busy = {t["agent"] for t in d.tasks("running")}
         # A blocked worker that got its answer is working again.
-        busy |= {t["agent"] for t in d.tasks("needs_you")
-                 if ((live.get(t["session"]) or {}).get("claude") or {}).get("status") == "busy"}
+        busy = Counter(t["agent"] for t in d.tasks("running") + [
+            t for t in d.tasks("needs_you") if self._adapter(t).status(live.get(t["session"])) == "busy"])
         for t in sorted(d.tasks("queued"), key=lambda t: t["id"]):
-            if t["agent"] in busy:
-                continue  # one task at a time per worker
             a = d.agent(t["agent"])
+            if a and busy[a["id"]] >= a["max_tasks"]:
+                continue
             try:
                 if not a or not a["enabled"]:
                     raise ValueError("Its worker was removed or turned off.")
-                started = self.new_session(t["cwd"], **start_kwargs(t, a, d, self.base, self.data_dir))
+                pmdb.check_folder(a, t["cwd"])   # it may have changed since the task was made
+                started = adapters.get(a["adapter"]).start(self, job(t, a, d, self.base, self.data_dir))
             except (ValueError, tmux.TmuxError) as e:
                 d.set_task(t["id"], status="failed", finished=now, result=f"Couldn't start: {e}")
                 d.log("task", f"#{t['id']} couldn't start: {e}", task=t["id"], agent=t["agent"])
@@ -326,7 +274,7 @@ class Runner:
             if not d.move_task(t["id"], "queued", "running"):
                 continue   # cancelled while its tab was opening; the next tick closes the tab
             d.log("task", f"#{t['id']} {t['title']} started: {a['nick']}", task=t["id"], agent=a["id"])
-            busy.add(t["agent"])
+            busy[t["agent"]] += 1
 
     def _watch_running(self, live: dict, now: float) -> None:
         d = self.d
@@ -344,11 +292,11 @@ class Runner:
                 tab = live[t["session"]]
                 if tab.get("claude_id") and tab["claude_id"] != t["conversation"]:
                     d.set_task(t["id"], conversation=tab["claude_id"])   # Codex's is only known once it runs
-                agent = (tab.get("claude") or {}).get("status")
+                status = self._adapter(t).status(tab)
                 age = now - (t["started"] or now)
-                if not agent and age > 20:
+                if status in ("starting", "exited") and age > 20:
                     self._ended_or_stuck(t, tab, now)
-                elif agent == "idle" and age > IDLE_NUDGE:
+                elif status == "idle" and age > IDLE_NUDGE:
                     self._idle(t, now)
                 continue
             if now - (t["started"] or now) < STARTUP_GRACE:
@@ -360,7 +308,7 @@ class Runner:
     def _idle(self, t: dict, now: float) -> None:
         """A Claude Code or Codex worker waiting for input without having called finish()."""
         if not t.get("nudged"):
-            self.send_text(t["session"], NUDGE)
+            self._adapter(t).send(self, t, NUDGE)
             self.d.set_task(t["id"], nudged=now)
         elif now - t["nudged"] > IDLE_GIVE_UP:
             self.d.set_task(t["id"], status="needs_you",
@@ -368,30 +316,40 @@ class Runner:
             self.d.log("task", f"#{t['id']} stopped without finishing", task=t["id"], agent=t["agent"])
 
     def _ended_or_stuck(self, t: dict, tab: dict, now: float) -> None:
-        """No live agent in the tab: stuck on Claude Code's folder trust question, or the agent exited."""
+        """No live agent in the tab: stuck on a question before it starts, or the agent exited."""
+        adapter = self._adapter(t)
         try:
-            screen = self.capture(t["session"], 40)
+            screen = adapter.output(self, t, 40)
         except tmux.TmuxError:
             return
-        if "trust this folder" not in screen and "Is this a project you created" not in screen:
+        question = adapter.question(screen, t)
+        if not question:
             code = tab.get("exit")
             if code is None and now - (t["started"] or now) < STARTUP_GRACE:
                 return  # still starting
             last = "\n".join(l.rstrip() for l in screen.strip().splitlines()[-15:])
-            # `opencode run` exits by itself when the model stops. The others only exit when something went wrong
-            # or someone closed them.
-            ok = code == 0 and tab.get("agent") == "opencode"
+            # The other CLIs only exit when something went wrong or someone closed them.
+            ok = code == 0 and adapter.exits_when_done
             how = "ended" if ok else f"exited{f' with error code {code}' if code else ''}"
             self.d.set_task(t["id"], status="done" if ok else "failed", finished=now,
                             result=f"The worker {how} without calling finish(). Last lines of its tab:\n" + last)
             self.d.log("task", f"#{t['id']} {how} without finish()" + ("; check it" if ok else ""),
                        task=t["id"], agent=t["agent"])
             return
-        self.d.set_task(t["id"], status="needs_you",
-                        result=f"Claude Code is asking whether to trust {t['cwd']}. Open the tab and choose Yes; "
-                               "the worker then carries on.")
-        self.d.log("task", f"#{t['id']} is waiting on the folder trust question", task=t["id"], agent=t["agent"])
-        self.notify("A task is waiting on you", f"#{t['id']} {t['title']}: folder trust question")
+        self.d.set_task(t["id"], status="needs_you", result=question)
+        self.d.log("task", f"#{t['id']} is waiting on a question in its tab", task=t["id"], agent=t["agent"])
+        self.notify("A task is waiting on you", f"#{t['id']} {t['title']}: a question in its tab")
+
+    def _record_usage(self, now: float) -> None:
+        d = self.d
+        for t in d.tasks(limit=50):
+            if t["tokens"] is not None or not t["started"] or not t["finished"] \
+                    or not USAGE_AFTER <= now - t["finished"] <= USAGE_UNTIL:
+                continue
+            a = d.agent(t["agent"])
+            used = adapters.get(a["adapter"]).usage({**t, "nick": a["nick"]}) if a else None
+            if used:
+                d.set_task(t["id"], **used)
 
     def _report(self, live: dict) -> bool:
         d = self.d

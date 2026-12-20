@@ -1,21 +1,23 @@
 """pm.db: agents (the PM and its workers), the tasks the PM hands out, and an activity log.
 
-Standard library only. Soul files live on disk (see souls.py), not here.
+Standard library only (agents' MCP servers use this too). Soul files live on disk (see souls.py), not here.
 """
 from __future__ import annotations
 
 import json
+import os
 import re
 import sqlite3
 import threading
 import time
 from pathlib import Path
 
+from . import adapters
+from .adapters.base import folder_allowed
+
 ID_RE = re.compile(r"[a-z0-9][a-z0-9-]{0,39}")
-RUNTIMES = ("claude", "codex", "opencode")
-PROVIDERS = ("anthropic", "openai", "openrouter", "local")
 TIERS = ("local", "free", "paid", "plan")
-AUTO = ("ask", "auto", "under")          # under: starts on its own while the Claude 5-hour window is under auto_limit
+AUTO = ("ask", "auto", "under")          # the approval policy; under: starts on its own while the Claude 5-hour window is under auto_limit
 STATUSES = ("waiting", "needs_ok", "queued", "running", "needs_you", "done", "failed", "cancelled")
 OPEN = ("waiting", "needs_ok", "queued", "running", "needs_you")
 COLORS = ("#5b4fd6", "#1d5fb8", "#0f766e", "#8a5a00", "#be185d", "#c2410c", "#475569", "#1e293b")
@@ -26,7 +28,7 @@ CREATE TABLE IF NOT EXISTS agents (
     nick TEXT NOT NULL,
     role TEXT NOT NULL DEFAULT '',
     color TEXT NOT NULL DEFAULT '#5b4fd6',
-    runtime TEXT NOT NULL DEFAULT 'claude',
+    runtime TEXT NOT NULL DEFAULT 'claude',      -- these two follow from adapter; kept so 0.17 can open this file
     provider TEXT NOT NULL DEFAULT 'anthropic',
     server TEXT NOT NULL DEFAULT '',      -- local model server id (provider 'local')
     model TEXT NOT NULL DEFAULT '',
@@ -37,7 +39,10 @@ CREATE TABLE IF NOT EXISTS agents (
     auto_limit INTEGER NOT NULL DEFAULT 60,
     enabled INTEGER NOT NULL DEFAULT 1,
     is_pm INTEGER NOT NULL DEFAULT 0,
-    sort INTEGER NOT NULL DEFAULT 0
+    sort INTEGER NOT NULL DEFAULT 0,
+    adapter TEXT NOT NULL DEFAULT 'claude',      -- the platform: a module in pm/adapters
+    folders TEXT NOT NULL DEFAULT '[]',          -- folders it may be given work in; empty means any workspace
+    max_tasks INTEGER NOT NULL DEFAULT 1         -- tasks it may run at the same time
 );
 CREATE TABLE IF NOT EXISTS tasks (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -82,38 +87,35 @@ CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT);   -- e.g. cl
 
 # Starter team. Local and OpenRouter workers start disabled: they need a model server or a key first.
 DEFAULT_AGENTS = [
-    dict(id="project-manager", nick="Polaris", role="Project manager", color="#5b4fd6", runtime="claude",
-         provider="anthropic", model="sonnet", tier="plan", is_pm=1,
+    dict(id="project-manager", nick="Polaris", role="Project manager", color="#5b4fd6", adapter="claude", model="sonnet", tier="plan", is_pm=1,
          strengths="Answers questions, splits work, picks a worker for each task, checks results, keeps context files current.",
          limits="Never starts a worker that needs approval without it."),
-    dict(id="principal-engineer", nick="Sirius", role="Principal engineer", color="#1e293b", runtime="claude",
-         provider="anthropic", model="opus", tier="plan", auto="under", auto_limit=60,
+    dict(id="principal-engineer", nick="Sirius", role="Principal engineer", color="#1e293b", adapter="claude", model="opus", tier="plan", auto="under", auto_limit=60,
          strengths="Hard problems only: unclear designs, risky changes that are hard to undo, and tasks the engineer failed.",
          limits="Uses Opus on your Claude plan, the most expensive worker."),
-    dict(id="engineer", nick="Procyon", role="Engineer", color="#0f766e", runtime="claude",
-         provider="anthropic", model="sonnet", tier="plan", auto="under", auto_limit=60,
+    dict(id="engineer", nick="Procyon", role="Engineer", color="#0f766e", adapter="claude", model="sonnet", tier="plan", auto="under", auto_limit=60,
          strengths="The usual choice for real work: features, bug fixes, scripts and homelab jobs, including multi-file ones, when the goal is clear.",
          limits="Uses Sonnet on your Claude plan, much lighter than Opus."),
-    dict(id="reviewer", nick="Vega", role="Reviewer", color="#c2410c", runtime="claude", provider="anthropic",
+    dict(id="reviewer", nick="Vega", role="Reviewer", color="#c2410c", adapter="claude",
          model="sonnet", tier="plan", strengths="Reviews diffs, tricky bugs, anything security-related.",
          limits="Uses your Claude plan."),
-    dict(id="local-coder", nick="Rigel", role="Local coder", color="#1d5fb8", runtime="opencode", provider="local",
-         model="qwen3.5:9b-32k", tier="local", enabled=0,
+    dict(id="local-coder", nick="Rigel", role="Local coder", color="#1d5fb8", adapter="local",
+         model="qwen3.5:9b-32k", tier="local", auto="auto", enabled=0,
          strengths="Small, well-specified code edits inside one project.", limits="Small local model; weak at long multi-file work."),
-    dict(id="local-writer", nick="Mira", role="Local writer", color="#0f766e", runtime="opencode", provider="local",
-         model="gemma4:12b-32k", tier="local", enabled=0,
+    dict(id="local-writer", nick="Mira", role="Local writer", color="#0f766e", adapter="local",
+         model="gemma4:12b-32k", tier="local", auto="auto", enabled=0,
          strengths="Summaries, doc edits, notes.", limits="Small local model; its tool calls are unreliable, so keep tasks simple."),
-    dict(id="tester", nick="Deneb", role="Tester", color="#8a5a00", runtime="opencode", provider="openrouter",
-         model="nvidia/nemotron-3-ultra-550b-a55b:free", tier="free", enabled=0, strengths="Tests and routine code across a few files.",
+    dict(id="tester", nick="Deneb", role="Tester", color="#8a5a00", adapter="openrouter",
+         model="nvidia/nemotron-3-ultra-550b-a55b:free", tier="free", auto="auto", enabled=0, strengths="Tests and routine code across a few files.",
          limits="Free tier: rate limited, and the provider may log prompts. Nothing sensitive."),
-    dict(id="builder", nick="Altair", role="Builder", color="#be185d", runtime="opencode", provider="openrouter",
+    dict(id="builder", nick="Altair", role="Builder", color="#be185d", adapter="openrouter",
          model="deepseek/deepseek-v4.1-flash", tier="paid", enabled=0, strengths="Longer multi-file changes when Claude is busy.",
          limits="Paid per token."),
-    dict(id="refactorer", nick="Castor", role="Refactorer", color="#475569", runtime="codex", provider="openai",
+    dict(id="refactorer", nick="Castor", role="Refactorer", color="#475569", adapter="codex",
          model="", tier="plan", strengths="Well-specified coding of any size, refactors and migrations.", limits="Uses your ChatGPT plan, not Claude."),
 ]
-AGENT_FIELDS = ("nick", "role", "color", "runtime", "provider", "server", "model", "tier", "strengths", "limits",
-                "auto", "auto_limit", "enabled", "sort")
+AGENT_FIELDS = ("nick", "role", "color", "adapter", "server", "model", "tier", "strengths", "limits",
+                "auto", "auto_limit", "enabled", "sort", "folders", "max_tasks")
 
 
 # Texts of the first starter team, replaced on upgrade unless the owner changed them.
@@ -136,6 +138,8 @@ class DB:
             cols = {r[1] for r in self.con.execute("PRAGMA table_info(tasks)")}
             if "nudged" not in cols:
                 self.con.execute("ALTER TABLE tasks ADD COLUMN nudged REAL")
+            if "adapter" not in {r[1] for r in self.con.execute("PRAGMA table_info(agents)")}:
+                self._add_adapters()
             if not self.con.execute("SELECT 1 FROM agents LIMIT 1").fetchone():
                 for i, a in enumerate(DEFAULT_AGENTS):
                     self._insert_agent(dict(a, sort=i))
@@ -165,37 +169,55 @@ class DB:
             self.con.execute("UPDATE agents SET strengths=?, limits=? WHERE id=? AND strengths=? AND limits=?",
                              (new[agent_id]["strengths"], new[agent_id]["limits"], agent_id, strengths, limits))
 
+    def _add_adapters(self) -> None:
+        """From 0.17: runtime and provider become one adapter, and the approval policy says what used to follow from
+        the cost: local and free workers start on their own."""
+        self.con.execute("ALTER TABLE agents ADD COLUMN adapter TEXT NOT NULL DEFAULT 'claude'")
+        self.con.execute("ALTER TABLE agents ADD COLUMN folders TEXT NOT NULL DEFAULT '[]'")
+        self.con.execute("ALTER TABLE agents ADD COLUMN max_tasks INTEGER NOT NULL DEFAULT 1")
+        self.con.execute("UPDATE agents SET adapter = CASE WHEN is_pm THEN 'claude' "
+                         "WHEN provider IN ('local', 'openrouter') THEN provider ELSE runtime END")
+        self.con.execute("UPDATE agents SET auto='auto' WHERE tier IN ('local', 'free') AND NOT is_pm")
+
     def _insert_agent(self, a: dict) -> None:
-        cols = ["id", "is_pm"] + [f for f in AGENT_FIELDS if f in a]
+        a = _stored(a)
+        cols = ["id", "is_pm"] + [f for f in (*AGENT_FIELDS, "runtime", "provider") if f in a]
         self.con.execute(f"INSERT INTO agents ({','.join(cols)}) VALUES ({','.join('?' * len(cols))})",
                          [a.get(c, 0) for c in cols])
 
     def agents(self) -> list[dict]:
-        return self.q("SELECT * FROM agents ORDER BY is_pm DESC, sort, nick")
+        return [_agent(r) for r in self.q("SELECT * FROM agents ORDER BY is_pm DESC, sort, nick")]
 
     def agent(self, agent_id: str) -> dict | None:
         r = self.q("SELECT * FROM agents WHERE id=?", (agent_id,))
-        return r[0] if r else None
+        return _agent(r[0]) if r else None
 
     def pm(self) -> dict | None:
         r = self.q("SELECT * FROM agents WHERE is_pm=1 LIMIT 1")
-        return r[0] if r else None
+        return _agent(r[0]) if r else None
 
     def add_agent(self, agent_id: str, fields: dict) -> dict:
         if not ID_RE.fullmatch(agent_id or ""):
             raise ValueError("An agent id is 1-40 lower-case letters, digits or dashes.")
         if self.agent(agent_id):
             raise ValueError(f"An agent with id {agent_id} already exists.")
-        a = clean_agent(dict({"nick": agent_id.title(), "sort": 100}, **fields))
+        tier = adapters.get(fields.get("adapter") or "claude").tier
+        a = clean_agent(dict({"nick": agent_id.title(), "sort": 100, "tier": tier}, **fields))
+        _can_enable(a)
         with self.lock:
             self._insert_agent(dict(a, id=agent_id, is_pm=0))
             self.con.commit()
         return self.agent(agent_id)
 
     def update_agent(self, agent_id: str, fields: dict) -> dict:
-        if not self.agent(agent_id):
+        current = self.agent(agent_id)
+        if not current:
             raise KeyError(agent_id)
         a = clean_agent(fields)
+        if current["is_pm"] and a.get("adapter", "claude") != "claude":
+            raise ValueError("The project manager runs in Claude Code.")
+        _can_enable({**current, **a})
+        a = _stored(a)
         if a:
             self.x(f"UPDATE agents SET {','.join(f'{k}=?' for k in a)} WHERE id=?", [*a.values(), agent_id])
         return self.agent(agent_id)
@@ -234,6 +256,7 @@ class DB:
             raise ValueError(f"No worker called {agent}.")
         if not a["enabled"]:
             raise ValueError(f"{a['nick']} is turned off.")
+        check_folder(a, cwd)
         after = [int(t) for t in (after or [])]
         for t in after:
             if not self.task(t):
@@ -311,6 +334,33 @@ def _task(r: dict) -> dict:
     return r
 
 
+def _agent(r: dict) -> dict:
+    r["folders"] = json.loads(r.get("folders") or "[]")
+    return r
+
+
+def _stored(a: dict) -> dict:
+    """An agent's fields as columns."""
+    a = dict(a)
+    if "folders" in a:
+        a["folders"] = json.dumps(a["folders"])
+    if "adapter" in a:
+        p = adapters.get(a["adapter"])
+        a.update(runtime=p.cli, provider=p.provider)
+    return a
+
+
+def _can_enable(a: dict) -> None:
+    p = adapters.get(a.get("adapter") or "claude")
+    if p.stub and a.get("enabled", 1):
+        raise ValueError(f"{p.label} isn't available yet, so this worker has to stay off.")
+
+
+def check_folder(agent: dict, cwd: str) -> None:
+    if not folder_allowed(agent, cwd):
+        raise ValueError(f"{agent['nick']} only works in {', '.join(agent['folders'])}.")
+
+
 def clean_agent(f: dict) -> dict:
     out: dict = {}
     for k, v in f.items():
@@ -324,10 +374,17 @@ def clean_agent(f: dict) -> dict:
         elif k == "color":
             if not re.fullmatch(r"#[0-9a-fA-F]{6}", str(v)):
                 raise ValueError("Colour must look like #1d5fb8.")
-        elif k == "runtime" and v not in RUNTIMES:
-            raise ValueError(f"Runtime must be one of {', '.join(RUNTIMES)}.")
-        elif k == "provider" and v not in PROVIDERS:
-            raise ValueError(f"Provider must be one of {', '.join(PROVIDERS)}.")
+        elif k == "adapter":
+            adapters.get(v)
+        elif k == "folders":
+            v = list(dict.fromkeys(os.path.realpath(f.strip()) for f in v if f.strip()))
+            for f in v:
+                if not os.path.isdir(f):
+                    raise ValueError(f"Folder not found: {f}")
+        elif k == "max_tasks":
+            v = int(v)
+            if not 1 <= v <= 10:
+                raise ValueError("A worker can run 1 to 10 tasks at the same time.")
         elif k == "tier" and v not in TIERS:
             raise ValueError(f"Tier must be one of {', '.join(TIERS)}.")
         elif k == "auto" and v not in AUTO:
@@ -343,9 +400,9 @@ def clean_agent(f: dict) -> dict:
 
 
 def needs_approval(agent: dict, claude_pct: float | None) -> bool:
-    """Whether a task for this agent waits for Blake. Local and free never do; 'under' checks the Claude
-    5-hour window (unknown usage counts as over the limit)."""
-    if agent["tier"] in ("local", "free") or agent["auto"] == "auto":
+    """Whether a task for this agent waits for the owner. 'under' checks the Claude 5-hour window (unknown usage
+    counts as over the limit)."""
+    if agent["auto"] == "auto":
         return False
     if agent["auto"] == "under":
         return claude_pct is None or claude_pct >= agent["auto_limit"]

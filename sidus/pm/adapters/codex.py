@@ -1,0 +1,101 @@
+"""Codex on the ChatGPT plan."""
+from __future__ import annotations
+
+import json
+
+from .base import Adapter, Job, Launch, Started, log_usage, processes
+
+MODES = {
+    # Codex's sandbox can't run in Docker (no user namespaces). "ask": commands fail in the sandbox and
+    # Codex then asks to run them outside it. "full": no sandbox, commands run without asking.
+    "ask": ["-s", "workspace-write", "-a", "on-request"],
+    "full": ["-s", "danger-full-access", "-a", "on-request"],
+}
+
+
+class Codex(Adapter):
+    id = cli = "codex"
+    label = "Codex"
+    provider = "openai"
+    sort = 20
+    note = "Uses your ChatGPT plan."
+
+    def command(self, launch: Launch) -> Started:
+        from ... import tmux
+        if launch.codex_mode not in MODES:
+            raise tmux.TmuxError(f"Unknown Codex mode: {launch.codex_mode}")
+        env: dict = {}
+        remember = {"codex_mode": launch.codex_mode}
+        if launch.label and not launch.resume:
+            remember["label"] = launch.label
+        flags = ["--no-daemon", *MODES[launch.codex_mode]]
+        o = launch.ollama
+        if o and o.get("kind") == "llamacpp":
+            # A custom provider on llama-server's Responses API.
+            flags += ["-c", 'model_provider="llamacpp"', "-c", 'model_providers.llamacpp.name="llama.cpp"',
+                      "-c", f"model_providers.llamacpp.base_url={json.dumps(o['url'].rstrip('/') + '/v1')}"]
+            if o.get("api_key"):
+                env["LLAMACPP_API_KEY"] = o["api_key"]
+                flags += ["-c", 'model_providers.llamacpp.env_key="LLAMACPP_API_KEY"']
+        elif o:
+            env["CODEX_OSS_BASE_URL"] = o["url"].rstrip("/") + "/v1"
+            flags += ["-c", 'model_provider="ollama"']
+        if launch.model:
+            flags += ["-m", launch.model]
+        flags += launch.extra_args
+        conversation = ""   # a new one is learned from the log Codex opens
+        if launch.resume:
+            args = ["fork" if launch.fork else "resume", *flags, "--", launch.resume]
+            args += [launch.prompt] if launch.prompt else []
+            conversation = "" if launch.fork else launch.resume
+        else:
+            args = flags + (["--", launch.prompt] if launch.prompt else [])
+        from ...providers import codex
+        exe = codex.binary()
+        if not exe:
+            raise tmux.TmuxError("Codex isn't installed. Link ChatGPT in Settings first.")
+        return Started(tmux.cli_command(exe, args, self.label), env, conversation, remember)
+
+    def live(self, session: dict, pane_pid: int, scan: dict) -> None:
+        """Finds the Codex process under the pane and the rollout log it has open, which names the session."""
+        import psutil
+
+        from ... import tmux
+        from ...codex_sessions import codex_index
+        from ...config import settings
+        from ...store import all_meta, set_meta
+        root = str(settings.codex_home / "sessions")
+        for p in processes(pane_pid):
+            try:
+                if "codex" not in p.name():
+                    continue
+                files = [f.path for f in p.open_files() if f.path.startswith(root) and "/rollout-" in f.path]
+            except psutil.Error:
+                continue
+            sid = codex_index.session_for_file(files[0]) if files else None
+            log = codex_index.get(sid) if sid else None
+            session["claude"] = {"status": "busy" if log and log.task_open else "idle", "name": None, "pid": p.pid}
+            if sid and sid != session["claude_id"]:
+                tmux.link(session, sid)
+                tmux.remember_launch(sid, {"agent": self.id, **{k: v for k, v in session["launch"].items() if k != "label"}})
+                # Codex has no --name, so the name typed in Sidus becomes the session's display name.
+                if session["launch"].get("label") and not (all_meta().get(sid) or {}).get("name"):
+                    set_meta(sid, name=session["launch"]["label"])
+            return
+
+    def session(self, job: Job) -> dict:
+        mcp = job.mcp
+        return {"codex_mode": "full", "model": job.agent["model"], "prompt": f"{job.soul}\n\n---\n\n{job.prompt}",
+                "extra_args": ["-c", f"mcp_servers.sidus.command={json.dumps(mcp['command'])}",
+                               # Codex asks before every MCP tool call, and nobody is there to allow finish().
+                               "-c", 'mcp_servers.sidus.default_tools_approval_mode="approve"',
+                               "-c", f"mcp_servers.sidus.args={json.dumps(mcp['args'])}",
+                               *[x for k, v in mcp["env"].items()
+                                 for x in ("-c", f"mcp_servers.sidus.env.{k}={json.dumps(v)}")]]}
+
+    def usage(self, task: dict) -> dict | None:
+        from ...codex_sessions import codex_index
+        return log_usage(codex_index.get(task["conversation"])) if task.get("conversation") else None
+
+
+ADAPTER = Codex()

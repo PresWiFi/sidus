@@ -17,6 +17,7 @@ from ..config import env, settings
 from ..files import inside_workspace
 from ..store import kv_get
 from .. import asks, tmux
+from . import adapters
 from . import db as pmdb
 from . import runner as pmrunner
 from . import souls
@@ -108,8 +109,7 @@ class AgentIn(BaseModel):
     nick: str | None = None
     role: str | None = None
     color: str | None = None
-    runtime: str | None = None
-    provider: str | None = None
+    adapter: str | None = None
     server: str | None = None
     model: str | None = None
     tier: str | None = None
@@ -118,17 +118,26 @@ class AgentIn(BaseModel):
     auto: str | None = None
     auto_limit: int | None = None
     enabled: bool | None = None
+    folders: list[str] | None = None
+    max_tasks: int | None = None
 
 
 def _fields(body: AgentIn) -> dict:
-    return {k: v for k, v in body.model_dump(exclude={"id"}).items() if v is not None}
+    f = {k: v for k, v in body.model_dump(exclude={"id"}).items() if v is not None}
+    f["folders"] = [os.path.expanduser(x.strip()) for x in f.get("folders", []) if x.strip()]
+    for x in f["folders"]:
+        if not os.path.isabs(x) or not inside_workspace(x):
+            raise HTTPException(400, f"{x} isn't a folder inside a workspace.")
+    if body.folders is None:
+        del f["folders"]
+    return f
 
 
 @router.get("/agents")
 async def list_agents():
     pct = claude_pct()
     return {"agents": [_agent_view(a, pct) for a in await _run(db().agents)], "claude_pct": pct,
-            "colors": pmdb.COLORS}
+            "colors": pmdb.COLORS, "adapters": [a.info() for a in adapters.adapters().values()]}
 
 
 @router.post("/agents")
@@ -227,6 +236,7 @@ def approve(task_id: int, agent: str = "") -> dict:
         a = d.agent(agent)
         if not a or a["is_pm"] or not a["enabled"]:
             raise ValueError(f"No worker called {agent}.")
+        pmdb.check_folder(a, t["cwd"])
         fields["agent"] = agent
     t = d.set_task(task_id, **fields)
     who = d.agent(t["agent"])

@@ -2,8 +2,10 @@
 running when the browser closes and any device can attach to it.
 
 tmux user options link a tmux session to its conversation: @sidus_claude holds the conversation ID (for
-Codex too, once Sidus has seen which log the Codex process writes), @sidus_agent is "claude" or "codex",
+Codex too, once Sidus has seen which log the Codex process writes), @sidus_agent names the CLI,
 and @sidus_launch holds how it was started (Codex mode, Ollama server and model) so resume can repeat it.
+
+How each CLI starts and how to see what it is doing is in pm/adapters.
 """
 from __future__ import annotations
 
@@ -11,20 +13,17 @@ import json
 import os
 import re
 import shlex
-import shutil
 import subprocess
 import threading
-import time
 import uuid
 from pathlib import Path
 
 import psutil
 
 from . import asks
+from .pm import adapters
 from .config import settings
-from .codex_sessions import codex_index
-from .sessions import live_claude_processes
-from .store import all_meta, kv_get, kv_set, set_meta
+from .store import kv_get, kv_set
 
 CONF = Path(__file__).with_name("tmux.conf")
 SEP = "|~|"  # tmux escapes control characters in format output, so use printable text
@@ -101,8 +100,7 @@ def list_sessions(with_live: bool = True) -> list[dict]:
 
     panes = run("list-panes", "-a", "-F", SEP.join(["#{session_name}", "#{pane_pid}", "#{pane_current_command}",
                                                     "#{pane_current_path}"]), check=False)
-    live = live_claude_processes()
-    open_asks = asks.pending()
+    scan: dict = {}
     for line in panes.splitlines():
         parts = line.split(SEP)
         if len(parts) < 4 or parts[0] not in sessions:
@@ -110,25 +108,10 @@ def list_sessions(with_live: bool = True) -> list[dict]:
         s = sessions[parts[0]]
         s["command"] = s["command"] or parts[2]
         s["cwd"] = parts[3] or s["cwd"]
-        if s["agent"] == "codex":
-            if parts[1].isdigit():
-                _codex_live(s, int(parts[1]))
-            continue
-        if s["agent"] == "opencode":
-            if parts[1].isdigit():
-                _opencode_live(s, int(parts[1]))
-            continue
-        info = _find_claude(int(parts[1]), live) if parts[1].isdigit() else None
-        if info:
-            # The running process is the source of truth: /clear or /resume inside Claude changes the ID.
-            s["claude"] = {"status": info.get("status"), "name": info.get("name"), "pid": info.get("pid")}
-            if info.get("sessionId") and info["sessionId"] != s["claude_id"]:
-                s["claude_id"] = info["sessionId"]
-                run("set-option", "-t", f"={s['name']}:", "@sidus_claude", s["claude_id"], check=False)
-            s["screen_status"] = info.get("status")
-            if any(a["kind"] == "question" for a in open_asks.get(s["claude_id"], [])):
-                s["asking"] = True
-                s["claude"]["status"] = "waiting"   # Claude Code says busy while the question's hook waits
+        # A plain shell counts as Claude's: someone may have started it there.
+        adapter = adapters.for_cli(s["agent"] or "claude")
+        if adapter and parts[1].isdigit():
+            adapter.live(s, int(parts[1]), scan)
     _remember_open(list(sessions.values()))
     return list(sessions.values())
 
@@ -141,49 +124,10 @@ def _launch(raw: str) -> dict:
     return v if isinstance(v, dict) else {}
 
 
-def _opencode_live(s: dict, pane_pid: int) -> None:
-    """OpenCode doesn't say whether it's working, so a running OpenCode process counts as working."""
-    try:
-        proc = psutil.Process(pane_pid)
-        procs = [proc] + proc.children(recursive=True)
-    except psutil.Error:
-        return
-    for p in procs:
-        try:
-            if "opencode" in p.name() or any("opencode" in a for a in p.cmdline()[:2]):
-                s["claude"] = {"status": "busy", "name": None, "pid": p.pid}
-                return
-        except psutil.Error:
-            continue
-
-
-def _codex_live(s: dict, pane_pid: int) -> None:
-    """Finds the Codex process under the pane and the rollout log it has open, which names the session."""
-    try:
-        proc = psutil.Process(pane_pid)
-        procs = [proc] + proc.children(recursive=True)
-    except psutil.Error:
-        return
-    root = str(settings.codex_home / "sessions")
-    for p in procs:
-        try:
-            if "codex" not in p.name():
-                continue
-            files = [f.path for f in p.open_files() if f.path.startswith(root) and "/rollout-" in f.path]
-        except psutil.Error:
-            continue
-        sid = codex_index.session_for_file(files[0]) if files else None
-        sess = codex_index.get(sid) if sid else None
-        s["claude"] = {"status": "busy" if sess and sess.task_open else "idle", "name": None, "pid": p.pid}
-        if sid and sid != s["claude_id"]:
-            s["claude_id"] = sid
-            run("set-option", "-t", f"={s['name']}:", "@sidus_claude", sid, check=False)
-            launch = {k: v for k, v in s["launch"].items() if k != "label"}
-            remember_launch(sid, {"agent": "codex", **launch})
-            # Codex has no --name, so the name typed in Sidus becomes the session's display name.
-            if s["launch"].get("label") and not (all_meta().get(sid) or {}).get("name"):
-                set_meta(sid, name=s["launch"]["label"])
-        return
+def link(session: dict, conversation: str) -> None:
+    """Record which conversation a tab shows."""
+    session["claude_id"] = conversation
+    run("set-option", "-t", f"={session['name']}:", "@sidus_claude", conversation, check=False)
 
 
 def remember_launch(session_id: str, launch: dict) -> None:
@@ -196,20 +140,6 @@ def remember_launch(session_id: str, launch: dict) -> None:
 
 def launch_for(session_id: str) -> dict:
     return (kv_get("session_launch", {}) or {}).get(session_id, {})
-
-
-def _find_claude(pane_pid: int, live: dict[int, dict]) -> dict | None:
-    if not live:
-        return None
-    try:
-        proc = psutil.Process(pane_pid)
-        procs = [proc] + proc.children(recursive=True)
-    except psutil.Error:
-        return None
-    for p in procs:
-        if p.pid in live:
-            return live[p.pid]
-    return None
 
 
 def _remember_open(sessions: list[dict]) -> None:
@@ -270,27 +200,9 @@ def claude_command(extra: list[str], prompt: str = "") -> str:
     return _then_shell(claude, "Claude")
 
 
-CODEX_MODES = {
-    # Codex's sandbox can't run in Docker (no user namespaces). "ask": commands fail in the sandbox and
-    # Codex then asks to run them outside it. "full": no sandbox, commands run without asking.
-    "ask": ["-s", "workspace-write", "-a", "on-request"],
-    "full": ["-s", "danger-full-access", "-a", "on-request"],
-}
-
-
-def opencode_command(args: list[str]) -> str:
-    exe = shutil.which(settings.opencode_cmd) or settings.opencode_cmd
-    if not shutil.which(exe):
-        raise TmuxError("OpenCode isn't installed (npm install -g opencode-ai, or set SIDUS_OPENCODE_CMD).")
-    return _then_shell(" ".join(shlex.quote(a) for a in [exe, *args]), "OpenCode")
-
-
-def codex_command(args: list[str]) -> str:
-    from .providers import codex
-    exe = codex.binary()
-    if not exe:
-        raise TmuxError("Codex isn't installed. Link ChatGPT in Settings first.")
-    return _then_shell(" ".join(shlex.quote(a) for a in [exe, *args]), "Codex")
+def cli_command(exe: str, args: list[str], name: str) -> str:
+    """Shell command that runs a CLI and then leaves a shell behind."""
+    return _then_shell(" ".join(shlex.quote(a) for a in [exe, *args]), name)
 
 
 _new_lock = threading.Lock()
@@ -315,14 +227,13 @@ def _new_session(cwd: str, *, label: str = "", resume: str | None = None, fork: 
     skips Claude Code's bypass-permissions confirmation (scheduled tasks run with nobody watching).
     `extra_args` go on the agent's command line, `extra_env` into its environment (PM tasks use both).
     agent="opencode" runs OpenCode with `model` as provider/model and its config in extra_env OPENCODE_CONFIG;
-    it can't be resumed."""
+    it can't be resumed. `agent` is any CLI that has an adapter in pm/adapters."""
     cwd = os.path.realpath(os.path.expanduser(cwd))
     if not os.path.isdir(cwd):
         raise TmuxError(f"Folder not found: {cwd}")
-    if agent not in ("claude", "codex", "opencode"):
+    adapter = adapters.for_cli(agent)
+    if not adapter or adapter.stub or adapter.cli != agent:
         raise TmuxError(f"Unknown agent: {agent}")
-    if codex_mode not in CODEX_MODES:
-        raise TmuxError(f"Unknown Codex mode: {codex_mode}")
     if name is not None:
         if not valid_name(name) or name in {s["name"] for s in list_sessions(with_live=False)}:
             raise TmuxError(f"Session {name} already exists")
@@ -344,70 +255,13 @@ def _new_session(cwd: str, *, label: str = "", resume: str | None = None, fork: 
     if shell_only:
         command = 'exec "${SHELL:-/bin/bash}" -l'
         launch = {}
-    elif agent == "opencode":
-        if resume:
-            raise TmuxError("OpenCode sessions can't be resumed from Sidus.")
-        if unattended:
-            # `opencode run` exits when the model stops, so Sidus can tell the task ended; the tab keeps its output.
-            args = ["run", "--dir", cwd, *(["-m", model] if model else []), *(extra_args or []),
-                    *(["--title", label] if label else []), *([prompt] if prompt else [])]
-        else:
-            args = [cwd, *(["-m", model] if model else []), *(extra_args or []), *(["--prompt", prompt] if prompt else [])]
-        command = opencode_command(args)
-    elif agent == "codex":
-        launch["codex_mode"] = codex_mode
-        if label and not resume:
-            launch["label"] = label
-        flags = ["--no-daemon", *CODEX_MODES[codex_mode]]
-        if ollama and local_kind == "llamacpp":
-            # A custom provider on llama-server's Responses API.
-            flags += ["-c", 'model_provider="llamacpp"', "-c", 'model_providers.llamacpp.name="llama.cpp"',
-                      "-c", f"model_providers.llamacpp.base_url={json.dumps(ollama['url'].rstrip('/') + '/v1')}"]
-            if ollama.get("api_key"):
-                env["LLAMACPP_API_KEY"] = ollama["api_key"]
-                flags += ["-c", 'model_providers.llamacpp.env_key="LLAMACPP_API_KEY"']
-        elif ollama:
-            env["CODEX_OSS_BASE_URL"] = ollama["url"].rstrip("/") + "/v1"
-            flags += ["-c", 'model_provider="ollama"']
-        if model:
-            flags += ["-m", model]
-        flags += extra_args or []
-        if resume:
-            args = ["fork" if fork else "resume", *flags, "--", resume] + ([prompt] if prompt else [])
-            claude_id = "" if fork else resume
-        else:
-            args = flags + (["--", prompt] if prompt else [])
-        command = codex_command(args)
     else:
-        if ollama:
-            env.update({"ANTHROPIC_BASE_URL": ollama["url"].rstrip("/"),
-                        "ANTHROPIC_AUTH_TOKEN": ollama.get("api_key") or local_kind, "ANTHROPIC_API_KEY": ""})
-            if local_kind == "llamacpp":
-                # Claude Code sends background requests to a Haiku model by name; send them to this one instead.
-                env["ANTHROPIC_DEFAULT_HAIKU_MODEL"] = ollama["model"]
-                # It doesn't know local models' context size and assumes 200k; give it the real one so it
-                # compacts in time.
-                from .providers import ollama as servers
-                n_ctx = servers.context_tokens(ollama, ollama["model"])
-                if n_ctx:
-                    env["CLAUDE_CODE_MAX_CONTEXT_TOKENS"] = str(n_ctx)
-        if resume:
-            claude_id = resume
-            extra = ["--resume", resume] + (["--fork-session"] if fork else [])
-        else:
-            claude_id = str(uuid.uuid4())
-            extra = ["--session-id", claude_id]
-            if label:
-                extra += ["--name", label]
-        if model:
-            extra += ["--model", model]
-        if permission_mode:
-            extra += ["--permission-mode", permission_mode]
-        extra += extra_args or []
-        if unattended and permission_mode == "bypassPermissions":
-            # Otherwise Claude Code stops at a confirmation screen nobody is there to answer.
-            extra += ["--settings", '{"skipDangerousModePermissionPrompt":true}']
-        command = claude_command(extra, prompt)
+        started = adapter.command(adapters.Launch(
+            cwd=cwd, prompt=prompt, label=label, model=model, resume=resume, fork=fork, permission_mode=permission_mode,
+            codex_mode=codex_mode, ollama=ollama, unattended=unattended, extra_args=list(extra_args or [])))
+        command, claude_id = started.command, started.conversation
+        env.update(started.env)
+        launch.update(started.remember)
 
     env.update(extra_env or {})
     env_args = [a for k, v in env.items() for a in ("-e", f"{k}={v}")]

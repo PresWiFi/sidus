@@ -98,7 +98,7 @@ def test_one_task_at_a_time_per_worker(env):
 
 def test_local_worker_without_server_fails_cleanly(env):
     d, r, fake, pct, notes = env
-    d.update_agent("local-coder", {"enabled": True, "runtime": "opencode"})
+    d.update_agent("local-coder", {"enabled": True})
     t = d.create_task("Edit", "e", "local-coder", str(WORKSPACE))
     r.tick()
     assert d.task(t["id"])["status"] == "failed" and "no model server" in d.task(t["id"])["result"]
@@ -106,8 +106,10 @@ def test_local_worker_without_server_fails_cleanly(env):
 
 def test_opencode_local_config(env, monkeypatch):
     d, r, fake, pct, notes = env
-    monkeypatch.setattr(pmrunner.local_servers, "get", lambda sid: {"id": sid, "name": "ZOMBIE", "url": "http://zombie:11434", "kind": "ollama"})
-    d.update_agent("local-coder", {"enabled": True, "runtime": "opencode", "server": "z1"})
+    from sidus.providers import ollama
+    monkeypatch.setattr(ollama, "get", lambda sid: {"id": sid, "name": "ZOMBIE", "url": "http://zombie:11434", "kind": "ollama"})
+    monkeypatch.setattr(ollama, "probe", lambda *a: {"ok": True, "models": [{"name": "qwen3.5:9b-32k"}]})
+    d.update_agent("local-coder", {"enabled": True, "server": "z1"})
     t = d.create_task("Edit", "e", "local-coder", str(WORKSPACE))
     r.tick()
     kw = fake.started[0][1]
@@ -155,10 +157,11 @@ def test_idle_worker_nudged_then_blocked(env):
 def test_exited_worker_without_finish(env):
     d, r, fake, pct, notes = env
     r.capture = lambda name, lines: "Edited cli.py\nAll 9 tests pass.\n"
-    t = d.create_task("A", "a", "principal-engineer", str(WORKSPACE))
+    d.update_agent("builder", {"adapter": "opencode", "auto": "auto", "enabled": True})
+    t = d.create_task("A", "a", "builder", str(WORKSPACE))
     r.tick()
     tab = fake.live[f"task-{t['id']}"]
-    tab.update(claude=None, agent="opencode")
+    tab.update(claude=None)
     r.tick(now=d.task(t["id"])["started"] + 30)
     assert d.task(t["id"])["status"] == "running"         # no exit code yet: still starting
     tab["exit"] = 0
@@ -171,9 +174,10 @@ def test_exited_worker_without_finish(env):
 def test_worker_that_exits_early_failed(env, agent, code):
     d, r, fake, pct, notes = env
     r.capture = lambda name, lines: "Error: 429 rate limit exceeded"
-    t = d.create_task("A", "a", "principal-engineer", str(WORKSPACE))
+    d.update_agent("builder", {"adapter": agent, "auto": "auto", "enabled": True})
+    t = d.create_task("A", "a", "builder", str(WORKSPACE))
     r.tick()
-    fake.live[f"task-{t['id']}"].update(claude=None, agent=agent, exit=code)
+    fake.live[f"task-{t['id']}"].update(claude=None, exit=code)
     r.tick(now=d.task(t["id"])["started"] + 100)
     assert d.task(t["id"])["status"] == "failed" and "429" in d.task(t["id"])["result"]
 

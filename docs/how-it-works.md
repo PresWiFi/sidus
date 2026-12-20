@@ -71,6 +71,23 @@ Every Claude Code and Codex session opens as a chat. The agent still runs as a n
 - **Cards.** Sidus starts Claude with two hooks (`PreToolUse` for questions, `PermissionRequest` for everything else). They pass the request to Sidus through files in `<data>/asks` and wait for your answer. Permission prompts also stay open in the terminal, and you can answer in either place. A question shows only in the chat until you choose **Answer in the terminal**.
 - Sessions started before this version, and Codex, have no hooks. Their prompts show as a copy of the terminal screen with buttons for the keys.
 
+## Workers and platforms
+
+The project manager hands tasks to the workers on the **Team** page. A worker is only settings: name, role, platform, model, cost, approval, allowed folders, tasks at the same time, and on or off. Each task runs in its own tab.
+
+| Platform | Runs | Needs |
+|---|---|---|
+| Claude Code | `claude` | Your Claude plan |
+| Codex | `codex` | Your ChatGPT plan |
+| Local model | OpenCode | An Ollama or llama.cpp server from Settings |
+| OpenRouter | OpenCode | `SIDUS_OPENROUTER_KEY` |
+| OpenCode | OpenCode | A provider set up with `opencode auth login` |
+| Gemini CLI | | Not available yet |
+
+- Sidus only hands a worker tasks in its allowed folders. Workers run without permission prompts, so this doesn't stop one from opening other files.
+- A task fails when its CLI exits with an error, or when it runs longer than `SIDUS_TASK_TIMEOUT_MIN`. Cancelling closes the tab and everything it started.
+- To add a platform, add a module to `sidus/pm/adapters/`. `base.py` describes the interface and `codex.py` is a full example.
+
 ## How sessions work
 
 - **New session** opens a folder picker (limited to `WORKSPACE`). For Claude it starts `claude --session-id <uuid>` inside a new tmux session, and Sidus uses that ID to link the terminal to the conversation log.
@@ -133,6 +150,7 @@ Each `SIDUS_*` variable can also be given under its old name, `HANGAR_*`. The `S
 | `SIDUS_AUTORESTORE` | `false` (`true` in compose) | Resume the sessions that were running when Sidus last stopped. |
 | `SIDUS_CLAUDE_ARGS` | | Extra arguments for every new or resumed session. |
 | `ALLOW_SUDO` (build) | `true` | Docker only: give Claude sudo, with a permission prompt for each sudo command. |
+| `SIDUS_TASK_TIMEOUT_MIN` | `240` | Stop a worker's task after this many minutes. `0` turns it off. |
 | `SIDUS_CLAUDE_CMD` | `claude` | Path to the Claude Code binary. |
 | `SIDUS_GH_CMD` | `gh` | Path to the GitHub CLI, used to link GitHub and clone repos. |
 | `SIDUS_TMUX_SOCKET` | tmux default | Use a specific tmux server socket. |

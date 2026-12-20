@@ -13,6 +13,7 @@ import os
 import sys
 import time
 
+from . import adapters
 from . import db as pmdb
 
 PROTOCOL = "2025-06-18"
@@ -30,8 +31,8 @@ WORKER_TOOLS = [{
 }]
 
 PM_TOOLS = [
-    {"name": "workers", "description": "The workers you can hand tasks to: name, role, model, tier, what they're "
-     "good at, limits, whether a task for them needs the owner's approval right now, open tasks, and how much of "
+    {"name": "workers", "description": "The workers you can hand tasks to: name, role, platform, model, tier, what "
+     "they're good at, limits, which folders they may work in, whether a task for them needs the owner's approval right now, open tasks, and how much of "
      "the Claude and ChatGPT limits is used (percent).", "inputSchema": {"type": "object", "properties": {}}},
     {"name": "delegate", "description": "Hand a task to a worker. Sidus opens a tab for it and posts the result "
      "into this chat when it finishes. The brief must stand on its own: the worker hasn't seen this chat.",
@@ -104,9 +105,11 @@ class Server:
         for a in self.d.agents():
             if a["is_pm"] or not a["enabled"]:
                 continue
-            out.append({"id": a["id"], "name": a["nick"], "role": a["role"], "runtime": a["runtime"],
+            out.append({"id": a["id"], "name": a["nick"], "role": a["role"],
+                        "platform": adapters.get(a["adapter"]).label,
                         "model": a["model"] or "(default)", "tier": a["tier"], "good_at": a["strengths"],
-                        "limits": a["limits"], "needs_approval_now": pmdb.needs_approval(a, self.claude_pct),
+                        "limits": a["limits"], "only_in": a["folders"] or "any workspace folder",
+                        "runs_at_once": a["max_tasks"], "needs_approval_now": pmdb.needs_approval(a, self.claude_pct),
                         "open_tasks": open_by.get(a["id"], [])})
         return {"workers": out, "claude_5h_pct": self.claude_pct, **(self.d.get_meta("usage") or {})}
 

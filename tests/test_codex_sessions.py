@@ -5,6 +5,9 @@ import subprocess
 
 import pytest
 
+from sidus.codex_sessions import codex_index
+from sidus.pm import adapters
+
 from sidus import store, tmux
 from sidus.codex_sessions import CodexIndex, transcript
 from sidus.config import settings
@@ -137,7 +140,6 @@ def api_codex(codex_home, workspace, monkeypatch):
     write(day, rollout(str(workspace)))
     idx = CodexIndex()
     monkeypatch.setattr(app_module, "codex_index", idx)
-    monkeypatch.setattr(tmux, "codex_index", idx)
     return idx
 
 
@@ -200,8 +202,8 @@ def test_codex_label_becomes_name_once_linked(tmux_calls, workspace, monkeypatch
         def open_files(self):
             return [type("F", (), {"path": str(settings.codex_home / "sessions" / f"rollout-x-{SID}.jsonl")})()]
     monkeypatch.setattr(tmux.psutil, "Process", lambda pid: P())
-    monkeypatch.setattr(tmux.codex_index, "get", lambda sid: None)
-    tmux._codex_live(s, 1)
+    monkeypatch.setattr(codex_index, "get", lambda sid: None)
+    adapters.get("codex").live(s, 1, {})
     assert s["claude_id"] == SID
     assert store.all_meta()[SID]["name"] == "My task"
     assert tmux.launch_for(SID) == {"agent": "codex", "codex_mode": "ask"}

@@ -18,6 +18,7 @@ from .providers.api import router as providers_router
 from .schedule_api import router as schedules_router
 from .agents import api as agents
 from .notify.api import router as notify_router
+from .pm.adapters import codex as codex_adapter
 from .pm.api import router as pm_router
 from .chat import MAX_TEXT, router as chat_router
 from .notify.service import notifier
@@ -555,7 +556,7 @@ async def tmux_new(body: NewIn):
         raise HTTPException(400, "Unknown permission mode")
     if body.agent not in ("claude", "codex"):
         raise HTTPException(400, "Unknown agent")
-    if body.codex_mode not in tmux.CODEX_MODES:
+    if body.codex_mode not in codex_adapter.MODES:
         raise HTTPException(400, "Unknown Codex mode")
     if not _inside_workspace(body.cwd):
         raise HTTPException(403, "Outside the configured workspaces (SIDUS_WORKSPACES)")

@@ -33,11 +33,10 @@ def test_agent_validation(d):
     with pytest.raises(ValueError):
         d.update_agent("reviewer", {"color": "red"})
     with pytest.raises(ValueError):
-        d.update_agent("reviewer", {"runtime": "gpt"})
+        d.update_agent("reviewer", {"adapter": "gpt"})
     with pytest.raises(ValueError):
         d.add_agent("Bad Id", {})
-    a = d.add_agent("docs-writer", {"nick": "Lyra", "role": "Docs", "tier": "free", "runtime": "opencode",
-                                    "provider": "openrouter"})
+    a = d.add_agent("docs-writer", {"nick": "Lyra", "role": "Docs", "tier": "free", "adapter": "openrouter"})
     assert a["nick"] == "Lyra" and not a["is_pm"]
     with pytest.raises(ValueError):
         d.delete_agent("project-manager")
