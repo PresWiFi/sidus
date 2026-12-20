@@ -253,6 +253,13 @@ class DB:
         self.x(f"UPDATE tasks SET {','.join(f'{k}=?' for k in fields)} WHERE id=?", [*fields.values(), task_id])
         return self.task(task_id)
 
+    def move_task(self, task_id: int, old: str, new: str) -> bool:
+        """Change a status only if it is still `old`: agents' MCP servers write this database too."""
+        with self.lock:
+            cur = self.con.execute("UPDATE tasks SET status=? WHERE id=? AND status=?", (new, task_id, old))
+            self.con.commit()
+            return cur.rowcount == 1
+
     # ---------- meta ----------
     def set_meta(self, key: str, value) -> None:
         self.x("INSERT INTO meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
@@ -270,6 +277,15 @@ class DB:
     def chat(self, claude_id: str) -> dict | None:
         r = self.q("SELECT * FROM chats WHERE claude_id=?", (claude_id,))
         return r[0] if r else None
+
+    def open_chat(self) -> dict | None:
+        """The PM's current conversation."""
+        r = self.q("SELECT * FROM chats ORDER BY id DESC LIMIT 1")
+        return r[0] if r and not r[0]["ended"] else None
+
+    def task_for(self, conversation: str) -> dict | None:
+        r = self.q("SELECT * FROM tasks WHERE conversation=? ORDER BY id DESC LIMIT 1", (conversation,))
+        return _task(r[0]) if r else None
 
     def end_chat(self, claude_id: str, ended: float, note: str | None, title: str | None) -> None:
         self.chat_seen(claude_id, ended)

@@ -346,10 +346,22 @@ def pm_chat() -> dict:
             "question": question}
 
 
+def restore_options(item: dict) -> dict | bool | None:
+    """How tmux.restore reopens a tab of the PM or a task (see Runner.restore_options)."""
+    return runner().restore_options(item)
+
+
 def open_pm() -> dict:
     """Start the PM's tab if it isn't running."""
-    if not any(x["name"] == pmrunner.PM_SESSION for x in tmux.list_sessions(with_live=False)):
-        tmux.new_session(settings.workspaces[0], **pmrunner.pm_session_kwargs(db(), agents_dir()))
+    tabs = tmux.list_sessions(with_live=False)
+    if not any(x["name"] == pmrunner.PM_SESSION for x in tabs):
+        # Before 0.17.1 a reboot brought the PM's chat back under another name and without its tools. Take it over.
+        chat = db().open_chat()
+        stray = next((x for x in tabs if chat and x["claude_id"] == chat["claude_id"]), None)
+        if stray:
+            tmux.stop(stray["name"])
+        tmux.new_session(settings.workspaces[0], **pmrunner.pm_session_kwargs(db(), agents_dir()),
+                         **({"resume": chat["claude_id"]} if stray else {}))
         db().log("chat", f"{db().pm()['nick']}'s chat started")
     return pm_state()
 

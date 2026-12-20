@@ -9,11 +9,11 @@ from conftest import WORKSPACE
 
 class FakeTmux:
     def __init__(self):
-        self.live, self.started, self.sent = {}, [], []
+        self.live, self.started, self.sent, self.killed = {}, [], [], []
 
     def new_session(self, cwd, **kw):
         self.started.append((cwd, kw))
-        self.live[kw["name"]] = {"name": kw["name"], "claude": {"status": "busy"}}
+        self.live[kw["name"]] = {"name": kw["name"], "claude": {"status": "busy"}, "agent": kw["agent"], "exit": None}
         return {"name": kw["name"], "claude_id": "c-" + kw["name"]}
 
     def list_sessions(self):
@@ -21,6 +21,10 @@ class FakeTmux:
 
     def send_text(self, name, text):
         self.sent.append((name, text))
+
+    def kill(self, name):
+        self.killed.append(name)
+        self.live.pop(name, None)
 
 
 @pytest.fixture
@@ -31,7 +35,8 @@ def env(tmp_path):
     notes = []
     r = pmrunner.Runner(d, tmp_path / "agents", tmp_path / "data", claude_pct=lambda: pct["v"],
                         notify=lambda t, b: notes.append(t), new_session=fake.new_session,
-                        list_sessions=fake.list_sessions, send_text=fake.send_text)
+                        list_sessions=fake.list_sessions, send_text=fake.send_text, kill=fake.kill,
+                        timeout=lambda: 3600)
     return d, r, fake, pct, notes
 
 
@@ -152,10 +157,89 @@ def test_exited_worker_without_finish(env):
     r.capture = lambda name, lines: "Edited cli.py\nAll 9 tests pass.\n"
     t = d.create_task("A", "a", "principal-engineer", str(WORKSPACE))
     r.tick()
-    fake.live[f"task-{t['id']}"]["claude"] = None
+    tab = fake.live[f"task-{t['id']}"]
+    tab.update(claude=None, agent="opencode")
     r.tick(now=d.task(t["id"])["started"] + 30)
+    assert d.task(t["id"])["status"] == "running"         # no exit code yet: still starting
+    tab["exit"] = 0
+    r.tick(now=d.task(t["id"])["started"] + 35)
     got = d.task(t["id"])
     assert got["status"] == "done" and "without calling finish" in got["result"] and "9 tests pass" in got["result"]
+
+
+@pytest.mark.parametrize("agent,code", [("opencode", 1), ("claude", 0), ("claude", 1), ("claude", None)])
+def test_worker_that_exits_early_failed(env, agent, code):
+    d, r, fake, pct, notes = env
+    r.capture = lambda name, lines: "Error: 429 rate limit exceeded"
+    t = d.create_task("A", "a", "principal-engineer", str(WORKSPACE))
+    r.tick()
+    fake.live[f"task-{t['id']}"].update(claude=None, agent=agent, exit=code)
+    r.tick(now=d.task(t["id"])["started"] + 100)
+    assert d.task(t["id"])["status"] == "failed" and "429" in d.task(t["id"])["result"]
+
+
+def test_cancel_closes_the_tab(env):
+    d, r, fake, pct, notes = env
+    t = d.create_task("A", "a", "principal-engineer", str(WORKSPACE))
+    r.tick()
+    d.set_task(t["id"], status="cancelled")
+    r.tick()
+    assert fake.killed == [f"task-{t['id']}"] and d.task(t["id"])["status"] == "cancelled"
+
+
+def test_cancel_while_the_tab_opens(env):
+    d, r, fake, pct, notes = env
+    t = d.create_task("A", "a", "principal-engineer", str(WORKSPACE))
+
+    def slow(cwd, **kw):
+        out = fake.new_session(cwd, **kw)
+        d.set_task(t["id"], status="cancelled")
+        return out
+    r.new_session = slow
+    r.tick()
+    r.tick()
+    assert d.task(t["id"])["status"] == "cancelled" and fake.killed == [f"task-{t['id']}"]
+
+
+def test_task_out_of_time(env):
+    d, r, fake, pct, notes = env
+    t = d.create_task("A", "a", "principal-engineer", str(WORKSPACE))
+    r.tick()
+    r.tick(now=d.task(t["id"])["started"] + 3500)
+    assert d.task(t["id"])["status"] == "running"
+    r.tick(now=d.task(t["id"])["started"] + 3700)
+    assert d.task(t["id"])["status"] == "failed" and "60 minutes" in d.task(t["id"])["result"]
+    assert fake.killed == [f"task-{t['id']}"]
+
+
+def test_blocked_worker_back_at_work_keeps_its_place(env):
+    d, r, fake, pct, notes = env
+    a = d.create_task("A", "a", "principal-engineer", str(WORKSPACE))
+    r.tick()
+    d.set_task(a["id"], status="needs_you")
+    b = d.create_task("B", "b", "principal-engineer", str(WORKSPACE))
+    r.tick()
+    assert d.task(b["id"])["status"] == "queued"
+    fake.live[f"task-{a['id']}"]["claude"]["status"] = "idle"
+    r.tick()
+    assert d.task(b["id"])["status"] == "running"
+
+
+def test_restore_after_reboot(env):
+    d, r, fake, pct, notes = env
+    d.chat_seen("pm-chat")
+    for item in ({"claude_id": "pm-chat", "name": "hg-pm"}, {"claude_id": "other", "name": "pm"}):
+        kw = r.restore_options(item)
+        assert kw["name"] == "pm" and kw["resume"] == item["claude_id"] and "--mcp-config" in kw["extra_args"]
+    t = d.create_task("A", "a", "principal-engineer", str(WORKSPACE))
+    r.tick()
+    item = {"claude_id": f"c-task-{t['id']}", "name": f"task-{t['id']}"}
+    kw = r.restore_options(item)
+    assert kw["name"] == f"task-{t['id']}" and kw["resume"] == item["claude_id"] and "restarted" in kw["prompt"]
+    assert kw["permission_mode"] == "bypassPermissions" and "--mcp-config" in kw["extra_args"]
+    d.set_task(t["id"], status="done")
+    assert r.restore_options(item) is False
+    assert r.restore_options({"claude_id": "mine", "name": "hg-x"}) is None
 
 
 @pytest.fixture

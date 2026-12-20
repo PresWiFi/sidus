@@ -1,7 +1,7 @@
 """Moves PM tasks along. Called every few seconds from app.py; no model is involved here.
 
 waiting -> needs_ok (Blake approves) or queued -> running (a tab opens) -> done / failed / needs_you (the worker
-called finish(), or its tab closed) -> reported (the result was typed into the PM's chat while it was idle).
+called finish(), its CLI ended, its tab closed or it ran out of time) -> reported (the result was typed into the PM's chat while it was idle).
 """
 from __future__ import annotations
 
@@ -24,6 +24,8 @@ IDLE_NUDGE = 60          # a Claude/Codex worker idle this long without finish()
 IDLE_GIVE_UP = 300       # ...and is marked blocked this long after the reminder
 NUDGE = ("If the task is complete, call the sidus finish tool now with your summary. "
          "If you can't go on, call it with status blocked and say what you need.")
+RESUMED = ("[Sidus] The computer restarted while you were on this task. Check what is already done, then carry on. "
+           "Call the sidus finish tool when the task is complete.")
 SIDUS_ROOT = str(Path(__file__).resolve().parents[2])
 QUIET_BEFORE_ROTATE = 30 * 60   # the daily new chat waits until the PM's chat has been quiet this long
 HANDOFF_TIMEOUT = 10 * 60       # give up waiting for the handoff note after this long and start fresh anyway
@@ -43,6 +45,15 @@ def rotate_hour() -> int | None:
         return max(0, min(23, int(v)))
     except ValueError:
         return 4
+
+
+def task_timeout() -> float | None:
+    """Seconds a task may run before Sidus stops it (SIDUS_TASK_TIMEOUT_MIN, default 240; 0 turns it off)."""
+    try:
+        minutes = float(env("TASK_TIMEOUT_MIN") or 240)
+    except ValueError:
+        minutes = 240
+    return minutes * 60 if minutes > 0 else None
 
 
 def day_start(now: float, hour: int) -> float:
@@ -156,11 +167,12 @@ def report_text(t: dict, a: dict | None) -> str:
 class Runner:
     def __init__(self, d: pmdb.DB, base: Path, data_dir: Path, *, claude_pct=lambda: None, usage=dict, notify=None,
                  new_session=tmux.new_session, list_sessions=tmux.list_sessions, send_text=tmux.send_message,
-                 capture=tmux.capture, kill=tmux.kill, pm_cwd: str | None = None,
-                 activity=lambda claude_id: None, title=lambda claude_id: None, rotate_at=rotate_hour):
+                 capture=tmux.capture, kill=tmux.stop, pm_cwd: str | None = None,
+                 activity=lambda claude_id: None, title=lambda claude_id: None, rotate_at=rotate_hour,
+                 timeout=task_timeout):
         self.d, self.base, self.data_dir = d, base, data_dir
         self.kill, self.pm_cwd, self.activity, self.title, self.rotate_at = kill, pm_cwd, activity, title, rotate_at
-        self.usage = usage
+        self.usage, self.timeout = usage, timeout
         self.claude_pct, self.notify = claude_pct, notify or (lambda title, body: None)
         self.new_session, self.list_sessions, self.send_text, self.capture = new_session, list_sessions, send_text, capture
 
@@ -171,8 +183,9 @@ class Runner:
         d.set_meta("claude_pct", pct)
         d.set_meta("usage", self.usage())
         live = {s["name"]: s for s in self.list_sessions()}
+        self._close_cancelled(live)
         self._settle_waiting(pct)
-        self._start_queued(now)
+        self._start_queued(live, now)
         self._watch_running(live, now)
         if not self._report(live):    # the PM is busy with a report this tick
             self._rotate(live, now)
@@ -255,9 +268,48 @@ class Runner:
             else:
                 d.set_task(t["id"], status="queued")
 
-    def _start_queued(self, now: float) -> None:
+    def _stop(self, t: dict) -> None:
+        try:
+            self.kill(t["session"])
+        except tmux.TmuxError as e:
+            self.d.log("task", f"#{t['id']}: couldn't close its tab: {e}", task=t["id"], agent=t["agent"])
+
+    def _close_cancelled(self, live: dict) -> None:
+        for t in self.d.tasks("cancelled"):
+            if t["session"] in live:
+                self._stop(t)
+                live.pop(t["session"])
+
+    def restore_options(self, item: dict) -> dict | bool | None:
+        """After a reboot: new_session arguments that bring the PM's or a running task's tab back with its name and
+        tools. False leaves a finished task's tab closed; None means the tab isn't one of ours."""
+        d, cid = self.d, item["claude_id"]
+        chat = d.open_chat()
+        if item.get("name") == PM_SESSION or (chat and chat["claude_id"] == cid):
+            return {**pm_session_kwargs(d, self.base), "resume": cid}
+        t = d.task_for(cid)
+        if not t:
+            return None
+        a = d.agent(t["agent"])
+        if t["status"] not in ("running", "needs_you") or not a:
+            return False
+        try:
+            kw = start_kwargs(t, a, d, self.base, self.data_dir)
+        except ValueError:
+            return False
+        if t["status"] == "running":
+            d.set_task(t["id"], nudged=None)
+            kw["prompt"] = RESUMED
+        else:
+            kw["prompt"] = ""   # it was waiting for an answer, and still is
+        return {**kw, "resume": cid}
+
+    def _start_queued(self, live: dict, now: float) -> None:
         d = self.d
         busy = {t["agent"] for t in d.tasks("running")}
+        # A blocked worker that got its answer is working again.
+        busy |= {t["agent"] for t in d.tasks("needs_you")
+                 if ((live.get(t["session"]) or {}).get("claude") or {}).get("status") == "busy"}
         for t in sorted(d.tasks("queued"), key=lambda t: t["id"]):
             if t["agent"] in busy:
                 continue  # one task at a time per worker
@@ -270,19 +322,32 @@ class Runner:
                 d.set_task(t["id"], status="failed", finished=now, result=f"Couldn't start: {e}")
                 d.log("task", f"#{t['id']} couldn't start: {e}", task=t["id"], agent=t["agent"])
                 continue
-            d.set_task(t["id"], status="running", started=now, session=started["name"],
-                       conversation=started.get("claude_id"))
+            d.set_task(t["id"], started=now, session=started["name"], conversation=started.get("claude_id"))
+            if not d.move_task(t["id"], "queued", "running"):
+                continue   # cancelled while its tab was opening; the next tick closes the tab
             d.log("task", f"#{t['id']} {t['title']} started: {a['nick']}", task=t["id"], agent=a["id"])
             busy.add(t["agent"])
 
     def _watch_running(self, live: dict, now: float) -> None:
         d = self.d
+        limit = self.timeout()
         for t in d.tasks("running"):
+            if limit and now - (t["started"] or now) > limit:
+                if t["session"] in live:
+                    self._stop(t)
+                d.set_task(t["id"], status="failed", finished=now,
+                           result=f"Stopped after {limit / 60:.0f} minutes without finishing. Its changes so far are "
+                                  "still in the folder.")
+                d.log("task", f"#{t['id']} stopped: out of time", task=t["id"], agent=t["agent"])
+                continue
             if t["session"] in live:
-                agent = (live[t["session"]].get("claude") or {}).get("status")
+                tab = live[t["session"]]
+                if tab.get("claude_id") and tab["claude_id"] != t["conversation"]:
+                    d.set_task(t["id"], conversation=tab["claude_id"])   # Codex's is only known once it runs
+                agent = (tab.get("claude") or {}).get("status")
                 age = now - (t["started"] or now)
                 if not agent and age > 20:
-                    self._ended_or_stuck(t, now)
+                    self._ended_or_stuck(t, tab, now)
                 elif agent == "idle" and age > IDLE_NUDGE:
                     self._idle(t, now)
                 continue
@@ -302,17 +367,25 @@ class Runner:
                             result="The worker stopped without calling finish(). Open the tab to see where it got to.")
             self.d.log("task", f"#{t['id']} stopped without finishing", task=t["id"], agent=t["agent"])
 
-    def _ended_or_stuck(self, t: dict, now: float) -> None:
+    def _ended_or_stuck(self, t: dict, tab: dict, now: float) -> None:
         """No live agent in the tab: stuck on Claude Code's folder trust question, or the agent exited."""
         try:
             screen = self.capture(t["session"], 40)
         except tmux.TmuxError:
             return
         if "trust this folder" not in screen and "Is this a project you created" not in screen:
+            code = tab.get("exit")
+            if code is None and now - (t["started"] or now) < STARTUP_GRACE:
+                return  # still starting
             last = "\n".join(l.rstrip() for l in screen.strip().splitlines()[-15:])
-            self.d.set_task(t["id"], status="done", finished=now,
-                            result="The worker ended without calling finish(). Last lines of its tab:\n" + last)
-            self.d.log("task", f"#{t['id']} ended without finish(); check it", task=t["id"], agent=t["agent"])
+            # `opencode run` exits by itself when the model stops. The others only exit when something went wrong
+            # or someone closed them.
+            ok = code == 0 and tab.get("agent") == "opencode"
+            how = "ended" if ok else f"exited{f' with error code {code}' if code else ''}"
+            self.d.set_task(t["id"], status="done" if ok else "failed", finished=now,
+                            result=f"The worker {how} without calling finish(). Last lines of its tab:\n" + last)
+            self.d.log("task", f"#{t['id']} {how} without finish()" + ("; check it" if ok else ""),
+                       task=t["id"], agent=t["agent"])
             return
         self.d.set_task(t["id"], status="needs_you",
                         result=f"Claude Code is asking whether to trust {t['cwd']}. Open the tab and choose Yes; "

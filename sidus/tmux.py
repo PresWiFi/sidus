@@ -14,6 +14,7 @@ import shlex
 import shutil
 import subprocess
 import threading
+import time
 import uuid
 from pathlib import Path
 
@@ -77,7 +78,8 @@ def _opt(name: str) -> str:
 
 def list_sessions(with_live: bool = True) -> list[dict]:
     fmt = SEP.join(["#{session_name}", "#{session_created}", "#{session_attached}", "#{session_activity}",
-                    _opt("claude"), _opt("label"), "#{session_path}", _opt("agent"), _opt("launch")])
+                    _opt("claude"), _opt("label"), "#{session_path}", _opt("agent"), _opt("launch"),
+                    "#{@sidus_exit}"])
     out = run("list-sessions", "-F", fmt, check=False)
     sessions = {}
     for line in out.splitlines():
@@ -85,11 +87,13 @@ def list_sessions(with_live: bool = True) -> list[dict]:
         if len(parts) < 9:
             continue
         name, created, attached, activity, claude_id, label, path, agent, launch = parts[:9]
+        code = parts[9] if len(parts) > 9 else ""
         sessions[name] = {
             "name": name, "created": int(created or 0), "attached": int(attached or 0),
             "activity": int(activity or 0), "claude_id": claude_id or None, "label": label or None,
             "cwd": path, "sidus": bool(claude_id or label), "claude": None, "command": None,
             "agent": agent or ("claude" if claude_id else None), "launch": _launch(launch),
+            "exit": int(code) if code.isdigit() else None,   # the agent's exit code, once it has ended
         }
     if not sessions or not with_live:
         _remember_open(list(sessions.values()))
@@ -234,6 +238,14 @@ def dismiss_restore() -> None:
     kv_set("restore_candidates", [])
 
 
+def _then_shell(command: str, agent: str) -> str:
+    """The agent's command, then a shell in its place so the tab stays usable. The exit code goes into the tmux
+    option @sidus_exit, where list_sessions finds it."""
+    note = f"{agent} exited. This is a shell in the same folder. Type exit to close the session."
+    return (f"{command}; tmux set-option -t \"$TMUX_PANE\" @sidus_exit $? 2>/dev/null; "
+            f"printf '\\n\\033[2m%s\\033[0m\\n' {shlex.quote(note)}; exec \"${{SHELL:-/bin/bash}}\" -l")
+
+
 LONG_PROMPT = 4000   # characters; tmux refuses commands over about 16 KB
 
 
@@ -251,13 +263,11 @@ def _prompt_word(prompt: str) -> str:
 
 
 def claude_command(extra: list[str], prompt: str = "") -> str:
-    """Shell command that runs Claude and then leaves a shell behind, so the session stays usable."""
     args = asks.with_hooks(shlex.split(settings.claude_base_args) + shlex.split(settings.claude_args) + extra)
     claude = " ".join([shlex.quote(settings.claude_cmd)] + [shlex.quote(a) for a in args])
     if prompt:
         claude += f" -- {_prompt_word(prompt)}"  # "--" so options that take several values can't swallow the prompt
-    note = "Claude exited. This is a shell in the same folder. Type exit to close the session."
-    return f"{claude}; printf '\\n\\033[2m%s\\033[0m\\n' {shlex.quote(note)}; exec \"${{SHELL:-/bin/bash}}\" -l"
+    return _then_shell(claude, "Claude")
 
 
 CODEX_MODES = {
@@ -272,9 +282,7 @@ def opencode_command(args: list[str]) -> str:
     exe = shutil.which(settings.opencode_cmd) or settings.opencode_cmd
     if not shutil.which(exe):
         raise TmuxError("OpenCode isn't installed (npm install -g opencode-ai, or set SIDUS_OPENCODE_CMD).")
-    cmd = " ".join(shlex.quote(a) for a in [exe, *args])
-    note = "OpenCode exited. This is a shell in the same folder. Type exit to close the session."
-    return f"{cmd}; printf '\\n\\033[2m%s\\033[0m\\n' {shlex.quote(note)}; exec \"${{SHELL:-/bin/bash}}\" -l"
+    return _then_shell(" ".join(shlex.quote(a) for a in [exe, *args]), "OpenCode")
 
 
 def codex_command(args: list[str]) -> str:
@@ -282,9 +290,7 @@ def codex_command(args: list[str]) -> str:
     exe = codex.binary()
     if not exe:
         raise TmuxError("Codex isn't installed. Link ChatGPT in Settings first.")
-    cmd = " ".join(shlex.quote(a) for a in [exe, *args])
-    note = "Codex exited. This is a shell in the same folder. Type exit to close the session."
-    return f"{cmd}; printf '\\n\\033[2m%s\\033[0m\\n' {shlex.quote(note)}; exec \"${{SHELL:-/bin/bash}}\" -l"
+    return _then_shell(" ".join(shlex.quote(a) for a in [exe, *args]), "Codex")
 
 
 _new_lock = threading.Lock()
@@ -430,6 +436,30 @@ def kill(name: str) -> None:
     run("kill-session", "-t", f"={name}")
 
 
+def stop(name: str, wait: float = 3) -> None:
+    """Close a tab and everything it started. Closing the tab alone can leave an agent's commands running."""
+    procs: list[psutil.Process] = []
+    for pid in run("list-panes", "-s", "-t", f"={name}", "-F", "#{pane_pid}", check=False).split():
+        try:
+            p = psutil.Process(int(pid))
+            procs += [p, *p.children(recursive=True)]
+        except (psutil.Error, ValueError):
+            continue
+    kill(name)
+    _, left = psutil.wait_procs(procs, timeout=wait)
+    for p in left:
+        try:
+            p.terminate()
+        except psutil.Error:
+            pass
+    _, left = psutil.wait_procs(left, timeout=wait)
+    for p in left:
+        try:
+            p.kill()
+        except psutil.Error:
+            pass
+
+
 def capture(name: str, lines: int = 60) -> str:
     return run("capture-pane", "-p", "-J", "-t", f"={name}:", "-S", f"-{lines}", check=False)
 
@@ -479,17 +509,21 @@ def attach_argv(name: str) -> list[str]:
     return base_cmd() + ["attach-session", "-t", f"={name}"]
 
 
-def restore(resumable=None) -> list[str]:
+def restore(resumable=None, options=None) -> list[str]:
     """Resume the Claude sessions that were open when Sidus last stopped and aren't running now.
-    `resumable` filters out sessions without a conversation log (they have nothing to resume)."""
+    `resumable` filters out sessions without a conversation log (they have nothing to resume). `options(item)` may return new_session arguments for a tab that
+    needs more than a plain resume, or False to leave it closed."""
     started = []
     for item in restore_candidates():
         cid, cwd = item["claude_id"], item.get("cwd")
         if not cwd or not os.path.isdir(cwd) or (resumable and not resumable(cid)):
             continue
+        special = options(item) if options else None
+        if special is False:
+            continue
         try:
-            new_session(cwd, label=item.get("name", "").removeprefix("hg-"), resume=cid,
-                        **resume_options(cid, item.get("agent") or "claude"))
+            new_session(cwd, **(special or {"label": item.get("name", "").removeprefix("hg-"), "resume": cid,
+                                            **resume_options(cid, item.get("agent") or "claude")}))
             started.append(cid)
         except TmuxError:
             continue

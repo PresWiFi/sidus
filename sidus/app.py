@@ -44,7 +44,8 @@ async def lifespan(app: FastAPI):
     await asyncio.to_thread(index.refresh, 0)
     await asyncio.to_thread(tmux.snapshot_for_restore)
     if settings.autorestore:
-        started = await asyncio.to_thread(tmux.restore, _resumable)
+        from .pm import api as pm_api
+        started = await asyncio.to_thread(tmux.restore, _resumable, pm_api.restore_options)
         if started:
             print(f"Restored {len(started)} session(s)", flush=True)
     notifier.start()
@@ -622,7 +623,8 @@ async def tmux_preview(name: str, lines: int = 40):
 
 @app.post("/api/restore")
 async def restore():
-    return {"started": await asyncio.to_thread(tmux.restore, _resumable)}
+    from .pm import api as pm_api
+    return {"started": await asyncio.to_thread(tmux.restore, _resumable, pm_api.restore_options)}
 
 
 @app.post("/api/restore/dismiss")
