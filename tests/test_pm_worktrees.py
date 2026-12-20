@@ -52,6 +52,16 @@ def test_change_commit_merge(repo, tmp_path):
     assert git(repo, "branch", "--list", "sidus/*") == "" and git(repo, "log", "-1", "--format=%an", "HEAD^2").strip() == "Vega"
 
 
+def test_merge_without_a_git_identity(repo, tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.delenv("XDG_CONFIG_HOME", raising=False)
+    t = task(repo, tmp_path)
+    (Path(t["worktree"]) / "x.txt").write_text("x\n")
+    w.commit(t, "Vega", "s")
+    w.merge(t)
+    assert git(repo, "log", "-1", "--format=%cn").strip() == "Sidus"
+
+
 def test_merge_refuses_and_leaves_the_checkout_alone(repo, tmp_path):
     t = task(repo, tmp_path)
     (Path(t["worktree"]) / "app/a.txt").write_text("theirs\n")

@@ -162,8 +162,11 @@ def merge(task: dict) -> str:
     if any(os.path.exists(os.path.join(git("rev-parse", "--absolute-git-dir", cwd=top).strip(), f))
            for f in ("MERGE_HEAD", "rebase-merge", "rebase-apply", "CHERRY_PICK_HEAD")):
         raise GitError(f"{top} is in the middle of another merge or rebase.")
+    who = {}
+    if not git("config", "user.email", cwd=top, ok=(0, 1)).strip():   # git refuses to merge for nobody
+        who = {f"GIT_{x}_{k}": v for x in ("AUTHOR", "COMMITTER") for k, v in (("NAME", "Sidus"), ("EMAIL", "sidus@localhost"))}
     try:
-        git("merge", "--no-ff", "--no-edit", "-m", f"Merge Sidus task #{task['id']}: {task['title']}", task["branch"], cwd=top)
+        git("merge", "--no-ff", "--no-edit", "-m", f"Merge Sidus task #{task['id']}: {task['title']}", task["branch"], cwd=top, env=who)
     except GitError as e:
         clash = git("diff", "--name-only", "--diff-filter=U", cwd=top).split("\n")
         if os.path.exists(os.path.join(git("rev-parse", "--absolute-git-dir", cwd=top).strip(), "MERGE_HEAD")):
