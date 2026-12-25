@@ -227,3 +227,23 @@ def test_page_stamps_static_files_with_version(anon):
     html = anon.get("/").text
     assert f'src="/static/app.js?v={__version__}"' in html and f'href="/static/app.css?v={__version__}"' in html
     assert f'src="/static/vendor/xterm.js?v={__version__}"' in html and "?v=12" not in html
+
+
+# ---------- the sign-in check must look at the path the router uses, not at one built from the Host header ----------
+
+BAD_HOSTS = ["x?", "x#", "x/?", "x/api/login?", "x/api/pm/mcp#"]
+
+
+@pytest.mark.parametrize("root_path", ["", "/sidus"])
+@pytest.mark.parametrize("host", BAD_HOSTS)
+@pytest.mark.parametrize("method,path", [("GET", "/api/sessions"), ("POST", "/api/onboarding/done")])
+def test_host_header_cannot_skip_sign_in(method, path, host, root_path):
+    c = TestClient(app, headers={"Host": host, "X-Sidus": "1"}, root_path=root_path)
+    for prefix in {"", root_path}:
+        assert c.request(method, prefix + path).status_code == 401
+
+
+@pytest.mark.parametrize("host", BAD_HOSTS)
+def test_host_header_cannot_skip_csrf_check(client, host):
+    del client.headers["X-Sidus"]
+    assert client.post("/api/onboarding/done", headers={"Host": host}).status_code == 403

@@ -9,19 +9,22 @@ How each CLI starts and how to see what it is doing is in pm/adapters.
 """
 from __future__ import annotations
 
+import copy
 import json
 import os
 import re
 import shlex
 import subprocess
+import time
 import threading
 import uuid
 from pathlib import Path
 
 import psutil
 
-from . import asks
+from . import asks, context, store
 from .pm import adapters
+from .pm.db import printable
 from .config import settings
 from .store import kv_get, kv_set
 
@@ -75,10 +78,35 @@ def _opt(name: str) -> str:
     return f"#{{?@sidus_{name},#{{@sidus_{name}}},#{{@hangar_{name}}}}}"
 
 
+class _Listing:
+    """One listing at a time. Callers that arrive during one share the next, which starts after they asked."""
+
+    def __init__(self) -> None:
+        self.lock = threading.Lock()
+        self.started = 0
+        self.last: tuple[int, list[dict]] = (0, [])
+
+
+_listings = {True: _Listing(), False: _Listing()}
+
+
 def list_sessions(with_live: bool = True) -> list[dict]:
+    shared = _listings[with_live]
+    asked = shared.started
+    with shared.lock:
+        number, result = shared.last
+        if number <= asked:   # none that started after this call has finished
+            shared.started = number = shared.started + 1
+            result = _list_sessions(with_live)
+            shared.last = (number, result)
+        return copy.deepcopy(result)   # callers change what they get
+
+
+def _list_sessions(with_live: bool) -> list[dict]:
     fmt = SEP.join(["#{session_name}", "#{session_created}", "#{session_attached}", "#{session_activity}",
                     _opt("claude"), _opt("label"), "#{session_path}", _opt("agent"), _opt("launch"),
-                    "#{@sidus_exit}"])
+                    "#{@sidus_exit}", "#{@sidus_project}",
+                    "#{@sidus_input}"])
     out = run("list-sessions", "-F", fmt, check=False)
     sessions = {}
     for line in out.splitlines():
@@ -87,10 +115,15 @@ def list_sessions(with_live: bool = True) -> list[dict]:
             continue
         name, created, attached, activity, claude_id, label, path, agent, launch = parts[:9]
         code = parts[9] if len(parts) > 9 else ""
+        project = parts[10] if len(parts) > 10 else ""
+        project = int(project) if project.isdigit() else None
+        if project and claude_id:
+            store.inherit_project(claude_id, project)
+        typed = parts[11] if len(parts) > 11 else ""
         sessions[name] = {
             "name": name, "created": int(created or 0), "attached": int(attached or 0),
-            "activity": int(activity or 0), "claude_id": claude_id or None, "label": label or None,
-            "cwd": path, "sidus": bool(claude_id or label), "claude": None, "command": None,
+            "activity": max(int(activity or 0), int(typed) if typed.isdigit() else 0), "claude_id": claude_id or None, "label": label or None,
+            "cwd": path, "project_id": project, "sidus": bool(claude_id or label), "claude": None, "command": None,
             "agent": agent or ("claude" if claude_id else None), "launch": _launch(launch),
             "exit": int(code) if code.isdigit() else None,   # the agent's exit code, once it has ended
         }
@@ -128,6 +161,28 @@ def link(session: dict, conversation: str) -> None:
     """Record which conversation a tab shows."""
     session["claude_id"] = conversation
     run("set-option", "-t", f"={session['name']}:", "@sidus_claude", conversation, check=False)
+    if session.get("project_id"):
+        store.inherit_project(conversation, session["project_id"])
+
+
+def set_project(name: str, project_id: int | None) -> None:
+    run("set-option", "-t", f"={name}:", "@sidus_project", str(project_id or ""), check=False)
+
+
+def _one_system_prompt(args: list[str]) -> list[str]:
+    """Claude Code takes one --append-system-prompt, so several are joined."""
+    flag, rest, prompts, i = "--append-system-prompt", [], [], 0
+    while i < len(args):
+        if args[i] == flag and i + 1 < len(args):
+            prompts.append(args[i + 1])
+            i += 2
+        elif args[i].startswith(flag + "="):
+            prompts.append(args[i].split("=", 1)[1])
+            i += 1
+        else:
+            rest.append(args[i])
+            i += 1
+    return [*rest, flag, "\n\n".join(prompts)] if prompts else rest
 
 
 def remember_launch(session_id: str, launch: dict) -> None:
@@ -193,23 +248,30 @@ def _prompt_word(prompt: str) -> str:
 
 
 def _in_box(exe: str, args: list[str], box, names) -> str:
-    return (box.prefix(names) + " " if box else "") + " ".join(shlex.quote(a) for a in [exe, *args])
+    return ((box.limited_prefix(names) if getattr(box, "scope", None) else box.prefix(names)) + " " if box else "") + " ".join(shlex.quote(a) for a in [exe, *args])
+
+
+def _with_proxy(command: str, box) -> str:
+    return box.with_proxy(command) if getattr(box, "net", None) else command
 
 
 def claude_command(extra: list[str], prompt: str = "", box=None, names=()) -> str:
-    args = shlex.split(settings.claude_base_args) + shlex.split(settings.claude_args) + extra
-    if not box:   # the hooks hand questions to the chat through files a sandbox can't reach
+    args = _one_system_prompt(shlex.split(settings.claude_base_args) + shlex.split(settings.claude_args) + extra)
+    if not box:   # the hooks hand questions to the chat through files a worker's sandbox can't reach
         args = asks.with_hooks(args)
+    elif box.chat:
+        args = asks.with_hooks(args, box.asks)
     claude = _in_box(box.tool(settings.claude_cmd) if box else settings.claude_cmd, args, box, names)
     if prompt:
         claude += f" -- {_prompt_word(prompt)}"  # "--" so options that take several values can't swallow the prompt
-    return _then_shell(claude, "Claude")
+    claude = _with_proxy(claude, box)
+    return box.run(claude) if box and box.chat else _then_shell(claude, "Claude")
 
 
 def cli_command(exe: str, args: list[str], name: str, box=None, names=()) -> str:
     """Shell command that runs a CLI and then leaves a shell behind. `box` runs it in a sandbox (pm/sandbox.py), where
     it only gets the environment variables in `names`."""
-    return _then_shell(_in_box(exe, args, box, names), name)
+    return _then_shell(_with_proxy(_in_box(exe, args, box, names), box), name)
 
 
 _new_lock = threading.Lock()
@@ -226,7 +288,8 @@ def _new_session(cwd: str, *, label: str = "", resume: str | None = None, fork: 
                  model: str = "", permission_mode: str = "", shell_only: bool = False, prompt: str = "",
                  agent: str = "claude", codex_mode: str = "ask", ollama: dict | None = None,
                  name: str | None = None, task: str | None = None, unattended: bool = False,
-                 extra_args: list[str] | None = None, extra_env: dict | None = None, box=None) -> dict:
+                 extra_args: list[str] | None = None, extra_env: dict | None = None, box=None,
+                 project_id: int | None = None) -> dict:
     """Start Claude, Codex, or a plain shell in a new tmux session. `prompt` is sent as the opening message.
     `ollama` is {"server": id, "url": base url, "model": name, "kind": "ollama" | "llamacpp", "api_key": ""}
     to run the agent on a local model server's model.
@@ -234,7 +297,9 @@ def _new_session(cwd: str, *, label: str = "", resume: str | None = None, fork: 
     skips Claude Code's bypass-permissions confirmation (scheduled tasks run with nobody watching).
     `extra_args` go on the agent's command line, `extra_env` into its environment (PM tasks use both).
     agent="opencode" runs OpenCode with `model` as provider/model and its config in extra_env OPENCODE_CONFIG;
-    it can't be resumed. `agent` is any CLI that has an adapter in pm/adapters."""
+    it can't be resumed. `agent` is any CLI that has an adapter in pm/adapters.
+    `project_id` puts the chat in a project; a resumed or forked chat stays in its own. Only Claude Code gets the
+    project's instructions and the context files' paths."""
     cwd = os.path.realpath(os.path.expanduser(cwd))
     if not os.path.isdir(cwd):
         raise TmuxError(f"Folder not found: {cwd}")
@@ -258,6 +323,18 @@ def _new_session(cwd: str, *, label: str = "", resume: str | None = None, fork: 
             launch["ollama"]["kind"] = local_kind
         model = ollama["model"]
     claude_id = ""
+    if project_id is None and resume:
+        project_id = store.project_of(resume)
+    project = store.project(project_id)
+    extra_args = list(extra_args or [])
+    if project and project["instructions"] and agent == "claude":
+        extra_args += ["--append-system-prompt",
+                       f"Instructions for the project \"{project['name']}\":\n{project['instructions']}"]
+    # Chats only: scheduled and worker tasks (unattended, sandboxed) get what their own prompt says.
+    if agent == "claude" and not (shell_only or unattended or box and not box.chat):
+        lines = context.prompt_lines(project)
+        if lines:
+            extra_args += ["--append-system-prompt", lines]
 
     if shell_only:
         command = 'exec "${SHELL:-/bin/bash}" -l'
@@ -265,7 +342,7 @@ def _new_session(cwd: str, *, label: str = "", resume: str | None = None, fork: 
     else:
         started = adapter.command(adapters.Launch(
             cwd=cwd, prompt=prompt, label=label, model=model, resume=resume, fork=fork, permission_mode=permission_mode,
-            codex_mode=codex_mode, ollama=ollama, unattended=unattended, extra_args=list(extra_args or []),
+            codex_mode=codex_mode, ollama=ollama, unattended=unattended, extra_args=extra_args,
             extra_env=dict(extra_env or {}), box=box))
         command, claude_id = started.command, started.conversation
         env.update(started.env)
@@ -275,6 +352,11 @@ def _new_session(cwd: str, *, label: str = "", resume: str | None = None, fork: 
     env_args = [a for k, v in env.items() for a in ("-e", f"{k}={v}")]
     run("new-session", "-d", "-s", name, "-c", cwd, "-x", "200", "-y", "50", *env_args, "bash", "-lc", command)
     target = f"={name}:"  # set-option takes a pane target; "=" means exact name match
+    if project:
+        set_project(name, project["id"])
+        if claude_id:
+            # A fork starts under the original's ID; its own one inherits from the tab.
+            store.inherit_project(claude_id, project["id"])
     if claude_id:
         run("set-option", "-t", target, "@sidus_claude", claude_id, check=False)
         if agent == "claude" and not fork:
@@ -328,13 +410,20 @@ def capture(name: str, lines: int = 60) -> str:
     return run("capture-pane", "-p", "-J", "-t", f"={name}:", "-S", f"-{lines}", check=False)
 
 
+def _used(name: str) -> None:
+    """Note when input was sent: send-keys and paste-buffer don't move tmux's session_activity."""
+    run("set-option", "-t", f"={name}:", "@sidus_input", str(int(time.time())), check=False)
+
+
 def send_text(name: str, text: str, enter: bool = True) -> None:
     """Paste text into the session as one bracketed paste (multi-line safe), then press Enter."""
+    text = printable(text)
     if text:
         run("load-buffer", "-b", "sidus-send", "-", input=text)
         run("paste-buffer", "-p", "-d", "-b", "sidus-send", "-t", f"={name}:")
     if enter:
         run("send-keys", "-t", f"={name}:", "Enter")
+    _used(name)
 
 
 PASTE_LINES, PASTE_CHARS = 3, 400   # Claude Code takes a paste up to about this size as typed text
@@ -344,6 +433,7 @@ BURST = 150                         # characters per keystroke burst; a big burs
 def send_message(name: str, text: str) -> None:
     """Send a message as the person's own words. Claude Code marks longer pastes as pasted material, which it
     doesn't treat as instructions, so those are typed instead, with Ctrl+J for line breaks."""
+    text = printable(text)
     agent = run("display-message", "-p", "-t", f"={name}:", _opt("agent"), check=False).strip()
     if agent != "claude" or (text.count("\n") < PASTE_LINES and len(text) <= PASTE_CHARS):
         return send_text(name, text)
@@ -359,6 +449,7 @@ def send_message(name: str, text: str) -> None:
     if text.split()[-1].startswith("@"):
         run("send-keys", "-t", target, "Space")   # closes the file suggestions, which would take the Enter
     run("send-keys", "-t", target, "Enter")
+    _used(name)
 
 
 def send_key(name: str, key: str) -> None:
@@ -367,6 +458,7 @@ def send_key(name: str, key: str) -> None:
     if key not in allowed:
         raise TmuxError(f"Key not allowed: {key}")
     run("send-keys", "-t", f"={name}:", key)
+    _used(name)
 
 
 def attach_argv(name: str) -> list[str]:

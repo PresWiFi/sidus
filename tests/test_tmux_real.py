@@ -49,3 +49,18 @@ def test_stop_ends_what_the_agent_started(tab, tmp_path):
     tmux.stop(name, wait=1)
     until(lambda: not psutil.pid_exists(child) or psutil.Process(child).status() == psutil.STATUS_ZOMBIE)
     assert name not in {s["name"] for s in tmux.list_sessions()}
+
+
+@pytest.mark.parametrize("send", [lambda n: tmux.send_text(n, "hello"),
+                                  lambda n: tmux.send_message(n, "hello"),
+                                  lambda n: tmux.send_key(n, "Escape")], ids=["text", "message", "key"])
+def test_sent_input_counts_as_activity(tab, send):
+    name = tab("sleep 60\n")
+
+    def activity():
+        return next(s for s in tmux.list_sessions() if s["name"] == name)["activity"]
+
+    before = activity()
+    time.sleep(1.1)   # tmux times are whole seconds
+    send(name)
+    assert activity() > before

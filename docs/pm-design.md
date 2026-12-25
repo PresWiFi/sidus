@@ -1,12 +1,12 @@
 # Sidus 1.0: PM and workers (design)
 
-Status: draft for review, 2026-12-17. Nothing here is built yet.
+Design of 2026-12-17, updated 2026-12-24. Most of it is built. Not built: the full-text search (FTS5, Ctrl+K), the Memory browser and Pipelines. The sections below are the original design; [how-it-works.md](how-it-works.md) describes the current behaviour. Added since: [goals, planning, board and webhooks](#goals-planning-board-and-webhooks).
 
 ## Goal
 
 You talk to one agent, the PM. It answers questions, keeps the docs current, and hands tasks to whichever worker fits best: free or paid OpenRouter models, local models on a GPU, Codex, or Claude. Each handoff is its own Sidus tab you can watch or take over. Everything (chats, tasks, results, costs, agent runs, notes) can be looked up later from one search box.
 
-Borrowed from ClawPort: Org Map, Agent Detail, Memory Browser, Activity Console with a floating live feed, Cost Dashboard, Pipelines, themes. Not borrowed: Kanban, the OpenClaw gateway.
+Borrowed from ClawPort: Org Map, Agent Detail, Memory Browser, Activity Console with a floating live feed, Cost Dashboard, Pipelines, themes. Not borrowed: the OpenClaw gateway. Kanban was left out at first; a [board](#goals-planning-board-and-webhooks) was added later.
 
 ## Why not Team again
 
@@ -14,7 +14,7 @@ Team (0.7–0.8) worked from goals and phases in the background and went unused.
 
 - Chat first. The PM is a normal chat; nothing happens out of sight. Every handoff opens a visible tab.
 - Cheap work goes to free and local models. Claude does the PM job and only the tasks that need it.
-- No phases, plans or approvals unless a task costs money.
+- No phases, plans or approvals unless a task costs money. [Planning](#goals-planning-board-and-webhooks) is optional and off by default.
 
 ## Pieces
 
@@ -54,6 +54,7 @@ Sidus ships a starter set of workers and you edit them in Settings. Each worker 
   - `cancel(id)`, `retry(id, worker=)`.
   - `search(query)`: the same search as the UI.
 - Its instructions: answer directly when it can; delegate when the work is more than a quick answer; write a brief that stands alone (the worker has none of the chat); check each result before telling you it's done; update the project's context file after each finished task.
+- Sandbox (2026-12-23, optional): the chat runs in the workers' bubblewrap box with its own mounts. Projects are read-only, so every project edit goes to a worker. See [security.md](security.md#project-manager-sandbox).
 - Context control: the PM session is replaced each day (or when its context passes a set size) with a short handoff note, so it doesn't grow without limit. Past PM days stay searchable.
 
 ### Tasks
@@ -90,12 +91,27 @@ No build step, as today: plain JS, no React. The Org Map is a small tree drawn w
 
 Themes: Dark, Light, System, plus one or two more if they're cheap to do. Colours become CSS variables first, which also cleans up the current stylesheet.
 
+## Goals, planning, board and webhooks
+
+**Planning** (Settings > Automation, off by default, web sign-in only):
+
+- Goals have milestones; a sprint is a milestone with dates. Status is `open`, `done` or `dropped`.
+- Milestones, priority (1 to 3, 1 most urgent) and due dates can be set on tasks and backlog items.
+- Priority, then due date, orders queued tasks, after answer tasks. It changes no approval, budget or hold.
+- Due dates only notify: once within 24 hours and once when overdue. The morning briefing lists them.
+- The project manager's own chat gets `goals`, `goal_save` and `milestone_save`, and planning fields on `delegate`. It can't delete, or close a milestone with unfinished tasks.
+- **Board** (`#/board`): backlog items and tasks in Planned, Waiting, Running, Needs you, Checking and Done, filtered by milestone, with progress. Columns follow the task's state; nothing is dragged.
+
+**Events.** Task status and merge changes, milestones done or overdue and new items waiting for you are stored as structured rows in `pm.db`.
+
+**Outgoing webhooks** (off by default) send some of those events to one URL, signed. See [integrations.md](integrations.md#outgoing-webhooks) and [n8n.md](n8n.md). **Incoming webhooks** (off by default) record a delivery in the board's Inbox or start one read-only scheduled task: see [integrations.md](integrations.md#incoming-webhooks).
+
 ## Open questions
 
 1. **Worker runtime for non-Claude models.** Claude Code can point at OpenRouter (`ANTHROPIC_BASE_URL=https://openrouter.ai/api`), but OpenRouter says only Anthropic models are supported that way, and tool calls from other models are reported to fail. Candidates: Codex with OpenRouter as a custom provider, or OpenCode (a terminal coding agent that supports OpenRouter and Ollama directly and runs fine in a tmux tab). Stage 1 tests all three on the same small task.
 2. **ZOMBIE's GPU.** The homelab inventory has no Ollama on ZOMBIE. The Ollama it lists is on lab-pve (T1200, 4 GB), too small for agent work. Sidus is internet-facing, and the command center's rule is never to give it more access. Reaching ZOMBIE means Blake confirming Ollama runs there and approving a path from CT 110 to ZOMBIE port 11434 (Tailscale ACL or firewall rule). That's an approval-class change and gets a command center proposal.
 3. **ZOMBIE runs both Ollama and llama.cpp** (Blake, 2026-12-17): two local workers.
-4. **OpenRouter key.** The existing key is shared by Ticklight, Pitstop, CardShop and Startup Lab. Sidus should get its own key with a monthly spend limit set on OpenRouter, so costs per key are clear and a runaway worker can't drain the others. Blake creates it (agreed 2026-12-17) and puts it in `sidus.env`.
+4. **OpenRouter key.** The existing key is shared by other projects. Sidus should get its own key with a monthly spend limit set on OpenRouter, so costs per key are clear and a runaway worker can't drain the others. Blake creates it (agreed 2026-12-17) and puts it in `sidus.env`.
 
 ## Stage 1 results (2026-12-17)
 

@@ -1,0 +1,23 @@
+{
+  "id": "content",
+  "version": 1,
+  "name": "Content publishing",
+  "summary": "Plan, write and publish articles, a newsletter or a blog at a steady pace.",
+  "workers": [
+    {"role": "Content researcher", "nick": "Regulus", "strengths": "Topic ideas, source material and outlines, with a source for every claim."},
+    {"role": "Content writer", "nick": "Spica", "strengths": "Drafts from an outline, in the agreed voice and length."},
+    {"role": "Copy editor", "nick": "Izar", "strengths": "Structure, clarity, spelling and consistency of finished drafts."}
+  ],
+  "goals": [
+    {
+      "title": "Publish on a steady schedule",
+      "note": "Know the audience, keep a few pieces ready, and publish at a pace that can be kept up.",
+      "milestones": [
+        {"title": "Audience and topics chosen", "note": "Who reads it, what they get from it, the main topics and a short style guide."},
+        {"title": "First pieces drafted", "note": "Three pieces are written and edited, ready for the owner to read."},
+        {"title": "First piece published", "note": "The owner has approved it and it is live where the readers are."},
+        {"title": "First month kept up", "note": "Four weeks on schedule, with notes on what was read most and what to do next."}
+      ]
+    }
+  ]
+}

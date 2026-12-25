@@ -4,6 +4,7 @@ Work on a plan (Claude, ChatGPT) costs tokens out of its limits, not money, so t
 from __future__ import annotations
 
 from . import adapters
+from .db import reviewed_task
 
 
 def runs(d, since: float = 0, so_far=lambda t: None) -> list[dict]:
@@ -11,7 +12,7 @@ def runs(d, since: float = 0, so_far=lambda t: None) -> list[dict]:
     that is still running."""
     agents = {a["id"]: a for a in d.agents()}
     out = []
-    for t in d.tasks(limit=1_000_000):
+    for t in d.tasks(limit=1_000_000, scripts="all"):
         now = {"agent": t["agent"], "ran_as": t["ran_as"], "started": t["started"], "ended": t["finished"],
                "tokens": t["tokens"], "cost_usd": t["cost_usd"]}
         if t["tokens"] is None and t["started"] and not t["finished"]:
@@ -22,7 +23,7 @@ def runs(d, since: float = 0, so_far=lambda t: None) -> list[dict]:
             a = agents.get(r["agent"])
             # Tasks from before 0.21 didn't note it; the worker's settings now are the best guess.
             ran = r.get("ran_as") or ({k: a[k] for k in ("adapter", "model", "tier")} if a else {"adapter": "", "model": "", "tier": "plan"})
-            out.append({"task": t["review_of"] or t["id"], "own": t["id"], "agent": r["agent"], **ran, "started": r["started"],
+            out.append({"task": reviewed_task(t, d.task) or t["id"], "own": t["id"], "conversation": bool(t["thread"]), "agent": r["agent"], **ran, "started": r["started"],
                         "ended": r.get("ended"), "tokens": r.get("tokens"), "cost_usd": r.get("cost_usd")})
     return out
 
@@ -43,6 +44,8 @@ def _by(rows: list[dict], key) -> dict:
 
 
 def _label(adapter: str) -> str:
+    if adapter == "script":
+        return "Script (no model)"
     try:
         return adapters.get(adapter).label
     except ValueError:
@@ -64,12 +67,13 @@ def summary(d, since: float = 0, chat_tokens=lambda claude_id: None, so_far=lamb
     platforms = [{"platform": _label(p), "tier": tier, **_sum(rs)}
                  for (p, tier), rs in _by(both, lambda r: (r["adapter"], r["tier"])).items()]
     tasks = []
-    for i, rs in _by(rows, lambda r: r["task"]).items():
+    talk = [r for r in rows if r["conversation"]]
+    for i, rs in _by([r for r in rows if not r["conversation"]], lambda r: r["task"]).items():
         t = d.task(i)
         if t:
             tasks.append({"id": i, "title": t["title"], "status": t["status"], "started": min(r["started"] for r in rs),
                           "agents": list(dict.fromkeys(r["agent"] for r in sorted(rs, key=lambda r: r["started"]))),
                           "reviews": len({r["own"] for r in rs} - {i}), **_sum(rs)})
     size = lambda x: (-x["cost_usd"], -x["tokens"])  # noqa: E731
-    return {"total": _sum(both), "tiers": {tier: _sum(rs) for tier, rs in _by(both, lambda r: r["tier"]).items()},
+    return {"total": _sum(both), "conversations": _sum(talk), "tiers": {tier: _sum(rs) for tier, rs in _by(both, lambda r: r["tier"]).items()},
             "workers": sorted(workers, key=size), "platforms": sorted(platforms, key=size), "tasks": sorted(tasks, key=size)}

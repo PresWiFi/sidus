@@ -1,8 +1,21 @@
-# Agents
+# Scheduled tasks on the Team (formerly Agents)
 
-The **Agents** page shows jobs that run on their own, usually from cron: what ran and when, whether it worked, its output, and what each job says it did. Items that need you are listed at the top, and the sidebar link shows how many there are.
+Every job that runs on its own is a scheduled task with an owner from the Team. Each member's card and page lists theirs: name, group, schedule, last run, runs today, last event, what needs you (with a reply box), and **Run now**, **Pause** and **Edit**. Jobs with no owner are under **Unassigned** on the Team page. The badge on **Team** counts what needs you and what is failing. `#/agents` addresses redirect to the owner's page.
 
-Agents uses no tokens and runs nothing in the background. Jobs write to a small SQLite database (`<data>/agents.db`). Sidus reads that database and the crontab only while the page is open (every 10 seconds), plus two small counts for the sidebar badge.
+There are two modes:
+
+- **Script**: a fixed command run through `sidus-run`. No model, no tokens. Each run of an owned task is also listed as a finished task (Tasks and Activity show the latest one per schedule; Costs counts all, with 0 tokens).
+- **Agent**: each time it is due, Sidus makes an ordinary task for the owner from the brief. It follows the worker's approval setting, fallbacks and plan limits, and Claude work waits while usage is at 70% or unknown (the daily check's hold). Each run is capped (default 60,000 tokens and 20 minutes). After 3 failures in a row the task pauses itself and sends a notification. The worker has `report` and `replies` tools that work like `sidus-run event` and `sidus-run replies`. A Polaris-owned run starts without approval.
+
+A time that comes while the last run is still going is skipped and logged. A time missed while Sidus was down runs once. Schedules are every N minutes, daily, weekly or a cron expression.
+
+## Existing cron jobs
+
+Jobs already known to Sidus (in `agents.db` or a `sidus-run` crontab line) become script tasks with no owner and a suggested one. Confirm it or leave it unassigned on the Team page. Nothing else changes: crontab lines, `sidus-run`, `flock`, history and output stay as they are, and cron keeps starting them. While a crontab line runs a job, its schedule, command and mode can't be edited in Sidus.
+
+A script task made in Sidus with a schedule is started by Sidus itself (no crontab line is written), with cron's environment.
+
+Jobs write to `<data>/agents.db`; templates are in `<data>/pm.db`.
 
 ## Track a job
 
@@ -17,7 +30,7 @@ Run the job through `sidus-run` and give it a short name (a-z, 0-9, `.`, `_`, `-
 
 `sidus-run` runs the command and records the start time, end time, exit code and output. The output is also passed through, so an existing log file keeps filling, and the job's exit code is passed back to cron. Put `sidus-run` inside `flock`. That way, a run skipped because the previous one is still going isn't recorded as a failure.
 
-The page lists the other jobs in your crontab under **Other cron jobs**, each with a suggested line you can copy.
+The Team page lists the other jobs in your crontab under **Other cron jobs**, each with a suggested line you can copy.
 
 `sidus-run` is a small script that Sidus writes to `<data>/bin/sidus-run` each time it starts. The Proxmox install links it to `/usr/local/bin/sidus-run`. On other installs, run `python -m sidus install-sidus-run` once as root, or use `<data>/bin/sidus-run`.
 
@@ -53,7 +66,7 @@ Levels:
 
 ## Ask a question and read the answer
 
-An agent can ask you something and wait for your answer, typed on the Agents page:
+An agent can ask you something and wait for your answer, typed on the Team page:
 
 ```python
 from report import report, replies
@@ -71,18 +84,9 @@ From a shell: `sidus-run event --reply "Which niche?"` and `sidus-run replies` (
 - Your replies show in **Activity**, marked "not read yet" until the agent reads them.
 - Sidus only stores and delivers the text. The agent decides what to do with it.
 
-## What the page shows
+## A task's page
 
-- **Needs you**: undismissed `attention` and `error` events, and agents whose last run failed. A failing agent leaves the list after its next successful run.
-- **Agents**, grouped by project folder. Each row shows:
-  - its status (OK, running, failing, paused)
-  - its schedule and next run
-  - its last run, and how many runs and failures it had today
-  - the last thing it reported
-- **Activity**: events from all agents and failed runs, newest first.
-- **An agent's page**:
-  - its runs, with output, events, and any Claude Code or Codex sessions that started in its folder during the run (for example `claude -p`), with their token counts
-  - Quiet runs (finished OK with no output and no events) are hidden until you tick **Show quiet runs**.
+Click a task's name for its runs, with output, events, and any Claude Code or Codex sessions that started in its folder during the run. Quiet runs (OK, no output, no events) are hidden until you tick **Show quiet runs**. **Delete** removes a task that isn't in the crontab, with its history.
 
 ## Run now and Pause
 
@@ -91,6 +95,6 @@ From a shell: `sidus-run event --reply "Which niche?"` and `sidus-run replies` (
 
 ## Limits
 
-- Sidus reads the crontab of the user it runs as, plus `/etc/crontab` and `/etc/cron.d`. In Docker that's the container's cron, not the host's, so Agents is most useful with the Proxmox or native install.
+- Sidus reads the crontab of the user it runs as, plus `/etc/crontab` and `/etc/cron.d`. In Docker that's the container's cron, not the host's, so this is most useful with the Proxmox or native install.
 - Runs and events are kept for 30 days. A run's saved output is cut to its first 32 KB and last 224 KB.
 - A run whose `sidus-run` process disappears (killed, or the machine restarted) is shown as **Lost**.

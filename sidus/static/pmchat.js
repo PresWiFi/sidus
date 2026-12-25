@@ -29,6 +29,7 @@
   function chatView(pastId = null) {
     setMain(`<div class="topbar pc-top"><button class="icon-btn only-mobile" data-act="menu" aria-label="Open menu">☰</button>
         <span class="pc-who" id="pc-who"></span>
+        <select id="pc-project" aria-label="Project of this chat" title="Project of this chat" hidden></select>
         ${pastId ? `<a class="btn small ghost" href="#/pm/history">History</a><a class="btn small" href="#/pm">Current chat</a>`
           : `<button type="button" class="btn small ghost" id="pc-new-chat" title="Writes a handoff note, then starts fresh">New chat</button>
         <a class="btn small ghost" href="#/pm/history">History</a>
@@ -36,24 +37,41 @@
       <div id="pc-root" class="pc-root"></div>`);
     const pm = (d) => d?.pm || state.pm?.agent || { nick: "Project manager", role: "", color: "#5b4fd6" };
 
-    async function fetchLive() {
-      const d = await api("/api/pm/chat");
+    async function fetchLive(rev) {
+      const d = await api(`/api/pm/chat?${new URLSearchParams({ rev: rev || "" })}`, { timeout: 20000 });
       if (!d.session && !d.rotation) await api("/api/pm/session", { method: "POST" });
       const trust = /trust this folder/i.test(d.question || "");
       return { ...d, name: d.session, screen: d.question, status: d.status || (trust ? "trust" : "starting") };
     }
 
+    let chatId = null;
+    function syncProject() {
+      const el = document.querySelector("#pc-project");
+      if (!el || document.activeElement === el) return;
+      const current = state.sessions.find((s) => s.id === chatId)?.project_id;
+      const html = window.sidus.projectOptions(current);
+      if (el.dataset.opts !== html) { el.innerHTML = html; el.dataset.opts = html; }
+      el.hidden = !chatId || !state.projects.length;
+    }
+    document.querySelector("#pc-project").addEventListener("change", async (e) => {
+      e.target.blur();
+      await window.sidus.moveChat(chatId, +e.target.value);
+      syncProject();
+    });
+
     function title(d) {
+      chatId = pastId || d.claude_id;
+      syncProject();
       const who = pm(d), busy = d.status === "busy", waiting = d.status === "waiting" || d.status === "trust";
       const st = pastId ? `Chat from ${day(d.chat.started)}${d.chat.ended ? ", read only" : ""}`
-        : d.rotation ? "Starting a new chat…" : waiting ? "Needs an answer" : busy ? "Working…" : d.status === "starting" ? "Starting…" : "Ready";
+        : d.rotation ? "Starting a new chat…" : waiting ? "Needs an answer" : busy ? "Working…" : d.status === "exited" ? "Stopped" : d.status === "starting" ? "Starting…" : "Ready";
       document.querySelector("#pc-who").innerHTML = `${avatar(who, 26)}<span class="pc-who-t"><b>${esc(who.nick || "Project manager")}</b>
-        <span class="muted">${esc(who.role || "")} · <span class="pc-st${busy ? " busy" : waiting ? " wait" : ""}">${esc(st)}</span></span></span>`;
+        <span class="muted">${esc(who.role || "")} ${d.sandboxed ? "· Sandboxed " : ""}· <span class="pc-st${busy ? " busy" : waiting ? " wait" : ""}">${esc(st)}</span></span></span>`;
     }
 
     const view = mountChat(document.querySelector("#pc-root"), {
       readOnly: !!pastId, draft: "pm",
-      fetch: () => (pastId ? api(`/api/pm/chats/${encodeURIComponent(pastId)}`) : fetchLive()),
+      fetch: (rev) => (pastId ? api(`/api/pm/chats/${encodeURIComponent(pastId)}`) : fetchLive(rev)),
       send(text, d) {
         if (d?.rotation) throw new Error("A new chat is starting. Send this in a moment.");
         return api("/api/pm/send", { method: "POST", body: { text } });
@@ -78,6 +96,10 @@
           return `<details class="pc-note"><summary>Handoff note ${esc(pm(d).nick)} wrote when this chat ended
             <span class="muted">${esc(day(d.chat.ended))}, ${esc(clock(d.chat.ended))}</span></summary><div class="pc-md">${md(d.note)}</div></details>`;
         }
+        if (!pastId && d?.status === "exited") {
+          return `<div class="pc-question"><div class="pc-name">${esc(pm(d).nick)}'s sandbox ended</div><pre>${esc((d.question || "").trim().split("\n").slice(-24).join("\n"))}</pre>
+            <div class="pc-q-btns"><button type="button" class="btn small" id="pc-restart">Restart</button></div></div>`;
+        }
         return !pastId && d?.rotation ? `<div class="pc-cont muted">${esc(pm(d).nick)} is writing a handoff note; a new chat starts in a moment.</div>` : "";
       },
       empty(d) {
@@ -86,13 +108,29 @@
           : `<div class="pc-empty">${avatar(who, 48)}<h2>${esc(who.nick)}</h2><p class="muted">${esc(who.role || "Project manager")}. Ask a question or describe some work; ${esc(who.nick)} hands it to the right worker and reports back here.</p></div>`;
       },
     });
-    document.querySelector("#pc-new-chat")?.addEventListener("click", async () => {
-      const nick = pm().nick;
-      if (!confirm(`Start a new chat with ${nick}? ${nick} writes a handoff note first, and the new chat reads it. This chat stays in History.`)) return;
-      try { await api("/api/pm/new-chat", { method: "POST" }); toast(`${nick} is writing a handoff note`); } catch (err) { toast(err.message); }
+    document.querySelector("#pc-root").addEventListener("click", async (e) => {
+      if (e.target.id !== "pc-restart") return;
+      e.target.disabled = true;
+      try { await api("/api/pm/session", { method: "POST" }); } catch (err) { toast(err.message, 6000); e.target.disabled = false; }
       view.reload();
     });
-    return view;
+    document.querySelector("#pc-new-chat")?.addEventListener("click", async () => {
+      const nick = pm().nick;
+      const ask = `Start a new chat with ${nick}? ${nick} writes a handoff note first, and the new chat reads it. This chat stays in History.`;
+      const start = async (project_id) => {
+        try { await api("/api/pm/new-chat", { method: "POST", body: { project_id } }); toast(`${nick} is writing a handoff note`); } catch (err) { toast(err.message); }
+        view.reload();
+      };
+      if (!state.projects.length) { if (confirm(ask)) start(null); return; }
+      const dlg = document.querySelector("#dialog");
+      dlg.innerHTML = `<form method="dialog"><h2>New chat</h2><p>${esc(ask)}</p>
+        <label class="field"><span>Project</span><select id="pn-project">${window.sidus.projectOptions()}</select></label>
+        <div class="dialog-actions"><button class="btn" value="">Cancel</button><button class="btn primary" value="go">Start</button></div></form>`;
+      dlg.returnValue = "";
+      dlg.addEventListener("close", () => { if (dlg.returnValue === "go") start(+dlg.querySelector("#pn-project").value || null); }, { once: true });
+      dlg.showModal();
+    });
+    return { ...view, onSessions: syncProject };
   }
 
   /* ---------------- #/pm/history ---------------- */

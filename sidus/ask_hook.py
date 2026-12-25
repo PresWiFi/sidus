@@ -7,6 +7,7 @@ Claude Code's own prompt in the terminal. Files instead of HTTP, so a question s
 Standard library only, and no imports from Sidus: it starts for every question."""
 from __future__ import annotations
 
+import fcntl
 import json
 import os
 import signal
@@ -84,12 +85,14 @@ def main() -> None:
     for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
         signal.signal(sig, stop)
     out = ""
-    try:
-        with open(base + ".tmp", "w", encoding="utf-8") as fh:
-            json.dump({"id": os.path.basename(base), "pid": os.getpid(), "created": time.time(),
-                       "session": data.get("session_id"), "event": data.get("hook_event_name"),
-                       "tool": data.get("tool_name"), "input": data.get("tool_input") or {},
-                       "suggestions": data.get("permission_suggestions") or [], "cwd": data.get("cwd")}, fh)
+    held = open(base + ".tmp", "w", encoding="utf-8")   # locked until this process ends, which shows Sidus that it is
+    try:                                                # still there. Its pid says nothing outside a sandbox.
+        fcntl.flock(held, fcntl.LOCK_EX)
+        json.dump({"id": os.path.basename(base), "pid": os.getpid(), "created": time.time(),
+                   "session": data.get("session_id"), "event": data.get("hook_event_name"),
+                   "tool": data.get("tool_name"), "input": data.get("tool_input") or {},
+                   "suggestions": data.get("permission_suggestions") or [], "cwd": data.get("cwd")}, held)
+        held.flush()
         os.chmod(base + ".tmp", 0o600)
         os.rename(base + ".tmp", ask)
         while os.getppid() == parent:      # stop when Claude Code goes away

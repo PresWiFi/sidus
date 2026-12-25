@@ -72,6 +72,7 @@ WorkingDirectory=/opt/sidus
 EnvironmentFile=/opt/sidus_data/sidus.env
 # Allow Claude's bypass-permissions mode as root inside the LXC.
 Environment=IS_SANDBOX=1
+ExecStartPre=-/usr/bin/python3 /opt/sidus.rollback.py repair
 ExecStart=/opt/sidus/.venv/bin/python -m sidus
 Restart=on-failure
 RestartSec=5

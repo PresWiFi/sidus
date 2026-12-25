@@ -45,3 +45,10 @@ def test_bare_path_links_redirect_to_viewer(client, anon):
     assert client.get("/api/nope.json").json() == {"detail": "Not Found"}
     assert client.get("/root/claude/").status_code == 404
     assert client.get("/nothing").status_code == 404
+    assert client.get("/static/missing.js").status_code == 404
+
+
+def test_bare_path_links_ignore_host_header(anon):
+    r = anon.get("/root/x/report.md", headers={"Host": "x/other.md?"}, follow_redirects=False)
+    assert r.headers["location"] == "/#/view?path=%2Froot%2Fx%2Freport.md"
+    assert anon.get("/api/nope.json", headers={"Host": "x/other.md?"}, follow_redirects=False).status_code == 401

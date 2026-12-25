@@ -7,6 +7,7 @@ import urllib.parse
 
 import jwt
 import pytest
+from conftest import connecting_from
 from cryptography.hazmat.primitives.asymmetric import rsa
 from fastapi.testclient import TestClient
 
@@ -296,6 +297,7 @@ def test_reset_password_reenables_password_login(client, idp):
 # ---------- redirect address ----------
 
 def test_suggested_redirect_uses_forwarded_host(client, idp):
+    client = TestClient(connecting_from("127.0.0.1"), cookies=client.cookies)   # a proxy on this machine
     r = client.get("/api/oidc", headers={"X-Forwarded-Host": "sidus.tail1234.ts.net", "X-Forwarded-Proto": "https"})
     assert r.json()["suggested_redirect_uri"] == "https://sidus.tail1234.ts.net/api/auth/oidc/callback"
 

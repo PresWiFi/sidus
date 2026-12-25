@@ -43,6 +43,13 @@ def client():
     return c
 
 
+def connecting_from(host: str):
+    """The app as someone at this address reaches it. TestClient itself always says "testclient"."""
+    async def wrapped(scope, receive, send):
+        await app({**scope, "client": (host, 50000)}, receive, send)
+    return wrapped
+
+
 @pytest.fixture
 def workspace():
     return WORKSPACE

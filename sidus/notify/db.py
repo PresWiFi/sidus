@@ -22,7 +22,7 @@ SCHEMA = """
 CREATE TABLE IF NOT EXISTS notes (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     ts REAL NOT NULL,
-    source TEXT NOT NULL,         -- cc, agents, session, cardshop, ...
+    source TEXT NOT NULL,         -- cc, agents, session, papershop, ...
     level TEXT NOT NULL,
     title TEXT NOT NULL,
     body TEXT NOT NULL DEFAULT '',
@@ -38,6 +38,20 @@ CREATE TABLE IF NOT EXISTS notes (
 );
 CREATE INDEX IF NOT EXISTS notes_pushed ON notes (pushed);
 CREATE INDEX IF NOT EXISTS notes_target ON notes (target_key, state);
+CREATE TABLE IF NOT EXISTS tg_sent (note_id INTEGER PRIMARY KEY, message_id INTEGER);  -- what Telegram has
+CREATE TABLE IF NOT EXISTS tg_buttons (   -- see buttons.py. The button itself only holds a random token
+    token TEXT PRIMARY KEY,       -- its sha256
+    grp TEXT NOT NULL,            -- the buttons shown together: using one uses them all
+    note_id INTEGER NOT NULL,
+    item TEXT NOT NULL,           -- what it decides, e.g. merge:12
+    action TEXT NOT NULL,
+    state TEXT NOT NULL,          -- a hash of the item as it was shown
+    answers TEXT NOT NULL,        -- JSON: answers so far, for a request with several questions
+    chat TEXT NOT NULL,
+    message_id INTEGER,
+    expires REAL NOT NULL,
+    used REAL
+);
 CREATE TABLE IF NOT EXISTS seen (mid TEXT PRIMARY KEY, ts REAL NOT NULL);
 CREATE TABLE IF NOT EXISTS kv (k TEXT PRIMARY KEY, v TEXT NOT NULL);
 """
@@ -129,6 +143,24 @@ def resend_after(db: sqlite3.Connection, after: int, days: float = 7, limit: int
     return len(ids)
 
 
+def tg_unsent(db: sqlite3.Connection, after: int, limit: int = 20) -> list[dict]:
+    return [_row(r) for r in db.execute(
+        # What still waits on the owner is sent even if it is older than the pairing.
+        """SELECT * FROM notes WHERE (id > ? OR (target_key LIKE 'wait:%' AND state = 'info')
+                                      OR (target_key LIKE 'agent-event:%' AND state = 'open'))
+           AND id NOT IN (SELECT note_id FROM tg_sent) ORDER BY id LIMIT ?""",
+        (after, limit))]
+
+
+def tg_mark(db: sqlite3.Connection, note_id: int, message_id: int | None) -> None:
+    db.execute("INSERT OR REPLACE INTO tg_sent (note_id, message_id) VALUES (?, ?)", (note_id, message_id))
+
+
+def tg_note(db: sqlite3.Connection, message_id: int) -> int | None:
+    r = db.execute("SELECT note_id FROM tg_sent WHERE message_id = ?", (message_id,)).fetchone()
+    return r[0] if r else None
+
+
 def first_seen(db: sqlite3.Connection, mid: str) -> bool:
     """True the first time a phone message id is seen; False for a replay."""
     try:
@@ -152,5 +184,8 @@ def kv_set(db: sqlite3.Connection, k: str, v: str | None) -> None:
 
 def prune(db: sqlite3.Connection, now: float | None = None) -> None:
     now = now or time.time()
-    db.execute("DELETE FROM notes WHERE ts < ?", (now - KEEP_DAYS * 86400,))
+    db.execute("DELETE FROM notes WHERE ts < ? AND NOT (COALESCE(target_key, '') LIKE 'wait:%' AND state = 'info')",
+               (now - KEEP_DAYS * 86400,))
+    db.execute("DELETE FROM tg_sent WHERE note_id NOT IN (SELECT id FROM notes)")
+    db.execute("DELETE FROM tg_buttons WHERE expires < ?", (now - 7 * 86400,))   # until then a tap says why it is refused
     db.execute("DELETE FROM seen WHERE ts < ?", (now - 86400,))

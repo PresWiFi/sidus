@@ -8,6 +8,7 @@ const state = {
   me: null,
   sessions: [],
   restorable: 0,
+  projects: [],
   overview: null,
   q: "",
   project: "",
@@ -24,6 +25,8 @@ async function api(path, opts = {}) {
     init.headers["Content-Type"] = "application/json";
     init.body = JSON.stringify(opts.body);
   }
+  // A phone that slept or changed networks can leave a request hanging for good, and the chat waits on it.
+  if (opts.timeout) init.signal = AbortSignal.timeout(opts.timeout);
   const res = await fetch(path, init);
   if (res.status === 401 && !["/api/login", "/api/setup", "/api/account/password", "/api/account/username"].includes(path)) {
     showLogin();
@@ -275,6 +278,7 @@ async function loadSessions() {
   const data = await api("/api/sessions" + (state.q ? "?q=" + encodeURIComponent(state.q) : ""));
   state.sessions = data.sessions;
   state.restorable = data.restorable;
+  state.projects = data.projects || [];
   renderSidebar();
   state.view?.onSessions?.();
 }
@@ -314,49 +318,66 @@ function sessionHref(s) {
   return s.id ? `#/s/${s.id}` : `#/t/${s.tmux?.name}`;
 }
 
+const projectOptions = (selected) => `<option value="">No project</option>` + state.projects.map((p) =>
+  `<option value="${p.id}"${p.id === selected ? " selected" : ""}>${esc(p.name)}</option>`).join("");
+
+async function moveChat(sid, projectId) {
+  try {
+    await api(`/api/sessions/${sid}/project`, { method: "PATCH", body: { project_id: projectId || null } });
+    await loadSessions();
+  } catch (e) { toast(e.message); }
+}
+
 function renderSidebar() {
   const list = $("#session-list");
   const route = location.hash;
   const projects = [...new Set(state.sessions.map((s) => s.project).filter(Boolean))].sort((a, b) => a.localeCompare(b));
   const sel = $("#project-filter");
-  const want = ["", ...projects].join("\n");
+  // With Sidus projects around, this cwd-name filter is called folders.
+  const all = state.projects.length ? "All folders" : "All projects";
+  const want = [all, ...projects].join("\n");
   if (sel.dataset.opts !== want) {
-    sel.innerHTML = `<option value="">All projects</option>` + projects.map((p) => `<option>${esc(p)}</option>`).join("");
+    sel.innerHTML = `<option value="">${all}</option>` + projects.map((p) => `<option>${esc(p)}</option>`).join("");
     sel.value = projects.includes(state.project) ? state.project : "";
     sel.dataset.opts = want;
   }
 
   const items = state.sessions.filter((s) =>
     (!state.project || s.project === state.project) && (state.showArchived ? s.meta?.archived : !s.meta?.archived || s.tmux));
-  const running = items.filter((s) => s.tmux);
-  const pinned = items.filter((s) => !s.tmux && s.meta?.pinned);
-  const rest = items.filter((s) => !s.tmux && !s.meta?.pinned);
 
   const now = new Date();
   const startOfDay = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime() / 1000;
   const groups = [["Today", startOfDay], ["Yesterday", startOfDay - 86400], ["Previous 7 days", startOfDay - 7 * 86400],
     ["Previous 30 days", startOfDay - 30 * 86400], ["Older", -Infinity]];
-  const buckets = groups.map(() => []);
-  for (const s of rest) buckets[groups.findIndex(([, t]) => (s.updated || 0) >= t)].push(s);
 
   const row = (s) => {
     const st = liveStatus(s);
     const href = sessionHref(s);
     const sub = [s.project, agentTag(s), st ? STATUS_TEXT[st] : fmt.ago(s.updated)].filter(Boolean).join(" · ");
     const dotCls = st || (s.meta?.pinned ? "pin" : "");
+    const to = s.id && !s.project_id && state.projects.find((p) => p.id === s.suggest_project);
+    const chip = to ? `<button type="button" class="chip s-suggest" data-suggest="${esc(s.id)}" data-project="${to.id}">Add to ${esc(to.name)}</button>` : "";
     return `<a class="s-item${route === href ? " active" : ""}" href="${esc(href)}" title="${esc(s.title)}">
       <span class="dot ${dotCls}" aria-hidden="true"></span><span class="s-title">${esc(s.title)}</span>
-      <span class="s-sub">${esc(sub)}</span></a>`;
+      <span class="s-sub">${esc(sub)}</span></a>${chip}`;
   };
 
-  let html = "";
+  const folders = window.sidus.projects?.sidebar(items, row) || { html: "", loose: items };
+  const running = folders.loose.filter((s) => s.tmux);
+  const pinned = folders.loose.filter((s) => !s.tmux && s.meta?.pinned);
+  const buckets = groups.map(() => []);
+  for (const s of folders.loose) {
+    if (!s.tmux && !s.meta?.pinned) buckets[groups.findIndex(([, t]) => (s.updated || 0) >= t)].push(s);
+  }
+
+  let html = folders.html;
   if (running.length) html += `<div class="group-label">Running <span>${running.length}</span></div>` + running.map(row).join("");
-  if (state.restorable && !running.length && !state.q) {
+  if (state.restorable && !items.some((s) => s.tmux) && !state.q) {
     html += `<div class="group-label">Last run</div><button class="btn small wide" data-act="restore">Restore ${state.restorable} session${state.restorable > 1 ? "s" : ""}</button>`;
   }
   if (pinned.length) html += `<div class="group-label">Pinned</div>` + pinned.map(row).join("");
   buckets.forEach((b, i) => { if (b.length) html += `<div class="group-label">${groups[i][0]}</div>` + b.map(row).join(""); });
-  if (!items.length) html = `<div class="empty">${state.q ? "No chats match." : state.showArchived ? "No archived chats." : "No chats yet."}</div>`;
+  if (!items.length) html = folders.html + `<div class="empty">${state.q ? "No chats match." : state.showArchived ? "No archived chats." : "No chats yet."}</div>`;
   list.innerHTML = html;
 }
 
@@ -509,12 +530,16 @@ function route() {
   else if (h === "#/settings") state.view = settingsView();
   else if (h === "#/scheduled") state.view = schedulesView();
   else if (h === "#/welcome") state.view = welcomeView();
-  else if (h === "#/dashboard") state.view = dashboardView();
+  else if (/^#\/dashboard(\?demo)?$/.test(h)) state.view = dashboardView();
   else { location.replace("#/pm"); return; }   // home is the project manager
   renderSidebar();
   renderSideNav();
 }
-window.addEventListener("hashchange", route);
+window.addEventListener("hashchange", (e) => {
+  // A view with unsaved edits can refuse; the address goes back and the page stays.
+  if (state.view?.canLeave?.() === false) history.replaceState(null, "", e.oldURL);
+  else route();
+});
 
 function topbar(title) {
   return `<div class="topbar"><button class="icon-btn" data-act="menu" aria-label="Open menu">☰</button>
@@ -973,11 +998,15 @@ function settingsView() {
           <button class="btn" id="signout-all" type="button">Sign out other devices</button>
         </div>
       </section>
+      <div id="settings-policy"></div>
+      <div id="settings-integrations"></div>
       <h2 class="section-title" id="sso-h">Sign-in</h2>
       <div id="settings-sso" aria-labelledby="sso-h"></div>
       <h2 class="section-title" id="ai-h">AI providers</h2>
       <div id="settings-providers" aria-labelledby="ai-h"></div>`;
     ssoCard($("#settings-sso"));
+    window.sidus.policyCard($("#settings-policy"));
+    window.sidus.integrationsCard($("#settings-integrations"));
     cards?.dispose();
     cards = providerCards($("#settings-providers"));
 
@@ -1026,57 +1055,39 @@ function settingsView() {
 /* ---------------- dashboard ---------------- */
 
 function dashboardView() {
-  setMain(`${topbar("Dashboard")}<div class="scroll"><div class="page" id="dash"></div></div>`);
-  const previews = {};
-  let disposed = false;
+  const demo = location.hash.endsWith("?demo");
+  setMain(`${topbar("Dashboard")}<div class="studio" id="studio"><header class="st-strip" id="st-strip"></header>
+    <div class="st-stage" id="st-stage"></div>
+    <details class="st-drawer"><summary>Token activity, projects and hourly chart</summary><div class="grid" id="st-more"></div></details></div>`);
+  const studio = window.sidusStudio.mount($("#studio"), { demo, stage: $("#st-stage") });
 
-  async function loadPreviews() {
-    const running = state.sessions.filter((s) => s.tmux).slice(0, 6);
-    await Promise.all(running.map(async (s) => {
-      try { previews[s.tmux.name] = (await api(`/api/tmux/${s.tmux.name}/preview?lines=14`)).text; } catch {}
-    }));
-    if (!disposed) render();
+  // One limit: name, bar, percentage and when it resets.
+  function limit(label, used, resets, ends, note) {
+    const lv = level(used);
+    return `<div class="st-limit" title="${esc([resets ? fmt.when(resets) : "", lv.label, note].filter(Boolean).join(" · "))}">
+      <span>${esc(label)}</span><b>${fmt.pct(used)}</b><div class="bar"><i class="${lv.cls}" style="width:${Math.min(100, used)}%"></i></div>
+      <small>${resets ? `${ends === "expires" ? "Expires" : "Resets"} in ${fmt.until(resets)}` : ""}${note ? ` · ${esc(note)}` : ""}</small></div>`;
   }
-  const pv = setInterval(() => !document.hidden && loadPreviews(), 5000);
-
-  function usageCard(o) {
-    const u = o.usage;
-    if (!u && o.error) return `<div class="card span-5"><h2>Claude usage</h2><p class="muted">${esc(o.error)}</p></div>`;
-    if (!u) return `<div class="card span-5"><h2>Claude usage</h2><p class="muted">Loading…</p></div>`;
-    const meters = u.limits.map((l) => {
-      const lv = level(l.utilization);
-      const pace = l.pace != null && l.pace >= 100 && l.utilization >= 20;
-      return `<div class="meter">
-        <div class="meter-top"><span>${esc(l.label)}</span><b>${fmt.pct(l.utilization)}</b></div>
-        <div class="bar"><i class="${lv.cls}" style="width:${Math.min(100, l.utilization)}%"></i></div>
-        <div class="meter-sub"><span>${l.resets_at ? `${l.ends === "expires" ? "Expires" : "Resets"} in ${fmt.until(l.resets_at)} · ${fmt.when(l.resets_at)}` : ""}</span>
-          <span>${lv.label ? `<span class="status-tag ${lv.cls}"><span class="sw" style="background:var(--${lv.cls})"></span>${lv.label}</span> ` : ""}${pace ? `<span class="status-tag serious" title="If you keep this rate up"><span class="sw" style="background:var(--serious)"></span>On pace for ${Math.round(l.pace)}%</span>` : ""}</span></div>
-      </div>`;
-    }).join("");
-    const extra = u.extra_usage ? `<div class="meter-sub"><span>Extra usage: ${fmt.money(u.extra_usage.used_credits / 100)} of ${fmt.money(u.extra_usage.monthly_limit / 100)}</span></div>` : "";
-    const plan = u.plan ? `<span class="badge">${esc(u.plan)}</span>` : "";
-    return `<div class="card span-5"><h2><span>Claude usage</span><span>${plan}
-      <button class="btn small ghost" id="usage-refresh" title="Updated ${esc(fmt.when(u.fetched_at))}">↻</button></span></h2>
-      ${meters}${extra}${o.error ? `<p class="dim" style="font-size:12px;margin:8px 0 0">${esc(o.error)}</p>` : ""}</div>`;
+  function plan(name, badge, limits, note) {
+    return `<div class="st-plan"><div class="st-plan-h">${esc(name)}${badge ? ` <span class="badge">${esc(badge)}</span>` : ""}
+      ${note ? `<small class="dim">${esc(note)}</small>` : ""}</div><div class="st-limits">${limits.join("") || `<small class="muted">No limits reported.</small>`}</div></div>`;
   }
-
-  function codexUsageCard(c, err) {
-    const meters = c.windows.map((w) => {
-      const lv = level(w.used_percent);
-      const resets = isoFromUnix(w.resets_at);
-      return `<div class="meter">
-        <div class="meter-top"><span>${esc(windowLong(w.window_minutes))}</span><b>${fmt.pct(w.used_percent)}</b></div>
-        <div class="bar"><i class="${lv.cls}" style="width:${Math.min(100, w.used_percent)}%"></i></div>
-        <div class="meter-sub"><span>${resets ? `Resets in ${fmt.until(resets)} · ${fmt.when(resets)}` : ""}</span>
-          <span>${lv.label ? `<span class="status-tag ${lv.cls}"><span class="sw" style="background:var(--${lv.cls})"></span>${lv.label}</span>` : ""}</span></div>
-      </div>`;
-    }).join("");
-    const plan = c.plan ? `<span class="badge">${esc(c.plan)}</span>` : "";
-    const when = c.source === "live" ? `Checked ${esc(fmt.ago(c.as_of))}.` : `From Codex's last reply, ${esc(fmt.ago(c.as_of))}.`;
-    return `<div class="card span-5"><h2><span>ChatGPT usage <small class="dim">via Codex</small></span><span>${plan}
-      <button class="btn small ghost" data-act="usage-refresh" title="Check now">↻</button></span></h2>
-      ${meters || `<p class="muted">No limits reported.</p>`}
-      <p class="dim" style="font-size:12px;margin:8px 0 0">${when}${err ? ` ${esc(err)}` : ""}</p></div>`;
+  function usage(o) {
+    if (!o) return `<span class="muted">Loading usage…</span>`;
+    const linked = o.linked || { claude: true, chatgpt: !!o.codex_usage };
+    const out = [], u = o.usage, c = o.codex_usage;
+    if (linked.claude) {
+      const extra = u?.extra_usage ? `Extra usage: ${fmt.money(u.extra_usage.used_credits / 100)} of ${fmt.money(u.extra_usage.monthly_limit / 100)}` : "";
+      out.push(plan("Claude", u?.plan, (u?.limits || []).map((l) => limit(l.label, l.utilization, l.resets_at, l.ends,
+        l.pace != null && l.pace >= 100 && l.utilization >= 20 ? `on pace for ${Math.round(l.pace)}%` : "")),
+        [o.error || (u ? "" : "Loading…"), extra].filter(Boolean).join(" · ")));
+    }
+    if (linked.chatgpt) {
+      out.push(plan("ChatGPT", c?.plan, (c?.windows || []).map((w) => limit(windowLong(w.window_minutes), w.used_percent, isoFromUnix(w.resets_at))),
+        [c ? (c.source === "live" ? `Checked ${fmt.ago(c.as_of)}` : `From Codex's last reply, ${fmt.ago(c.as_of)}`) : "", o.codex_usage_error].filter(Boolean).join(" · ")));
+    }
+    if (!out.length) return `<span class="muted">No Claude or ChatGPT plan is signed in. <a href="#/settings">Connect your AI in Settings</a> to see your limits here.</span>`;
+    return `${out.join("")}<button class="btn small ghost" data-act="usage-refresh" title="Refresh usage${u ? `. Updated ${esc(fmt.when(u.fetched_at))}` : ""}">↻</button>`;
   }
 
   function activityCard(st) {
@@ -1112,7 +1123,7 @@ function dashboardView() {
     const nowH = new Date().getHours();
     const labels = hours.map((_, h) => (h % 6 === 0 ? (h === 0 ? "12a" : h === 12 ? "12p" : h < 12 ? h + "a" : h - 12 + "p") : ""));
     const tips = hours.map((v, h) => `${h}:00–${h}:59<br><b>${fmt.tokens(v)}</b> input + output`);
-    return `<div class="card span-7"><h2><span>Today by hour</span><span class="dim">input + output tokens</span></h2>
+    return `<div class="card span-12"><h2><span>Today by hour</span><span class="dim">input + output tokens</span></h2>
       ${barChart(hours.map((v, h) => (h > nowH ? 0 : v)), { labels, tips, height: 150 })}</div>`;
   }
 
@@ -1127,53 +1138,24 @@ function dashboardView() {
 
   function render() {
     const o = state.overview;
-    const el = $("#dash");
+    const el = $("#st-strip");
     if (!el) return;
     const running = state.sessions.filter((s) => s.tmux);
-    const runCards = running.map((s) => {
-      const st = liveStatus(s);
-      const text = (previews[s.tmux.name] || "").replace(/\s+$/, "").split("\n").slice(-14).join("\n");
-      return `<a class="run-card" href="${esc(sessionHref(s))}"><header><span class="t">${esc(s.title)}</span>
-        <span class="badge"><span class="dot ${st}"></span>${STATUS_TEXT[st]}</span></header><pre>${esc(text)}</pre></a>`;
-    }).join("");
-    // A usage card per signed-in plan; a pointer to Settings when none is.
-    const usage = [];
-    if (!o) usage.push(`<div class="card span-5"><h2>Usage</h2><p class="muted">Loading…</p></div>`);
-    else {
-      const linked = o.linked || { claude: true, chatgpt: !!o.codex_usage };
-      if (linked.claude) usage.push(usageCard(o));
-      if (linked.chatgpt) usage.push(o.codex_usage ? codexUsageCard(o.codex_usage, o.codex_usage_error)
-        : `<div class="card span-5"><h2><span>ChatGPT usage <small class="dim">via Codex</small></span>
-            <button class="btn small ghost" data-act="usage-refresh" title="Check now">↻</button></h2>
-            <p class="muted">${esc(o.codex_usage_error || "Checking…")}</p></div>`);
-      if (!usage.length) usage.push(`<div class="card span-5"><h2>Usage</h2>
-        <p class="muted">No Claude or ChatGPT plan is signed in. <a href="#/settings">Connect your AI in Settings</a> to see your limits here.</p></div>`);
-    }
     el.innerHTML = `
-      <div class="page-head"><div><h1>${esc(state.me?.hostname || "Sidus")}</h1>
+      <div class="st-head"><div><h1>${esc(state.me?.hostname || "Sidus")}</h1>
         <div class="muted">${running.length} running · ${state.sessions.filter((s) => !s.pending).length} sessions on record ${o ? "· " + statusLine(o) : ""}</div></div>
+        <div class="st-usage">${usage(o)}</div>
         <button class="btn primary" data-act="new">Message ${esc(state.pm?.agent?.nick || "the project manager")}</button></div>
-      ${state.restorable && !running.length ? `<div class="notice"><span>${state.restorable} session${state.restorable > 1 ? "s were" : " was"} running when Sidus last stopped.</span><span><button class="btn small ghost" data-act="dismiss-restore">Dismiss</button> <button class="btn primary small" data-act="restore">Restore</button></span></div>` : ""}
-      ${running.length ? `<div class="card" style="margin-bottom:14px"><h2>Running sessions</h2><div class="run-grid">${runCards}</div></div>` : ""}
-      <div class="grid">
-        ${usage[0] || ""}
-        ${o ? activityCard(o.stats) : ""}
-        ${usage[1] || ""}
-        ${o ? projectsCard(o.stats, usage.length > 1) : ""}
-        ${o ? hoursCard(o.stats) : ""}
-      </div>`;
-    $("#usage-refresh")?.addEventListener("click", refreshUsage);
+      ${state.restorable && !running.length ? `<div class="notice"><span>${state.restorable} session${state.restorable > 1 ? "s were" : " was"} running when Sidus last stopped.</span><span><button class="btn small ghost" data-act="dismiss-restore">Dismiss</button> <button class="btn primary small" data-act="restore">Restore</button></span></div>` : ""}`;
+    $("#st-more").innerHTML = o ? activityCard(o.stats) + projectsCard(o.stats) + hoursCard(o.stats) : "";
   }
 
   render();
-  loadPreviews();
   return {
     onOverview: render,
-    onSessions() {
-      // Fetch previews as soon as a running session shows up, instead of waiting for the next tick.
-      if (state.sessions.some((s) => s.tmux && !(s.tmux.name in previews))) loadPreviews(); else render();
-    },
-    dispose() { disposed = true; clearInterval(pv); },
+    onSessions: render,
+    onTheme: studio.theme,
+    dispose: studio.dispose,
   };
 }
 
@@ -1238,7 +1220,8 @@ function sessionView({ id, tmuxName }) {
     const html = `<h1>${s.id ? `<button id="rename" title="Rename">${esc(s.title)}</button>` : esc(s.title)}</h1>${st2}
       <div class="tabs" role="tablist">${tabs.map((t) => `<button class="tab" role="tab" data-tab="${t}" aria-selected="${t === tab}">${t[0].toUpperCase() + t.slice(1)}</button>`).join("")}</div>
       <details class="s-more"><summary class="icon-btn" title="Details and actions" aria-label="Details and actions">⋯</summary>
-        <div class="s-menu"><div class="s-meta">${meta}</div><div class="s-actions">${actions.join("")}</div></div></details>`;
+        <div class="s-menu"><div class="s-meta">${meta}</div>${s.id && state.projects.length
+        ? `<label class="field"><span>Project</span><select id="s-project">${projectOptions(s.project_id)}</select></label>` : ""}<div class="s-actions">${actions.join("")}</div></div></details>`;
     if (html === headHtml || (el.querySelector(".s-more")?.open && !force)) return;   // don't close an open menu under the pointer
     headHtml = html;
     el.innerHTML = html;
@@ -1251,6 +1234,11 @@ function sessionView({ id, tmuxName }) {
     $("#pin")?.addEventListener("click", () => saveMeta({ pinned: !s.meta?.pinned }));
     $("#archive")?.addEventListener("click", () => saveMeta({ archived: !s.meta?.archived }));
     $("#rename")?.addEventListener("click", rename);
+    $("#s-project")?.addEventListener("change", async (e) => {
+      await moveChat(s.id, +e.target.value);
+      s = find() || s;
+      renderHead(true);
+    });
     $("#copy")?.addEventListener("click", async () => {
       const cmd = s.agent === "codex" ? `cd ${JSON.stringify(s.cwd || ".")} && codex resume ${s.id}`
         : `cd ${JSON.stringify(s.cwd || ".")} && claude --resume ${s.id}`;
@@ -1609,6 +1597,8 @@ async function openNewSession() {
   const avail = { codex: null, ollama: null };  // filled in below
   dlg.innerHTML = `<form method="dialog" id="new-form">
     <h2>New session</h2>
+    ${state.projects.length ? `<label class="field"><span>Project</span><select id="nf-project">${projectOptions()}</select></label>
+    <p class="hint" id="nf-project-note" hidden>Project instructions only apply to Claude Code.</p>` : ""}
     <div class="field"><span>Folder</span>
       ${recent.length ? `<div class="chips">${recent.map((p) => `<button type="button" class="chip" data-cwd="${esc(p)}" title="${esc(p)}">${esc(p.split("/").pop() || p)}</button>`).join("")}</div>` : ""}
       <div class="picker"><div class="picker-path"><button type="button" class="btn small ghost" id="pk-up" aria-label="Up one folder">↑</button><span id="pk-path"></span></div>
@@ -1648,8 +1638,10 @@ async function openNewSession() {
       `<option value="ollama:${esc(sv.id)}:${esc(m.name)}">${esc(m.name)}${m.size ? ` (${esc(m.size)})` : ""}</option>`).join("")}</optgroup>`).join("");
   }
 
+  const project = () => state.projects.find((p) => p.id === +($("#nf-project")?.value || 0));
   function syncAgent() {
     const a = agent();
+    if ($("#nf-project-note")) $("#nf-project-note").hidden = a === "claude" || !project()?.instructions;
     const x = avail.codex;
     $("#nf-opts").hidden = a === "shell";
     $("#nf-perm-wrap").hidden = a !== "claude";
@@ -1675,6 +1667,7 @@ async function openNewSession() {
   }
   dlg.querySelectorAll("[name=nf-agent]").forEach((r) => r.addEventListener("change", syncAgent));
   $("#nf-mode").addEventListener("change", syncAgent);
+  $("#nf-project")?.addEventListener("change", () => { syncAgent(); if (project()?.folder) browse(project().folder); });
   $("#nf-agent-note").addEventListener("click", (e) => { if (e.target.closest("a")) dlg.close(); });
   syncAgent();
   api("/api/providers/codex").then((x) => { avail.codex = x; syncAgent(); }).catch(() => { avail.codex = { installed: false }; syncAgent(); });
@@ -1752,7 +1745,7 @@ async function openNewSession() {
     if (!cwd) { $("#nf-err").textContent = "Pick a folder."; return; }
     const a = agent();
     const model = $("#nf-model").value;
-    const body = { cwd, label: $("#nf-label").value, shell: a === "shell", agent: a === "codex" ? "codex" : "claude" };
+    const body = { cwd, project_id: project()?.id ?? null, label: $("#nf-label").value, shell: a === "shell", agent: a === "codex" ? "codex" : "claude" };
     if (model.startsWith("ollama:")) {
       const [, server, ...rest] = model.split(":");
       Object.assign(body, { ollama_server: server, ollama_model: rest.join(":") });
@@ -2167,6 +2160,7 @@ const pageRoutes = [];
 window.sidus = {
   api, esc, toast, fmt, level, state, topbar, setMain, toggleSide, loadSessions, loadOverview, copyWithToast,
   localPath, viewHref, fileLinks, uploadFile, openNewSession, liveStatus, sessionHref, STATUS_TEXT, renderSideNav: () => renderSideNav(),
+  renderSidebar, projectOptions, moveChat,
   registerRoute(pattern, view) { pageRoutes.push({ pattern, view }); },
 };
 
@@ -2176,15 +2170,15 @@ function renderSideNav() {
   const alert = a ? a.attention + a.failing : 0;
   const pm = state.pm;
   $("#new-session").textContent = `Message ${pm?.agent?.nick || "project manager"}`;
+  const board = pm?.planning ? [{ href: "#/board", label: "Board" }] : [];
   const links = [{ href: "#/dashboard", label: "Dashboard" }, { href: "#/pm", label: pm?.agent?.nick || "Project manager" },
     { href: "#/tasks", label: "Tasks", badge: pm?.needs_ok || 0, badgeTip: pm?.needs_ok ? `${pm.needs_ok} waiting for your OK` : "" },
-    { href: "#/activity", label: "Activity" }, { href: "#/costs", label: "Costs" },
-    { href: "#/team", label: "Team" },
-    { href: "#/agents", label: "Agents", badge: alert, badgeTip: a ? agentsBadgeTip(a) : "" },
+    ...board, { href: "#/projects", label: "Projects" }, { href: "#/context", label: "Context" }, { href: "#/memory", label: "Memory" }, { href: "#/activity", label: "Activity" }, { href: "#/costs", label: "Costs" }, { href: "#/insights", label: "Insights" }, { href: "#/conversations", label: "Conversations" },
+    { href: "#/team", label: "Team", badge: alert, badgeTip: a ? agentsBadgeTip(a) : "" },
     { href: "#/scheduled", label: "Scheduled tasks" }, { href: "#/phone", label: "Phone" }];
   nav.hidden = false;
   nav.innerHTML = links.map((l) => {
-    const active = location.hash === l.href || location.hash.startsWith(l.href + "/");
+    const active = location.hash === l.href || location.hash.startsWith(l.href + "/") || location.hash.startsWith(l.href + "?");
     return `<a class="side-link${active ? " active" : ""}" href="${esc(l.href)}">${esc(l.label)}${l.badge
       ? `<span class="side-badge" title="${esc(l.badgeTip)}">${l.badge}</span>` : ""}</a>`;
   }).join("");

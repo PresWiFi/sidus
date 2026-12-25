@@ -33,6 +33,7 @@
             <p class="muted tm-note">As OpenCode calculates it from the provider's prices. Your provider's bill is what counts.</p></section>
         </div>
         ${data.total.unknown ? `<p class="muted tm-note">${data.total.unknown} run${data.total.unknown === 1 ? " has" : "s have"} no reading, so totals marked +? are too low.</p>` : ""}
+        <section class="ag-card" id="cv-talk"><h2>Conversations</h2><p class="cv-line">${data.conversations.tasks} answer task${data.conversations.tasks === 1 ? "" : "s"}, ${tokens(data.conversations)} tokens, ${spend(data.conversations)}. <a href="#/conversations">Read the threads</a></p></section>
         <section class="ag-card"><h2>By worker</h2>${table(["Worker", "Tasks", "Time", "Tokens", "Spend"], data.workers.map((w) => {
           const a = who(w.id);
           return [`<a class="cv-who" href="#/team/${esc(w.id)}">${avatar(a, 24)}<span><b>${esc(a.nick)}</b><span class="muted">${esc(w.ran_as.join(", "))}</span></span></a>`,

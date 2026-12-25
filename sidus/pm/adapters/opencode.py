@@ -46,7 +46,7 @@ class OpenCode(Adapter):
     def live(self, session: dict, pane_pid: int, scan: dict) -> None:
         """OpenCode doesn't say whether it's working, so a running OpenCode process counts as working."""
         import psutil
-        for p in processes(pane_pid):
+        for p in processes(pane_pid, scan):
             try:
                 if "opencode" in p.name() or any("opencode" in a for a in p.cmdline()[:2]):
                     session["claude"] = {"status": "busy", "name": None, "pid": p.pid}

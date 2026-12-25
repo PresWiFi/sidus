@@ -139,8 +139,8 @@ CRONTAB = """
 # comment
 MAILTO=""
 */10 * * * * /root/claude/scripts/context-sync.sh sync >/dev/null 2>&1
-*/15 * * * * cd /root/claude/etsy/cardshop && flock -n data/personalizer.lock sidus-run personalizer -- .venv/bin/python personalizer.py >> data/personalizer.log 2>&1
-0 7 * * 1 cd /root/claude/etsy/cardshop && flock -n data/foreman.lock .venv/bin/python foreman.py >> data/foreman.log 2>&1
+*/15 * * * * cd /root/claude/etsy/papershop && flock -n data/personalizer.lock sidus-run personalizer -- .venv/bin/python personalizer.py >> data/personalizer.log 2>&1
+0 7 * * 1 cd /root/claude/etsy/papershop && flock -n data/foreman.lock .venv/bin/python foreman.py >> data/foreman.log 2>&1
 @daily /opt/sidus_data/bin/sidus-run backup -- /usr/local/bin/backup.sh
 @reboot sidus-run event --agent x hi
 """
@@ -167,7 +167,7 @@ def test_describe(expr, text):
 def test_suggested_line_keeps_cd_and_flock_outside(monkeypatch):
     monkeypatch.setattr(api, "on_path", lambda: "/usr/local/bin/sidus-run")
     foreman = cron.parse(CRONTAB, "crontab")[2]
-    assert api._suggest(foreman) == ("0 7 * * 1 cd /root/claude/etsy/cardshop && flock -n data/foreman.lock "
+    assert api._suggest(foreman) == ("0 7 * * 1 cd /root/claude/etsy/papershop && flock -n data/foreman.lock "
                                      "/usr/local/bin/sidus-run foreman -- .venv/bin/python foreman.py >> data/foreman.log 2>&1")
     sync = cron.parse(CRONTAB, "crontab")[0]
     assert "sidus-run context-sync -- /root/claude/scripts/context-sync.sh" in api._suggest(sync)

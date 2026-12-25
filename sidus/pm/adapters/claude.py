@@ -1,6 +1,7 @@
 """Claude Code on the Claude plan."""
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -8,7 +9,16 @@ import time
 import uuid
 from pathlib import Path
 
+from ... import safe_open
+from .. import routing
 from .base import Adapter, Job, Launch, Started, box_dir, log_usage, processes
+
+CONFIG_MAX = 32_000_000   # bytes of a file Claude Code keeps in a sandbox
+# A worker has no agents of its own and no questions (nobody is watching the tab), and nothing that schedules work,
+# messages other sessions or people, or publishes on the owner's account.
+NOT_FOR_WORKERS = ("Task Agent AskUserQuestion Workflow CronCreate CronDelete CronList ScheduleWakeup RemoteTrigger "
+                   "SendMessage ListAgents SendToProject SendToProjectContext SendUserFile PushNotification SavePlugin "
+                   "Artifact DesignSync mcp__claude-artifacts")
 
 
 class Claude(Adapter):
@@ -58,11 +68,16 @@ class Claude(Adapter):
         from ... import asks, tmux
         from ...sessions import live_claude_processes
         if box_dir(session):
-            self._live_in_box(session, pane_pid, Path(box_dir(session)))
+            self._live_in_box(session, pane_pid, Path(box_dir(session)), scan)
+            if session["claude"] and asks.is_manager_box(box_dir(session)):
+                if "asks" not in scan:
+                    scan["asks"] = asks.pending()
+                self._asking(session, scan["asks"])
             return
         if "claude" not in scan:
-            scan["claude"], scan["asks"] = live_claude_processes(), asks.pending()
-        info = next((scan["claude"][p.pid] for p in processes(pane_pid) if p.pid in scan["claude"]), None) \
+            scan["claude"] = live_claude_processes()
+            scan.setdefault("asks", asks.pending())
+        info = next((scan["claude"][p.pid] for p in processes(pane_pid, scan) if p.pid in scan["claude"]), None) \
             if scan["claude"] else None
         if not info:
             return
@@ -71,19 +86,23 @@ class Claude(Adapter):
         if info.get("sessionId") and info["sessionId"] != session["claude_id"]:
             tmux.link(session, info["sessionId"])
         session["screen_status"] = info.get("status")
-        if any(a["kind"] == "question" for a in scan["asks"].get(session["claude_id"], [])):
+        self._asking(session, scan["asks"])
+
+    @staticmethod
+    def _asking(session: dict, asks: dict) -> None:
+        if any(a["kind"] == "question" for a in asks.get(session["claude_id"], [])):
             session["asking"] = True
             session["claude"]["status"] = "waiting"   # Claude Code says busy while the question's hook waits
 
     @staticmethod
-    def _live_in_box(session: dict, pane_pid: int, state: Path) -> None:
+    def _live_in_box(session: dict, pane_pid: int, state: Path, scan: dict) -> None:
         """Inside the sandbox Claude Code has other process ids, so its status file can't be matched by pid. Each task
         has its own folder of them; the newest is the one that runs, as long as a claude process is there at all."""
         import psutil
 
         from ... import tmux
         pid = None
-        for p in processes(pane_pid):
+        for p in processes(pane_pid, scan):
             try:
                 if "claude" in p.name() or os.path.basename(os.path.dirname(os.path.dirname(p.exe()))) == "claude":
                     pid = p.pid
@@ -92,41 +111,55 @@ class Claude(Adapter):
                 continue
         if not pid:
             return
-        files = sorted((state / "claude-sessions").glob("*.json"), key=lambda f: f.stat().st_mtime)
+        folder = state / "claude-sessions"   # writable in the box
         try:
-            info = json.loads(files[-1].read_text(encoding="utf-8")) if files else {}
-        except (OSError, ValueError):
+            files = sorted(folder.glob("*.json"), key=lambda f: f.lstat().st_mtime)
+            info = json.loads(safe_open.read_in(folder, files[-1], CONFIG_MAX)) if files else {}
+        except (OSError, ValueError, RecursionError):
             info = {}
-        if not isinstance(info, dict) or not info.get("status"):
+        status, name = (info.get("status"), info.get("name")) if isinstance(info, dict) else (None, None)
+        if not isinstance(status, str) or not status or not safe_open.utf8(status):
             return   # still starting
-        session["claude"] = {"status": info["status"], "name": info.get("name"), "pid": pid}
-        session["screen_status"] = info["status"]
+        name = name if isinstance(name, str) and safe_open.utf8(name) else None
+        session["claude"] = {"status": status, "name": name, "pid": pid}
+        session["screen_status"] = status
         sid = str(info.get("sessionId") or "")
         if re.fullmatch(r"[0-9a-f-]{36}", sid) and sid != session["claude_id"]:
             tmux.link(session, sid)
 
     @staticmethod
-    def _login() -> dict:
+    def sign_in() -> dict:
+        """What Claude Code saved when the owner signed in; {} if nobody is."""
         from ...config import settings
         try:
-            o = json.loads((settings.claude_dir / ".credentials.json").read_text()).get("claudeAiOauth") or {}
+            return json.loads((settings.claude_dir / ".credentials.json").read_text()).get("claudeAiOauth") or {}
         except (OSError, ValueError, AttributeError):
-            o = {}
+            return {}
+
+    def _login(self) -> dict:
+        o = self.sign_in()
         if not o.get("accessToken"):
             raise ValueError("Claude isn't signed in. Link it in Settings.")
         if (o.get("expiresAt") or 0) / 1000 < time.time() + 60:
-            raise ValueError("The Claude sign-in has to be renewed. Send any message to a Claude chat, then try again.")
+            raise ValueError("The Claude sign-in has to be renewed. Sidus tries by itself; if it can't, link Claude "
+                             "again in Settings.")
         return o
 
     trouble_signs = (r"You.ve (hit|reached) your .*limit", r"out of (extra )?usage", r"Please run /login", r"529 Overloaded")
 
     def check(self, agent: dict) -> None:
         from .. import sandbox
-        if sandbox.enabled():
+        if sandbox.enabled() or agent.get("operator"):
             self._login()
 
     def login_until(self) -> float | None:
         return self._login()["expiresAt"] / 1000
+
+    def login_hash(self) -> str | None:
+        token = self.sign_in().get("accessToken")   # an expiring one is renewal's job, not a reason to hold
+        if not token:
+            return None
+        return hashlib.sha256(token.encode()).hexdigest()
 
     def furnish(self, job: Job) -> dict:
         """The worker gets the current access token and not the sign-in itself, which could be used to renew it for
@@ -135,9 +168,9 @@ class Claude(Adapter):
         box = job.box
         home = f"{box.inner_home}/.claude"
         conf = box.home / ".claude.json"
-        try:   # the worker can write in its home: don't follow a link it left there
-            cfg = {} if conf.is_symlink() else json.loads(conf.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
+        try:   # the worker can write in its home: a link or pipe it left there isn't read
+            cfg = json.loads(safe_open.read_in(box.home, conf, CONFIG_MAX))
+        except (OSError, ValueError, RecursionError):
             cfg = {}
         cfg = cfg if isinstance(cfg, dict) else {}
         projects = cfg["projects"] if isinstance(cfg.get("projects"), dict) else {}
@@ -147,6 +180,10 @@ class Claude(Adapter):
         _write(conf, json.dumps(cfg))
         slug = re.sub(r"[^A-Za-z0-9]", "-", job.cwd)
         logs = settings.claude_dir / "projects" / slug
+        if routing.full_homelab(job.agent["id"]):
+            # Its own memory and transcripts: the folder above is writable by any worker with the same cwd, and whatever
+            # is in it would be loaded next to the full key. A slug of an absolute path never starts like this.
+            logs = settings.claude_dir / "projects" / f"sidus-full-{job.agent['id']}{slug}"
         status = box.state / "claude-sessions"
         for d in (logs, status):
             d.mkdir(parents=True, exist_ok=True)
@@ -158,9 +195,10 @@ class Claude(Adapter):
 
     def session(self, job: Job) -> dict:
         return {"permission_mode": "bypassPermissions", "model": job.agent["model"],
-                "extra_args": ["--mcp-config", json.dumps({"mcpServers": {"sidus": job.mcp}}),
-                               # No agents of its own, and no questions: nobody is watching the tab.
-                               "--disallowedTools", "Task Agent AskUserQuestion",
+                # No claude.ai connectors and no artifacts: the sign-in would bring both.
+                "extra_env": {"ENABLE_CLAUDEAI_MCP_SERVERS": "false", "CLAUDE_CODE_DISABLE_ARTIFACT": "1"},
+                "extra_args": ["--mcp-config", json.dumps({"mcpServers": {"sidus": job.mcp}}), "--strict-mcp-config",
+                               "--disallowedTools", NOT_FOR_WORKERS,
                                "--append-system-prompt", job.soul]}
 
     def question(self, screen: str, task: dict) -> str | None:

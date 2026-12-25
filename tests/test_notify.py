@@ -208,10 +208,20 @@ def test_session_waiting_notifies_once(n, monkeypatch):
     [i] = n.sessions_tick([_s("idle")], t + 80)
     note = n.q(ndb.get, i)
     assert note["title"] == "Fix the relay needs your approval" and note["level"] == "needs"
-    assert note["target"] == {"kind": "tmux", "name": "work", "sid": "abc"}
+    assert {k: note["target"][k] for k in ("kind", "name", "sid")} == {"kind": "tmux", "name": "work", "sid": "abc"}
     assert n.sessions_tick([_s("idle")], t + 200) == []    # once per wait
     n.sessions_tick([_s("busy")], t + 210)                 # answered at the computer: close it on the phone
     assert n.q(ndb.get, i)["state"] == "closed"
+
+
+def test_open_claude_prompt_notifies_with_only_the_question(n, monkeypatch):
+    from sidus.notify import service
+    monkeypatch.setattr(service, "last_reply", lambda sid: "Done the setup.\n\nWhich environment should I use?")
+    session = _s("waiting")
+    [i] = n.sessions_tick([session], 1000)
+    note = n.q(ndb.get, i)
+    assert note["title"] == "Fix the relay is waiting for you"
+    assert note["target"]["ping"]["text"] == "Which environment should I use?"
 
 
 def test_session_watcher_skips_quick_turns_attached_and_disabled(n, monkeypatch):
@@ -267,8 +277,8 @@ def test_agent_question_reaches_phone_and_reply_goes_back(n, monkeypatch, tmp_pa
     from sidus.agents import db as adb
     c = agents.con()
     assert n.agents_tick() == 0                            # first call learns where the tables are
-    eid = adb.add_event(c, "cardshop", "Draft ready. Approve?", reply=True)
-    adb.add_event(c, "cardshop", "just info")
+    eid = adb.add_event(c, "papershop", "Draft ready. Approve?", reply=True)
+    adb.add_event(c, "papershop", "just info")
     monkeypatch.setattr(agents, "_wake", lambda name: "started")
     assert n.agents_tick() == 1
     note = next(x for x in n.q(ndb.recent) if x["target_key"] == f"agent-event:{eid}")

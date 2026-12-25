@@ -69,7 +69,7 @@ class Codex(Adapter):
         from ...config import settings
         from ...store import all_meta, set_meta
         root = str(settings.codex_home / "sessions")
-        for p in processes(pane_pid):
+        for p in processes(pane_pid, scan):
             try:
                 if "codex" not in p.name():
                     continue

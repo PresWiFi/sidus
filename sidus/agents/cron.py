@@ -173,11 +173,12 @@ def _clean_env(job_env: dict) -> dict:
             **keep, **job_env}
 
 
-def start(command: str, job_env: dict | None = None, cwd: str | None = None) -> int:
+def start(command: str, job_env: dict | None = None, cwd: str | None = None, manual: bool = True) -> int:
     """Starts a job's command the way cron would (/bin/sh -c, in the home folder), detached from Sidus.
     sidus-run sees SIDUS_TRIGGER=manual, so it runs even when the agent is paused. Returns the pid."""
     env = _clean_env(job_env or {})
-    env["SIDUS_TRIGGER"] = "manual"
+    if manual:
+        env["SIDUS_TRIGGER"] = "manual"
     proc = subprocess.Popen(["/bin/sh", "-c", command], cwd=cwd or env.get("HOME") or "/", env=env,
                             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                             start_new_session=True)

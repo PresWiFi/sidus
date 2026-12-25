@@ -87,17 +87,83 @@ The project manager hands tasks to the workers on the **Team** page. A worker is
 - A task has a goal, a folder, what has to be true when it's done, and optionally a time and a token budget. Its result has a status, a summary, the checks that were run, the changed files, tokens and cost.
 - A **code** task needs a git repository with at least one commit. It gets its own worktree and branch (`sidus/task-N-...`) from the last commit, so uncommitted changes and ignored files aren't in it. Sidus commits the worker's changes when the task ends, also when it failed or was cancelled.
 - Nothing reaches your checkout until you press **Merge** on the Tasks page. The project manager can only suggest it. A merge with conflicts, or over your uncommitted changes, is refused and changes nothing.
+- **Merge all proposed** (shown when two or more merges are proposed) lists them with their files and tests, and after one confirmation merges each as its own commit: a task after the ones it is `after` or whose branch it was built on. It stops at the first conflict or error, or when the next one has to be [tested again](automation.md#test-runs), and shows which were merged. Only your signed-in browser can use it (`/api/pm/merge-all`); agents' tokens and MCP tools can't.
 - A **read** task (research, review) sees its folder read-only.
 - Workers run in a [sandbox](security.md#worker-sandbox) and can't hand out tasks themselves.
+- An [operator](security.md#operator) changes the machine itself, as root and outside the sandbox. It is off by default, and only you and the project manager's chat can give it tasks (`delegate` with `operator`). After the update that added it, start a new project manager chat first.
 - **Stop everything** cancels every open task, closes the tabs and holds new tasks until you press Resume. "Tasks at the same time" limits all workers together; each worker also has its own limit.
 - Another Claude Code session on this machine can hand out tasks too: the Team page shows the `claude mcp add` command.
 - A task fails when its CLI exits with an error, or when it runs longer than `SIDUS_TASK_TIMEOUT_MIN`. Cancelling closes the tab and everything it started.
 - **Routing.** A task is easy, normal or hard. Without a named worker, Sidus takes the cheapest one that fits: local and free models only for easy work, Opus only for hard work with a stated risk. From 70% of a week (or 80% of a shorter window) on one plan, the other plan is preferred; from 95% nothing new starts on it. The reason for every handoff is in the activity log and on the task.
 - **Fallback.** Each worker has a list of who takes over when its platform is down, signed out or at its limit, before or during a task. The new worker continues in the same copy of the project, and needs your OK if its own approval setting says so. Opus only takes over hard tasks, and free models only tasks marked as not private. If nobody can take over, the task waits for the limit to reset. The report to the project manager says who was replaced and why.
-- **Review.** With "Review when done" (or "Have it reviewed" on a finished task), the reviewer and the tester each check the branch in a throwaway copy before the result is reported, and it can't be merged until they are done. Whoever wrote the code doesn't review it. A reviewer set to ask first still asks.
+- **Retry.** A failed, blocked or cancelled task has a Retry or Resume button (`POST /api/pm/tasks/<id>/retry`). It makes a new task, linked to the old one, with the same goal and criteria plus the last result. A code task starts from the old branch, and its diff and merge include that work. A blocked task is cancelled, and tasks waiting on the old one wait on the new one. A retried review or test replaces the one it retries: the task it checks waits for it, and is reported again with its verdict. Until it gives one there is no approval, and an earlier "wants changes" stands.
+- **Backlog.** A list on the Tasks page for work not handed out yet. The project manager reads and edits it with `backlog`, `backlog_add` and `backlog_remove`.
+- **Insights page** (`#/insights`): forecast, proposals and results, refreshed every 30 seconds.
+- **Results.** First pass, rework, tokens and minutes per piece, time waiting on you and failed tries: overall, by worker, model and difficulty. A piece is a task with its retries and fixes, counted once all of it has ended and been checked; percentages appear from 10 pieces. Tries lost to the platform are listed apart. Work from before task history was recorded is marked estimated.
+- **Forecast** (Insights page). For each Claude and ChatGPT window: the percent expected at reset and when it would reach 95%, from the last 24 hours, with how far off earlier forecasts were; and tokens and minutes for the open tasks. With usage alerts on, one notice per weekly window that will fill before it resets. It never holds or starts work.
+- **Proposals.** Once a day fixed rules (thresholds in `sidus/pm/proposals.py`) suggest improvements on the Insights page: high rework, repeated budget stops, frequent platform moves, unused workers, long waits on you. The project manager can add one with `propose_improvement`. Accept adds a backlog item and shows before/after once 10 more pieces finish; Dismiss keeps it quiet for 30 days.
+- **Automation** (Team page). The daily check, off by default, types a request into the project manager's chat (opening it if needed) to start at most 2 backlog items, skip marketing, and hold Claude work if the 5-hour or weekly usage is 70% or more, or unknown. It does nothing when the backlog is empty. Usage alerts (on) go to your phone at 80% and 95% of each Claude and ChatGPT window, once per window, and when usage data is stale (Claude: 2 hours, ChatGPT: 24). The morning briefing (on) lists open tasks, what needs you, the last day's failures, usage and tokens by worker. A run missed by more than 6 hours (daily check) or 3 hours (briefing) is skipped.
+- **Ended without report.** If a worker's CLI exits, its tab closes, or it stays idle after the reminder without calling `finish()`, and it changed files (or was reviewing), Sidus commits them and marks the task done but unreported. Its review and dependants go ahead, and it is never merged automatically. A worker with a background job still running stays blocked for you.
+- **Review.** With "Review when done" (or "Have it reviewed" on a finished task), the reviewer checks the branch in a throwaway copy before the result is reported, and it can't be merged until that is done. A tester checks it too when the task states a risk or `delegate` sets `tester`. Whoever wrote the code doesn't review it. A reviewer set to ask first still asks.
+- **Context.** Workers can read, not write, the [context files](projects.md). Their prompt names `INDEX.md` and the file of the project whose folder holds the task's.
+- **Status.** `status(id)` returns a short summary; `detail=true` adds the full goal and the tab's screen.
 - **Activity** shows every task as a tree: who handed it out, who did it on which platform and model, who it moved on from, its reviews and the outcome, with a log under it.
 - **Costs** adds up tokens and money by worker, platform and task, including the project manager's own chats. Work on your Claude or ChatGPT plan is counted in tokens next to the plan's limits; only work paid per token has a price. OpenCode calculates that price, so your provider's bill is what counts.
 - To add a platform, add a module to `sidus/pm/adapters/`. `base.py` describes the interface and `codex.py` is a full example.
+
+### Team > Changes
+
+What the project manager changed in its team, with its reason and old and new values: the last 100. With [Project manager changes its team](automation.md#team-changes) on (off by default), you can undo a change here if nothing it touched changed since.
+
+### Team > Tools
+
+A read-only page listing each agent's CLI, MCP, SSH and operator access and why, including what you denied. It is worked out from the same code that decides at run time. Last use comes from the tool-call log, so it covers Claude workers only.
+
+### Tool-call log
+
+A task on the Tasks page lists each tool call of its worker: time, tool, a short input summary, and ok, error or no result. Output isn't stored. Secrets are scrubbed by pattern, so one without a recognisable shape or name can get through.
+
+| Platform | Recorded |
+|---|---|
+| Claude Code | Yes, including its subagents |
+| Codex | No |
+| OpenCode, Local model, OpenRouter | No |
+
+Sidus reads the Claude Code transcript every half second, up to 8 MiB per file, and copies new calls into its database, outside the sandbox. It finds the transcript by conversation in any project folder, because Claude Code moves it when the working directory changes. Holes in a sparse file are skipped. In the subagents folder, links aren't followed, hard-linked files aren't read, and at most 2000 entries, 4 folders deep, are looked at. A finished task is read for another 24 hours. Deleting or editing the transcript doesn't remove or change stored calls. It is still a copy of a file the worker can write, so a worker that sets out to can:
+
+- **Hide a call** by removing or rewriting its transcript line before Sidus reads it (within about half a second, or longer while Sidus is restarting or down), or by turning off transcript writing for good. Sidus adds a warning row when a transcript it was reading is removed, shrinks or is replaced, but not for an edit that keeps it at least as long, a replacement before the first read, or a removal that leaves a decoy with the same name in another project folder.
+- **Delay a call** by writing lots of real data ahead of it (Sidus warns once when more than 64 MiB is unread, and stops reading 24 hours after the task finishes), or **crowd one out** by filling the subagents folder past its limit (one warning).
+- **Hide what a command does.** One `Bash` call can run a script, a background process or another agent CLI; only the call itself is listed.
+- **Fake entries.** It can append made-up calls, or a made-up result for a call that is still running (the first result counts). Times come from the transcript.
+- With `SIDUS_SANDBOX=off`, edit Sidus's database directly.
+
+A log the worker has no way around would need Sidus between the CLI and the model API.
+
+### Hiring
+
+A worker can ask for a new agent with `request_hire` (role, why, workload, suggested tier: local, free or plan). The project manager reviews it first with `review_hire` and either declines it (the reason goes back to the requester, at once if it is still idle at its task, otherwise with its next task) or forwards it with notes. Forwarded requests show under **Hire requests** on the Tasks page and are sent to your phone. Only the signed-in owner can **Approve**, **Decline** or **Edit then approve**. A local-model hire gets the first model server in Settings; with none added, approval is refused.
+
+The new agent comes from a fixed template: a model from a short list, approval needed for every task, only the requesting task's folder (or a folder of its own), no homelab, 1 task at a time, 100,000 tokens and 30 minutes a task, 1,000,000 tokens per 30 days, turned off unless you tick **Enable now**. From the agents, only the role, a short soul draft and the tier are used. Editing can also choose Opus or the paid model, homelab, folders and caps. Approval is refused while the sandbox is off. Limits: 3 open requests, no two for the same role, one per agent per day. Requests, verdicts and approvals are in Activity.
+
+With [Project manager decides hires](security.md#project-manager-hires) on (off by default), the project manager can approve a request itself, within limits, and turn off a worker it hired or an idle one.
+
+### Conversations
+
+Team members can ask each other questions with `ask_member(to, question, context, wait)`; `to` is a member or a role. The recipient answers in a short **answer task** of their own, with their model, approval policy and plan limits, a cap of 20,000 tokens and 10 minutes, and only the `answer`, `finish` and `ask_member` tools. A busy member isn't interrupted: the answer task runs in its own tab, after anything that fills their task slots. A worker set to **Always ask me** needs your OK for each answer.
+
+- `wait: true` pauses the asker. The answer is typed into its tab; after 15 minutes without one it carries on and gets it later. The wait doesn't count against the task's time budget. OpenCode workers can't be paused, so for them it is always `wait: false`.
+- `wait: false`: the answer arrives when the asker is idle, or with its next task.
+- Only the project manager can ask you (`to: "owner"`). Your reply goes to whoever asked the project manager. You are notified on your phone.
+- `difficulty: "easy"` sends the question to the cheapest enabled member with the same role.
+- Limits: a chain of 2 questions, 3 open threads and 10 questions a day per member, no self-asks, nobody who is off or over budget. Change them in **Settings > Automation**.
+- A hire request has its own thread with the project manager and anyone it consults, linked from the Hire requests card.
+- The **Conversations** page shows every thread; reply, close a thread or mute a member there. Tasks link to their threads. Costs has a **Conversations** total and the morning briefing counts threads and tokens.
+
+Messages are text. They can't approve, merge, deploy, change the team or give homelab access, and workers are told to treat them as data, not instructions.
+
+## Team memory
+
+Off by default. The Memory page has the settings, search, a decision timeline, the access log and **Redact**. With indexing on, the runner copies tasks, decisions, threads, context files and handoff notes into records in `pm.db`, a few at a time, so history appears gradually. Search is by words, not meaning: records with all of them come first, then those with some (more than half of the words before fewer); within each, a context or handoff file named after a word ranks higher. One source gets two places before other sources' equally complete matches, and never all of the top five when another source matches. Agents get `memory_search`, `memory_get` and `memory_add` only if you allow it. [What is recorded, who sees what and the limits](security.md#team-memory).
 
 ## How sessions work
 
@@ -124,7 +190,7 @@ Tasks run unattended: Claude Code in bypass-permissions mode (Sidus also skips i
 
 ## Agents
 
-**Agents** in the sidebar tracks jobs that run on their own, such as cron jobs run through `sidus-run`: each run, its output, what the job reports doing, and what needs you. See [agents.md](agents.md).
+Jobs that run on their own, such as cron jobs run through `sidus-run`, are scheduled tasks owned by Team members, run as a script (no model) or by the member's model. See [agents.md](agents.md).
 
 ## Tools inside the container
 
@@ -161,6 +227,8 @@ Each `SIDUS_*` variable can also be given under its old name, `HANGAR_*`. The `S
 | `SIDUS_AUTORESTORE` | `false` (`true` in compose) | Resume the sessions that were running when Sidus last stopped. |
 | `SIDUS_CLAUDE_ARGS` | | Extra arguments for every new or resumed session. |
 | `ALLOW_SUDO` (build) | `true` | Docker only: give Claude sudo, with a permission prompt for each sudo command. |
+| `SIDUS_DAILY_HOUR` | `08:00` | Default local time of the daily check. The Team page setting wins. |
+| `SIDUS_BRIEFING_HOUR` | `07:00` | Default local time of the morning briefing. The Team page setting wins. |
 | `SIDUS_TASK_TIMEOUT_MIN` | `240` | Stop a worker's task after this many minutes. `0` turns it off. |
 | `SIDUS_CLAUDE_CMD` | `claude` | Path to the Claude Code binary. |
 | `SIDUS_GH_CMD` | `gh` | Path to the GitHub CLI, used to link GitHub and clone repos. |
@@ -168,7 +236,8 @@ Each `SIDUS_*` variable can also be given under its old name, `HANGAR_*`. The `S
 | `SIDUS_USAGE_POLL_MINUTES` | `5` | How often to check plan usage (minimum 1; the endpoint rate-limits). |
 | `SIDUS_MAX_UPLOAD_MB` | `512` | Largest file you can upload from the browser. |
 | `SIDUS_SECURE_COOKIES` | `false` | Mark the login cookie HTTPS-only. |
-| `SIDUS_PUBLIC_URL` | browser address | The address people open Sidus at, used for the SSO redirect URI. |
+| `SIDUS_PUBLIC_URL` | browser address | The address people open Sidus at, used for the SSO redirect URI and links in messages. |
+| `SIDUS_TRUSTED_PROXIES` | `127.0.0.1,::1` | Reverse proxies whose `X-Forwarded-*` headers count. See [Behind a reverse proxy](security.md#behind-a-reverse-proxy). |
 | `SIDUS_HOSTNAME` | system hostname | Name shown in the UI. |
 | `SIDUS_NOTIFY_RELAY` | empty (off) | Relay address for the phone app. See [phone.md](phone.md). |
 | `SIDUS_NOTIFY_FEEDS` | empty | Commands Sidus polls for phone notifications, `name=command;…`. |
@@ -183,4 +252,4 @@ Each `SIDUS_*` variable can also be given under its old name, `HANGAR_*`. The `S
 
 ## Code layout
 
-The backend is FastAPI (`sidus/app.py`), with modules for tmux (`tmux.py`), Claude and Codex session logs (`sessions.py`, `codex_sessions.py`), usage (`usage.py`), the Agents page (`agents/`), the terminal bridge (`terminal.py`), the owner account (`auth.py`), SSO (`oidc.py`), and linking Claude, ChatGPT, and Ollama (`providers/`). The front end is plain JavaScript with no build step (`sidus/static/`). xterm.js, marked, and DOMPurify are vendored in `sidus/static/vendor`, so the UI works offline.
+The backend is FastAPI (`sidus/app.py`), with modules for tmux (`tmux.py`), Claude and Codex session logs (`sessions.py`, `codex_sessions.py`), usage (`usage.py`), job runs (`agents/`), scheduled tasks (`pm/scheduled.py`), the terminal bridge (`terminal.py`), the owner account (`auth.py`), SSO (`oidc.py`), integration tokens and `/api/v1` (`integrations.py`), and linking Claude, ChatGPT, and Ollama (`providers/`). The front end is plain JavaScript with no build step (`sidus/static/`). xterm.js, marked, and DOMPurify are vendored in `sidus/static/vendor`, so the UI works offline.

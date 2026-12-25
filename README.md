@@ -2,7 +2,7 @@
 
 Sidus (formerly Hangar) is a self-hosted web UI for [Claude Code](https://docs.claude.com/en/docs/claude-code/overview) and OpenAI's [Codex CLI](https://github.com/openai/codex). Every session runs in tmux, so it keeps going when you close the browser, and you can reopen it from your laptop, phone, or tablet. It works with your Claude or ChatGPT plan (no API keys) or local models through Ollama or llama.cpp.
 
-![Dashboard](docs/dashboard.png)
+![Studio dashboard in demo mode](docs/studio.png)
 
 **Start here:** [Install with Docker](#docker) · [Use it from your phone](#reach-it-from-other-devices) · [How it works](docs/how-it-works.md)
 
@@ -13,10 +13,10 @@ If Sidus is useful to you, [star the repository](https://github.com/PresWiFi/sid
 - **Chats.** Message the project manager, who answers or hands work to other agents, or start a direct chat with Claude. Questions, permission requests and plans show up as cards you answer in the chat. Underneath, each chat is the real `claude` CLI in tmux, and its live terminal is one tab away.
 - **Every session in a sidebar**, titled automatically and searchable. Send a message to a stopped one to continue it.
 - **Resume or fork** any past Claude Code or Codex conversation. Running sessions come back after a restart.
-- **Usage dashboard**: your Claude and ChatGPT plan limits, when they reset, and daily token activity.
+- **Studio dashboard**: a live 3D office showing who is working, blocked or waiting on you (a status list on phones), with your Claude and ChatGPT plan limits, when they reset, and daily token activity. `#/dashboard?demo` shows it with made-up data.
 - **Works on phones**, with a key bar (Esc, Shift+Tab, arrows, Ctrl+C) and a compose box.
-- **Agents**: see what your cron jobs and agents are doing: each run's result and output, what they report having done, and what needs you. Run now and pause from the page. Uses no tokens. See [docs/agents.md](docs/agents.md).
-- **Phone**: notifications on your phone when a session is waiting for you, an agent needs you, or a script says so. Reply from the phone. End-to-end encrypted through a relay; Sidus stays off the internet. See [docs/phone.md](docs/phone.md).
+- **Scheduled work**: give cron jobs and recurring briefs to Team members: each run's result and output, what was reported, and what needs you. Script runs use no tokens. See [docs/agents.md](docs/agents.md).
+- **Phone**: notifications on your phone when a session is waiting for you, an agent needs you, or a script says so. Reply from the phone. Through the phone app (end-to-end encrypted over a relay) or a Telegram bot; Sidus stays off the internet. See [docs/phone.md](docs/phone.md).
 - **Scheduled tasks**: send a prompt to a session every hour, day, week, or on a cron schedule.
 - **GitHub without SSH keys**: sign in once, then clone, pull, and push from any session.
 - **File uploads and downloads** for each session's folder.
@@ -121,7 +121,8 @@ Set these in `.env`. The common ones:
 | `SIDUS_AUTORESTORE` | `true` | Reopen the sessions that were running when Sidus stopped. |
 | `EXTRA_PACKAGES` | | Extra Debian packages to build into the image. |
 | `ALLOW_SUDO` | `true` | Let Claude install packages with sudo (it asks you first, every time). |
-| `SIDUS_PUBLIC_URL` | browser address | The address you open Sidus at, for SSO. |
+| `SIDUS_PUBLIC_URL` | browser address | The address you open Sidus at, for SSO and links in messages. |
+| `SIDUS_TRUSTED_PROXIES` | `127.0.0.1,::1` | Reverse proxies whose `X-Forwarded-*` headers count. See [Behind a reverse proxy](docs/security.md#behind-a-reverse-proxy). |
 | `SIDUS_SECURE_COOKIES` | `false` | Set `true` when you only use HTTPS. |
 
 The full list is in [`.env.example`](.env.example) and [docs/how-it-works.md](docs/how-it-works.md#all-settings).
@@ -144,9 +145,11 @@ For other agents, copy a folder from [`skills/`](skills) into the agent's skills
 ## More
 
 - [How it works](docs/how-it-works.md): sessions, scheduled tasks, Codex and local models, tools in the container, all settings, limits.
-- [Agents](docs/agents.md): track cron jobs and what they report.
+- [Scheduled tasks](docs/agents.md): track cron jobs and what they report.
 - [Phone](docs/phone.md): notifications and replies on your phone.
 - [Sign in with SSO](docs/sso.md)
+- [Auto-merge and auto-deploy](docs/automation.md): off by default.
+- [Integration API](docs/integrations.md): read-only access for a dashboard or another app, and incoming and outgoing webhooks.
 - [Security](docs/security.md)
 
 ## Development

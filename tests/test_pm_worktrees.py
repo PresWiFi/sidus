@@ -4,7 +4,7 @@ from pathlib import Path
 import pytest
 
 from conftest import WORKSPACE
-from sidus.pm import api as pmapi, db as pmdb, worktrees as w
+from sidus.pm import api as pmapi, db as pmdb, policy, runner as pmrunner, worktrees as w
 from sidus.pm.mcp import Server
 from test_pm_runner import env  # noqa: F401
 
@@ -231,3 +231,186 @@ def test_old_tasks_are_not_collected_again(tmp_path):
     d = pmdb.DB(tmp_path / "pm.db")
     assert d.task(t["id"])["collected"] == 5.0 and d.task(t["id"])["tests"] == []
     assert {a["id"] for a in d.agents() if a["homelab"]} == {"principal-engineer", "engineer"}
+
+
+def start_code(run):
+    d, r, fake, repo = run
+    t = d.create_task("Stuck", "c", "engineer", str(repo), kind="code")
+    r.tick()
+    t = d.task(t["id"])
+    (Path(t["worktree"]) / "x.txt").write_text("x\n")
+    fake.live["pm"] = {"name": "pm", "claude": {"status": "idle"}}
+    return t, fake.live[t["session"]]["claude"], t["started"]
+
+
+def reports(fake):
+    return [text for name, text in fake.sent if name == "pm"]
+
+
+def test_stuck_worker_is_reported_with_its_changes_committed(run):
+    d, r, fake, repo = run
+    t, agent, start = start_code(run)
+    after = pmrunner.SHELL_WAIT
+    agent["status"] = "shell"
+    r.tick(now=start + 70)
+    r.tick(now=start + 70 + after + 1)                   # reminded by now (idle) or only now (shell)
+    r.tick(now=start + 70 + 2 * after + 2)
+    r.tick(now=start + 70 + 2 * after + 3)
+    got = d.task(t["id"])
+    assert got["status"] == "needs_you" and [f["path"] for f in got["files"]] == ["x.txt"]
+    assert git(repo, "show", f"{t['branch']}:x.txt") == "x\n" and Path(t["worktree"]).exists()
+    assert len(reports(fake)) == 1 and "propose_merge" not in reports(fake)[0]
+    (Path(t["worktree"]) / "y.txt").write_text("y\n")    # it can still finish, and the rest is committed too
+    assert [f["path"] for f in finish(d, r, fake, got)["files"]] == ["x.txt", "y.txt"]
+
+
+@pytest.mark.parametrize("how", ["idle", "closed", "exited"])
+def test_worker_without_finish_is_committed_and_reviewed(run, how):
+    d, r, fake, repo = run
+    t = d.create_task("Silent", "c", "engineer", str(repo), kind="code", review=True)
+    later = d.create_task("Next", "n", "principal-engineer", str(repo), after=[t["id"]], kind="code")
+    r.tick()
+    t = d.task(t["id"])
+    (Path(t["worktree"]) / "x.txt").write_text("x\n")
+    start, tab = t["started"], fake.live[t["session"]]
+    if how == "idle":
+        tab["claude"]["status"] = "idle"
+        r.tick(now=start + 70)
+        r.tick(now=start + 70 + pmrunner.IDLE_GIVE_UP + 1)
+        assert t["session"] in fake.killed
+    elif how == "closed":
+        del fake.live[t["session"]]
+        r.tick(now=start + pmrunner.STARTUP_GRACE + 1)
+    else:
+        r.capture = lambda name, lines: "boom"
+        tab.update(claude=None, exit=1)
+        r.tick(now=start + pmrunner.STARTUP_GRACE + 1)
+    got = d.task(t["id"])
+    assert got["status"] == "done" and got["unreported"] and got["verdict"] is None and got["tests"] == []
+    assert got["result"].startswith("Ended without report")
+    r.tick(now=start + 2000)                              # collected, then the review starts
+    r.tick(now=start + 2001)
+    got = d.task(t["id"])
+    assert [f["path"] for f in got["files"]] == ["x.txt"] and git(repo, "show", f"{t['branch']}:x.txt") == "x\n"
+    [review] = d.reviews(t["id"])
+    assert "Ended without report" in review["brief"]
+    assert "ended without report" in pmrunner.report_text(got, d.agent(got["agent"]), d)
+    assert any("work isn't verified" in x for x in policy.reasons(r, got))
+    assert d.task(later["id"])["status"] == "waiting"      # until the review is over
+    r.tick(now=start + 2002)
+    fake.live[f"task-{review['id']}"]["claude"]["status"] = "idle"
+    finish(d, r, fake, review, verdict="approve")
+    r.tick()
+    r.tick()
+    assert d.task(later["id"])["status"] in ("queued", "needs_ok", "running")
+
+
+def test_worker_that_changed_nothing_is_not_passed_on(run):
+    d, r, fake, repo = run
+    t = d.create_task("Empty", "c", "engineer", str(repo), kind="code", review=True)
+    r.tick()
+    del fake.live[f"task-{t['id']}"]
+    r.tick(now=d.task(t["id"])["started"] + pmrunner.STARTUP_GRACE + 1)
+    assert d.task(t["id"])["status"] == "failed" and not d.task(t["id"])["unreported"]
+
+
+@pytest.mark.parametrize("how,edits", [("closed", False), ("idle", False), ("exited", False), ("clean exit", False),
+                                       ("closed", True), ("clean exit", True)])
+def test_retry_is_passed_on_only_for_its_own_work(run, monkeypatch, how, edits):
+    d, r, fake, repo = run
+    first = d.create_task("Silent", "c", "engineer", str(repo), kind="code", review=True)
+    r.tick()
+    first = d.task(first["id"])
+    (Path(first["worktree"]) / "x.txt").write_text("x\n")
+    del fake.live[first["session"]]
+    r.tick(now=first["started"] + pmrunner.STARTUP_GRACE + 1)
+    r.tick()
+    assert d.task(first["id"])["unreported"]
+    for review in d.reviews(first["id"]):
+        d.set_task(review["id"], status="cancelled")
+    t = r.retry(first["id"])
+    later = d.create_task("Next", "n", "principal-engineer", str(repo), after=[t["id"]], kind="code")
+    r.tick()
+    t = d.task(t["id"])
+    assert t["status"] == "running"
+    if edits:
+        (Path(t["worktree"]) / "y.txt").write_text("y\n")
+    start, tab = t["started"], fake.live[t["session"]]
+    if how == "closed":
+        del fake.live[t["session"]]
+        r.tick(now=start + pmrunner.STARTUP_GRACE + 1)
+    elif how == "idle":
+        tab["claude"]["status"] = "idle"
+        r.tick(now=start + 70)
+        r.tick(now=start + 70 + pmrunner.IDLE_GIVE_UP + 1)
+    else:
+        if how == "clean exit":
+            monkeypatch.setattr(type(r._adapter(t)), "exits_when_done", True)
+        r.capture = lambda name, lines: "boom"
+        tab.update(claude=None, exit=0 if how == "clean exit" else 1)
+        r.tick(now=start + pmrunner.STARTUP_GRACE + 1)
+    r.tick(now=start + 2000)
+    r.tick(now=start + 2001)
+    got = d.task(t["id"])
+    if edits:
+        assert got["status"] == "done" and got["unreported"] and len(d.reviews(t["id"])) == 1
+    else:
+        # A worker that never answers the reminder stays with the owner.
+        assert got["status"] == ("needs_you" if how == "idle" else "failed") and not got["unreported"]
+        assert not d.reviews(t["id"]) and not d.task(later["id"])["started"]
+
+
+def test_busy_worker_is_not_reported(run):
+    d, r, fake, repo = run
+    t, agent, start = start_code(run)
+    r.tick(now=start + 3 * pmrunner.SHELL_WAIT)          # a long command
+    assert not any(name == t["session"] for name, _ in fake.sent)
+    now = start + 3 * pmrunner.SHELL_WAIT
+    for status, seconds in (("shell", pmrunner.SHELL_WAIT - 60), ("busy", 60), ("shell", pmrunner.SHELL_WAIT - 60),
+                            ("idle", 30), ("busy", pmrunner.IDLE_GIVE_UP * 2), ("idle", 30),
+                            ("idle", pmrunner.IDLE_GIVE_UP - 60)):
+        agent["status"] = status
+        r.tick(now=now)
+        now += seconds
+        r.tick(now=now)
+        assert d.task(t["id"])["status"] == "running", status
+    assert reports(fake) == []
+
+
+def proposed(d, r, fake, repo, title, path, text, **kw):
+    t = d.create_task(title, "b", "principal-engineer", str(repo), kind="code", **kw)
+    r.tick()
+    (Path(d.task(t["id"])["worktree"]) / path).write_text(text)
+    finish(d, r, fake, t)
+    return d.set_task(t["id"], merge="proposed")
+
+
+def test_merge_all_in_dependency_order_and_stops_at_a_conflict(run):
+    d, r, fake, repo = run
+    a = proposed(d, r, fake, repo, "A", "app/a.txt", "a\n")
+    b = proposed(d, r, fake, repo, "B", "b.txt", "b\n", after=[a["id"]])     # built on A's branch
+    c = proposed(d, r, fake, repo, "C", "app/a.txt", "c\n")                  # conflicts with A
+    e = proposed(d, r, fake, repo, "E", "e.txt", "e\n")
+    d.set_task(a["id"], after=[e["id"]])                                     # an `after` link against id order
+    plan = r.merge_plan()
+    order = [t["id"] for t in plan]
+    assert order == [c["id"], e["id"], a["id"], b["id"]] and not any(t["brings"] for t in plan)
+    with pytest.raises(ValueError, match="have changed"):
+        r.merge_all(order[1:])
+    assert git(repo, "log", "--format=%s").split("\n")[0] == "init"
+    res = r.merge_all(order)
+    assert [x["status"] for x in res] == ["merged", "merged", "failed", "not_merged"]
+    assert "Conflicts in app/a.txt" in res[2]["detail"] and d.task(b["id"])["merge"] == "proposed"
+    assert git(repo, "log", "--merges", "--format=%s").split("\n")[:2] == [f"Merge Sidus task #{e['id']}: E",
+                                                                          f"Merge Sidus task #{c['id']}: C"]
+    assert git(repo, "status", "--porcelain") == ""
+
+
+def test_merge_plan_orders_by_ancestry_and_names_what_comes_along(run):
+    d, r, fake, repo = run
+    a = proposed(d, r, fake, repo, "A", "a2.txt", "a\n")
+    b = proposed(d, r, fake, repo, "B", "b.txt", "b\n", after=[a["id"]])
+    d.set_task(b["id"], after=[])                                            # only the branches say it now
+    assert [t["id"] for t in r.merge_plan()] == [a["id"], b["id"]]
+    d.set_task(a["id"], merge=None)
+    assert [(t["id"], t["brings"]) for t in r.merge_plan()] == [(b["id"], [a["id"]])]

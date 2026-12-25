@@ -1,4 +1,5 @@
-"""The phone app's side of Sidus: collects notifications, sends them through the relay, and acts on replies.
+"""The phone side of Sidus: collects notifications, sends them through the relay and Telegram (telegram.py), and acts
+on replies.
 
 Sources:
 - `sidus-notify` (any script on this machine) and the Phone page's test button write notes to notify.db.
@@ -19,7 +20,9 @@ Phone messages carry a random `mid` (seen once only) and `at` (ms); anything old
 """
 from __future__ import annotations
 
+import hashlib
 import json
+import re
 import shlex
 import sqlite3
 import subprocess
@@ -29,10 +32,11 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
-from .. import tmux
+from .. import asks, tmux
 from ..config import env, settings
 from . import crypto
 from . import db as ndb
+from .telegram import Telegram, scrub
 
 REPLAY_WINDOW = 15 * 60          # seconds; phone messages outside it (either way) are dropped
 REPLY_MAX = 4000
@@ -40,7 +44,74 @@ POLL_WAIT = 45
 FEED_EVERY = 60
 WAIT_AFTER_IDLE = 15             # a session must stay waiting this long before the phone hears about it
 MIN_BUSY = 20                    # and must have worked at least this long (skips quick answers)
-APPROVAL_WORDS = ("approval needed", "needs blake", "needs you", "approve")
+APPROVAL_WORDS = ("approval needed", "needs blake", "needs you", "approve")   # the note's title on the web and phone
+# What pings Telegram when it is limited to approvals and questions.
+APPROVAL_LINES = ("approval needed", "needs blake", "i need your approval")
+APPROVAL_REQUESTS = ("please approve ", "can you approve ", "could you approve ", "would you approve ", "approve this ")
+SIGNOFF = re.compile(r"(let me know|tell me|just (say|tell|let)|your call|please (let me know|confirm|advise|decide)|"
+                     r"i['’]?ll wait|i will wait|i['’]?m waiting|waiting (for|on) |thanks)\b", re.I)
+PING_MAX = 500
+WAITING_TEXT = "Claude Code is waiting for your reply."
+
+
+def _plain(line: str) -> str:
+    """A line without its markdown: **, headings, quotes, list markers."""
+    return re.sub(r"^(?:[\s>#~|+-]|\d+[.)]\s|\[[ x]?\])+", "", re.sub(r"[*_`]", "", line)).lower()
+
+
+def _paragraphs(text: str) -> list[str]:
+    return [p.strip() for p in re.split(r"\n\s*\n", text) if p.strip()]
+
+
+def approval_request(text: str) -> str:
+    """The reply from the line that asks for approval on, or ""."""
+    lines = text.strip().split("\n")
+    for i, line in enumerate(lines):
+        if _plain(line).startswith(APPROVAL_LINES):
+            return "\n".join(lines[i:]).strip()
+    last = (_paragraphs(text) or [""])[-1]
+    return last if _plain(last).startswith(APPROVAL_REQUESTS) else ""
+
+
+def owner_question(text: str) -> str:
+    """The closing question, or "". A short "Let me know." after it doesn't hide it."""
+    for paragraph in reversed(_paragraphs(text)):
+        sentences = re.split(r"(?<=[.!?])\s+", paragraph)
+        while sentences and len(sentences[-1]) < 150 and "?" not in sentences[-1] and SIGNOFF.match(_plain(sentences[-1])):
+            sentences.pop()
+        if sentences:
+            rest = paragraph[:paragraph.rfind(sentences[-1]) + len(sentences[-1])]
+            return rest if rest.rstrip(" \t*_`~\"'”’)]").endswith("?") else ""
+    return ""
+
+
+def excerpt(text: str, limit: int = PING_MAX) -> str:
+    """Keeps the end, which is where a question is."""
+    return text if len(text) <= limit else "…" + text[1 - limit:]
+
+
+def _approval_excerpt(text: str) -> str:
+    if len(text) <= PING_MAX:
+        return text
+    end = text.rfind("?") + 1
+    if end <= PING_MAX:
+        return text[:PING_MAX - 1] + "…"
+    return text.split("\n")[0][:150] + "\n" + excerpt(text[:end], PING_MAX - 151)
+
+
+def session_ping(label: str, text: str, waiting: bool = False, ask: dict | None = None) -> dict | None:
+    """What Telegram says about a waiting session, or None if it isn't asking for anything."""
+    title = f"{label} is waiting for you"
+    if ask:
+        asked = [str(q.get("question") or "") for q in (ask.get("input") or {}).get("questions") or []]
+        if body := scrub("\n".join(q for q in asked if q)):   # scrubbed before cutting, so no secret is split
+            return {"title": title, "text": excerpt(body, 1400)}
+    text = scrub(text)
+    if approval := approval_request(text):
+        return {"title": f"{label} needs your approval", "text": _approval_excerpt(approval)}
+    if question := owner_question(text):
+        return {"title": title, "text": excerpt(question)}
+    return {"title": title, "text": WAITING_TEXT} if waiting else None
 
 
 def _feeds(value: str) -> list[tuple[str, list[str]]]:
@@ -67,6 +138,7 @@ class Notifier:
                        "feeds": {n: {"ok": None, "at": None, "error": None} for n, _ in self.feeds}}
         self.watch: dict[str, dict] = {}   # tmux session name -> what the session watcher knows
         self.threads: list[threading.Thread] = []
+        self.telegram = Telegram(self, data_dir)
 
     # ---------- database ----------
 
@@ -83,6 +155,23 @@ class Notifier:
         note = self.q(ndb.add, title, body, **kw)
         self.wake.set()
         return note
+
+    def sync_waiting(self, items: dict, new: list) -> None:
+        """The project manager's items that wait on the owner: a note for each new one, and the notes of those that
+        no longer wait are closed. The notes have no reply target, so a reply can't act on anything."""
+        with self.lock:
+            c = self.con()
+            have = {r[0] for r in c.execute("SELECT target_key FROM notes WHERE target_key LIKE 'wait:%' AND state = 'info'")}
+            for k in new:
+                if f"wait:{k}" not in have:
+                    ndb.add(c, items[k]["title"], items[k]["body"], level="needs", link=items[k]["link"],
+                            target_key=f"wait:{k}")
+            for key in have - {f"wait:{k}" for k in items}:
+                ndb.set_state(c, c.execute("SELECT id FROM notes WHERE target_key = ? AND state = 'info'",
+                                           (key,)).fetchone()[0], "closed")
+            # Their tabs going idle is the same item, not another one to announce.
+            ndb.kv_set(c, "waiting_sessions", json.dumps([v["session"] for v in items.values() if v and v["session"]]))
+        self.wake.set()
 
     def key(self) -> str | None:
         return self.q(ndb.kv_get, "key")
@@ -252,23 +341,27 @@ class Notifier:
                 continue
             name, status = s["name"], s["claude"].get("status")
             names.add(name)
+            filtered = self.setting("telegram_approvals_waiting")
             w = self.watch.get(name)
-            if w is None:  # first sight (or Sidus just started): learn the state, don't notify
-                self.watch[name] = {"status": status, "busy_since": now if status == "busy" else None,
-                                    "idle_since": None if status == "busy" else now, "busy_for": 0, "notified": True}
-                continue
+            if w is None:  # first sight (or Sidus just started): learn the state; only an open prompt notifies
+                prompt = filtered and status == "waiting"
+                w = self.watch[name] = {"status": status, "busy_since": now if status == "busy" else None,
+                                        "idle_since": None if status == "busy" else now, "busy_for": 0,
+                                        "notified": not prompt, "seen_before": prompt}
             if status == "busy":
                 if w["status"] != "busy":
-                    w.update(busy_since=now, idle_since=None, notified=False)
+                    w.update(busy_since=now, idle_since=None, notified=False, seen_before=False)
                     self.q(ndb.close_open, f"tmux:{name}")  # answered some other way
             else:
                 if w["status"] == "busy":
                     w.update(idle_since=now, busy_for=now - (w["busy_since"] or now))
-                if (not w["notified"] and w["idle_since"] and now - w["idle_since"] >= WAIT_AFTER_IDLE
-                        and w["busy_for"] >= MIN_BUSY and not s.get("attached")):
+                waiting_prompt = filtered and status == "waiting"
+                if (not w["notified"] and w["idle_since"] and (waiting_prompt or now - w["idle_since"] >= WAIT_AFTER_IDLE)
+                        and (waiting_prompt or w["busy_for"] >= MIN_BUSY) and not s.get("attached")):
                     w["notified"] = True
-                    if self.setting("sessions"):
-                        created.append(self._session_note(s))
+                    if self.setting("sessions") and name not in json.loads(self.q(ndb.kv_get, "waiting_sessions", "[]")):
+                        if note_id := self._session_note(s, w["seen_before"]):
+                            created.append(note_id)
             w["status"] = status
         for gone in set(self.watch) - names:
             del self.watch[gone]
@@ -277,20 +370,31 @@ class Notifier:
             self.wake.set()
         return created
 
-    def _session_note(self, s: dict) -> int:
+    def _session_note(self, s: dict, seen_before: bool = False) -> int:
+        """`seen_before`: the wait may be older than this Sidus process, so it can have a note already."""
         label = s.get("label") or s["name"]
-        text = last_reply(s.get("claude_id"))
-        low = text.lower()
-        approval = any(w in low for w in APPROVAL_WORDS)
+        sid, key = s.get("claude_id"), f"tmux:{s['name']}"
+        text = last_reply(sid)
+        ask = next((a for a in asks.pending().get(sid or "", []) if a["kind"] == "question"), None)
+        mark = hashlib.sha256(f"{sid}\n{ask['id'] if ask else ''}\n{text}".encode("utf-8", "replace")).hexdigest()
+        if seen_before:
+            old = self.q(lambda c: c.execute("SELECT target FROM notes WHERE target_key = ? ORDER BY id DESC LIMIT 1",
+                                             (key,)).fetchone())
+            if old and json.loads(old[0] or "{}").get("mark") == mark:
+                return 0
+            self.q(ndb.close_open, key)
+        approval = any(w in text.lower() for w in APPROVAL_WORDS)
         title = f"{label} needs your approval" if approval else f"{label} is waiting for you"
+        ping = session_ping(label, text, (s.get("claude") or {}).get("status") == "waiting", ask)
         return self.q(ndb.add, title, text[-3000:], source="session", level="needs",
-                      target={"kind": "tmux", "name": s["name"], "sid": s.get("claude_id")},
-                      target_key=f"tmux:{s['name']}")
+                      target={"kind": "tmux", "name": s["name"], "sid": sid, "mark": mark, "ping": ping},
+                      target_key=key)
 
     # ---------- agents ----------
 
     def agents_tick(self) -> int:
         from ..agents import api as agents
+        from ..pm.policy import base_url
         if not agents.DB_PATH.exists():
             return 0
         cur_e = self.q(ndb.kv_get, "agents_event")
@@ -307,7 +411,7 @@ class Notifier:
             level = "needs" if e["reply"] else ("error" if e["level"] == "error" else "warn")
             target = {"kind": "agent", "event": e["id"]} if e["reply"] else None
             self.q(ndb.add, f"{e['agent']}: {e['text'][:120]}", e["text"], source=e["agent"], level=level,
-                   link=e["link"], target=target, target_key=f"agent-event:{e['id']}")
+                   link=e["link"] or f"{base_url()}/#/agents", target=target, target_key=f"agent-event:{e['id']}")
             self.q(ndb.kv_set, "agents_event", str(e["id"]))
             made += 1
         for r in agents.q("""SELECT id, agent, ended, status, exit_code FROM runs
@@ -370,7 +474,8 @@ class Notifier:
     def start(self) -> None:
         self.con()
         self.q(ndb.prune)
-        loops = [("notify-send", self._send_loop), ("notify-poll", self._poll_loop), ("notify-watch", self._watch_loop)]
+        loops = [("notify-send", self._send_loop), ("notify-poll", self._poll_loop), ("notify-watch", self._watch_loop),
+                 ("telegram-send", self.telegram.send_loop), ("telegram-poll", self.telegram.poll_loop)]
         for name, fn in loops:
             t = threading.Thread(target=self._guard, args=(fn,), name=name, daemon=True)
             t.start()

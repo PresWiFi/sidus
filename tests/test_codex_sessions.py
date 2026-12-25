@@ -198,10 +198,9 @@ def test_codex_label_becomes_name_once_linked(tmux_calls, workspace, monkeypatch
     class P:
         pid = 42
         def name(self): return "codex"
-        def children(self, recursive=True): return []
         def open_files(self):
             return [type("F", (), {"path": str(settings.codex_home / "sessions" / f"rollout-x-{SID}.jsonl")})()]
-    monkeypatch.setattr(tmux.psutil, "Process", lambda pid: P())
+    monkeypatch.setattr("sidus.pm.adapters.codex.processes", lambda pid, scan: [P()])
     monkeypatch.setattr(codex_index, "get", lambda sid: None)
     adapters.get("codex").live(s, 1, {})
     assert s["claude_id"] == SID

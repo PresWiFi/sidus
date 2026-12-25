@@ -31,7 +31,7 @@ CREATE TABLE IF NOT EXISTS runs (
     agent TEXT NOT NULL,
     started REAL NOT NULL,
     ended REAL,
-    status TEXT NOT NULL,                 -- running, ok, failed, lost
+    status TEXT NOT NULL,                 -- running, ok, failed, lost, blocked
     exit_code INTEGER,
     pid INTEGER,
     cwd TEXT,

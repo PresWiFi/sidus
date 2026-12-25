@@ -3,7 +3,9 @@
 (() => {
   const { api, esc, fmt, topbar, setMain } = window.sidus;
   const { avatar, chip, when, span } = window.sidus.team;
-  const KIND = { task: "Task", approval: "Approval", routing: "Routing", chat: "Chat", memory: "Memory", agent: "Team" };
+  const KIND = { task: "Task", approval: "Approval", routing: "Routing", chat: "Chat", memory: "Memory", agent: "Team", deploy: "Deploy" };
+
+  const linked = (text) => esc(text).replace(/Roll back: https?:\/\/\S+#\/rollback/g, '<a href="#/rollback">Roll back</a>');
 
   function view() {
     setMain(`${topbar("Activity")}<div class="scroll"><div class="page tm-page" id="av"><p class="muted">Loading…</p></div></div>`);
@@ -41,14 +43,14 @@
         const by = days.get(d);
         by.set(t.manager, [...(by.get(t.manager) || []), t]);
       }
-      const manager = (m) => (m === "pm" ? data.pm : { nick: m[0].toUpperCase() + m.slice(1), role: "Connected session", color: "#475569" });
+      const manager = (m) => (m === "pm" ? data.pm : m === "schedule" ? { nick: "Schedule", role: "Scheduled tasks", color: "#475569" } : { nick: m[0].toUpperCase() + m.slice(1), role: "Connected session", color: "#475569" });
       const html = `<div class="page-head"><h1>Activity</h1><p class="muted ag-sub">Who handed what to whom.</p></div>
         ${[...days].reverse().map(([d, by]) => `<section class="ag-card"><h2>${esc(d)}</h2><ul class="av-tree">${[...by].sort((x, y) => y[1].at(-1).id - x[1].at(-1).id).map(([m, list]) => {
           const p = manager(m);
           return `<li>${line(p, `<b>${esc(p.nick)}</b>`, `${esc(p.role)} · handed out ${list.length} task${list.length === 1 ? "" : "s"}`, "")}
             <ul>${list.map((t) => node(t, kids)).reverse().join("")}</ul></li>`; }).join("")}</ul></section>`).join("") || `<section class="ag-card"><p>Nothing handed out yet.</p></section>`}
         ${tasks.length && older ? `<button class="btn small ghost av-more" data-more="tasks">Show older tasks</button>` : ""}
-        <section class="ag-card"><h2>Log</h2><ul class="av-log">${events.map((e) => `<li><span class="muted">${esc(when(e.ts))}</span><span class="av-kind">${esc(KIND[e.kind] || e.kind)}</span><span>${esc(e.text)}</span></li>`).join("")}</ul>
+        <section class="ag-card"><h2>Log</h2><ul class="av-log">${events.map((e) => `<li><span class="muted">${esc(when(e.ts))}</span><span class="av-kind">${esc(KIND[e.kind] || e.kind)}</span><span>${linked(e.text)}</span></li>`).join("")}</ul>
         ${moreEvents ? `<button class="btn small ghost av-more" data-more="log">Show older entries</button>` : ""}</section>`;
       if (html !== shown) document.getElementById("av").innerHTML = shown = html;
     }

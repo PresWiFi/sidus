@@ -4,10 +4,13 @@ from __future__ import annotations
 import mimetypes
 import os
 import re
+import stat
 import uuid
 from pathlib import Path
 
+from . import safe_open
 from .config import settings
+from .notify.telegram import token_path
 
 
 class FileError(Exception):
@@ -30,6 +33,8 @@ def _check(path: str) -> str:
         raise FileError("Path must be absolute")
     if not inside_workspace(path):
         raise FileError("Outside the configured workspaces (SIDUS_WORKSPACES)", 403)
+    if os.path.realpath(path) == os.path.realpath(token_path(settings.data_dir)):
+        raise FileError("Sidus keeps this file private", 403)
     return os.path.realpath(path)
 
 
@@ -41,6 +46,8 @@ def listing(path: str) -> dict:
     try:
         with os.scandir(real) as it:
             for e in it:
+                if not safe_open.utf8(e.name):
+                    continue
                 try:
                     is_dir = e.is_dir()
                     st = e.stat()
@@ -61,6 +68,32 @@ def download_path(path: str) -> str:
     if not os.path.isfile(real):
         raise FileError("Not a file", 404)
     return real
+
+
+def response(path: str, **kwargs):
+    """A FileResponse for what download_path() returned. Agents write in the workspaces, so the file is opened once,
+    checked again, and served from that handle: swapping in a link or a pipe afterwards does nothing."""
+    from fastapi.responses import FileResponse
+
+    class Pinned(FileResponse):
+        async def __call__(self, scope, receive, send):
+            try:
+                await super().__call__(scope, receive, send)
+            finally:
+                os.close(fd)
+
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+    except OSError:
+        raise FileError("Not a file", 404)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or _check(os.readlink(f"/proc/self/fd/{fd}")) != path:
+            raise FileError("Not a file", 404)
+        return Pinned(f"/proc/self/fd/{fd}", stat_result=st, filename=Path(path).name, **kwargs)
+    except BaseException:
+        os.close(fd)
+        raise
 
 
 _BAD = re.compile(r'[\x00-\x1f/\\]')
@@ -131,12 +164,11 @@ SCRIPTS_CSP = "sandbox allow-scripts allow-popups allow-forms allow-modals allow
 def inline_response(path: str, scripts: bool = False, download: bool = False):
     """Text of any kind goes out as text/plain so the browser shows it. HTML and SVG stay sandboxed (scripts only
     when asked, and never with Sidus's origin); images and PDFs keep their type so the browser can render them."""
-    from fastapi.responses import FileResponse
     kind, _ = mimetypes.guess_type(path)
     if kind is None or kind in _TEXT_TYPES or (kind.startswith("text/") and kind != "text/html"):
         kind = "text/plain; charset=utf-8"
-    resp = FileResponse(path, media_type=kind, filename=Path(path).name,
-                        content_disposition_type="attachment" if download else "inline")
+    resp = response(path, media_type=kind,
+                    content_disposition_type="attachment" if download else "inline")
     if kind in _HTML:
         resp.headers["Content-Security-Policy"] = SCRIPTS_CSP if scripts else "sandbox"
     elif not kind.startswith(_NATIVE):

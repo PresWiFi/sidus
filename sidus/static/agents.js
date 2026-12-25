@@ -1,12 +1,12 @@
-/* Agents page: jobs that run on their own (cron through sidus-run), what they did, and what needs you.
-   Reads /api/agents; polls only while the page is open and visible. */
+/* Scheduled tasks: the lists on the Team pages (team.js), the New/Edit dialog, and a task's own page with its runs.
+   Reads /api/agents; polls only while a page is open and visible. */
 (() => {
   const { api, esc, toast, fmt, topbar, setMain, viewHref } = window.sidus;
 
-  const STATE_TEXT = { running: "Running", ok: "OK", failed: "Failing", paused: "Paused", new: "Not run yet" };
-  const RUN_TEXT = { running: "Running", ok: "OK", failed: "Failed", lost: "Lost" };
+  const STATE_TEXT = { running: "Running", ok: "OK", failed: "Failing", paused: "Paused", blocked: "Blocked", new: "Not run yet" };
+  const RUN_TEXT = { running: "Running", ok: "OK", failed: "Failed", lost: "Lost", blocked: "Blocked" };
   const LEVEL_TEXT = { info: "Info", done: "Done", attention: "Needs you", error: "Error", reply: "You" };
-  const WAKE_TEXT = { started: "started to read it", running: "is running and reads it on its next step", queued: "reads it on its next run" };
+  const WAKE_TEXT = { started: "started to read it", running: "is running and reads it on its next step", queued: "reads it on its next run", continuing: "continues with your answer" };
 
   /* A reply box (under a question) or a message box (on an agent's page). Drafts survive the 10 s refresh. */
   const replyForm = (key, agent, placeholder) => `<form class="ag-replybox" data-reply="${esc(key)}" data-to="${esc(agent)}">
@@ -30,7 +30,8 @@
     return new Date(ts * 1000).toLocaleString(undefined, { weekday: "short", hour: "numeric", minute: "2-digit" });
   }
   const stamp = (ts) => (ts ? new Date(ts * 1000).toLocaleString(undefined, { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" }) : "");
-  const agentHref = (name) => `#/agents/${encodeURIComponent(name)}`;
+  const agentHref = (name) => `#/job/${encodeURIComponent(name)}`;
+  const ownerHref = (owner) => (owner ? `#/team/${encodeURIComponent(owner)}` : "#/team");
   const safeLink = (link) => {
     if (!link) return "";
     if (/^https?:\/\//i.test(link)) return `<a href="${esc(link)}" target="_blank" rel="noopener">Open ↗</a>`;
@@ -108,87 +109,63 @@
     }).join("")}</ol>`;
   }
 
-  /* ---------------- #/agents ---------------- */
+  /* ---------------- parts for the Team pages ---------------- */
 
-  function listView() {
-    setMain(`${topbar("Agents")}<div class="scroll"><div class="page ag-page" id="ag">
-      <div class="page-head"><div><h1>Agents</h1><p class="muted ag-sub" id="ag-sub"></p></div></div>
-      <div id="ag-body"><p class="muted">Loading…</p></div></div></div>`);
-    let disposed = false, data = null, feed = { items: [], more: false };
+  /* One scheduled task, with what it is asking and its buttons. */
+  function jobRow(a, needs) {
+    const ev = a.last_event;
+    const mine = needs.filter((i) => i.agent === a.name);
+    return `<div class="sj" data-agent="${esc(a.name)}">
+      <div class="sj-head"><a class="ag-name" href="${agentHref(a.name)}"><span class="ag-dot ag-state-${esc(a.state)}" title="${esc(STATE_TEXT[a.state])}"></span><b>${esc(a.title)}</b></a>
+        <span class="sj-tag">${a.mode === "agent" ? "Agent" : "Script"}</span>${a.group ? `<span class="muted">${esc(a.group)}</span>` : ""}</div>
+      <div class="sj-facts"><span>${scheduleText(a)}</span><span>${lastRunText(a)}</span>
+        <span class="muted">${a.runs_24h} run${a.runs_24h === 1 ? "" : "s"} today${a.failed_24h ? ` · <span class="ag-bad">${a.failed_24h} failed</span>` : ""}</span></div>
+      <div class="sj-event">${ev && mine.some((i) => i.id === ev.id || i.text === ev.text) ? "" : ev ? `${ev.level !== "info" ? pill(ev.level) : ""}<span title="${esc(stamp(ev.ts))}">${esc(ev.text)}</span>` : `<span class="dim">No events reported</span>`}</div>
+      ${mine.length ? `<div class="sj-needs"><b>Needs you</b>${needsList(mine, { showAgent: false })}</div>` : ""}
+      <div class="sj-actions">${actions(a).replace(/^<div class="ag-actions">|<\/div>$/g, "")}<button class="btn small ghost" data-aa="edit">Edit</button></div></div>`;
+  }
 
-    function render() {
-      if (disposed || !data) return;
-      const { agents, needs, other_jobs: other, setup } = data;
-      const running = agents.filter((a) => a.state === "running").length;
-      const failing = agents.filter((a) => a.failing).length;
-      $("#ag-sub").textContent = agents.length
-        ? [`${agents.length} agent${agents.length === 1 ? "" : "s"}`, running && `${running} running`,
-          failing ? `${failing} failing` : "no failures", needs.length && `${needs.length} need${needs.length === 1 ? "s" : ""} you`].filter(Boolean).join(" · ")
-        : "";
-      const groups = {};
-      for (const a of agents) (groups[a.project || "Other"] ||= []).push(a);
-      const body = [];
-      if (needs.length) {
-        body.push(`<section class="ag-card ag-needs-card"><h2>Needs you
-          <button class="btn small ghost" data-aa="dismiss-all"${needs.some((i) => i.kind === "event") ? "" : " hidden"}>Dismiss all</button></h2>
-          ${needsList(needs)}</section>`);
-      }
-      if (agents.length) {
-        body.push(`<section class="ag-card"><h2>Agents</h2>${Object.keys(groups).sort().map((g) => `
-          ${Object.keys(groups).length > 1 ? `<h3 class="ag-group">${esc(g)}</h3>` : ""}
-          <div class="ag-table">${groups[g].map(row).join("")}</div>`).join("")}</section>`);
-        body.push(`<section class="ag-card"><h2>Activity</h2><div id="ag-feed">${activityList(feed.items)}</div>
-          ${feed.more ? `<button class="btn small ghost" data-aa="more">Show older</button>` : ""}</section>`);
-      } else {
-        body.push(emptyState(setup));
-      }
-      if (other.length) {
-        body.push(`<details class="ag-card ag-other" data-k="other"><summary><h2>Other cron jobs <span class="muted">(${other.filter((j) => j.source === "crontab").length} in your crontab, not tracked)</span></h2></summary>
-          <p class="muted">To track one, run it through <code>sidus-run</code>. Change its crontab line (<code>crontab -e</code>) to the suggested one; pick any short name.</p>
-          ${otherJobs(other.filter((j) => j.source === "crontab"), true)}
-          ${other.some((j) => j.source !== "crontab") ? `<h3>System jobs (/etc/crontab, /etc/cron.d)</h3>${otherJobs(other.filter((j) => j.source !== "crontab"), false)}` : ""}</details>`);
-      }
-      if (agents.length && !setup.on_path) body.push(setupNote(setup));
-      keepOpen(() => { $("#ag-body").innerHTML = body.join(""); });
-    }
+  const ownedBy = (data, owner) => data.agents.filter((a) => a.owner === owner);
+  function jobList(data, owner) {
+    const list = ownedBy(data, owner).sort((a, b) => a.group.localeCompare(b.group) || a.title.localeCompare(b.title));
+    return `<div class="sj-list"><div class="sj-title"><h3>Scheduled tasks</h3>
+        <button class="btn small ghost" data-aa="new" data-owner="${esc(owner)}">New</button></div>
+      ${list.map((a) => jobRow(a, data.needs)).join("") || `<p class="dim">None</p>`}</div>`;
+  }
 
-    function row(a) {
-      const ev = a.last_event;
-      return `<div class="ag-row" data-agent="${esc(a.name)}">
-        <a class="ag-name" href="${agentHref(a.name)}"><span class="ag-dot ag-state-${esc(a.state)}" title="${esc(STATE_TEXT[a.state])}"></span><b>${esc(a.name)}</b></a>
-        <div class="ag-sched">${scheduleText(a)}</div>
-        <div class="ag-last">${lastRunText(a)}</div>
-        <div class="ag-24h muted">${a.runs_24h} run${a.runs_24h === 1 ? "" : "s"} today${a.failed_24h ? ` · <span class="ag-bad">${a.failed_24h} failed</span>` : ""}</div>
-        <div class="ag-event">${ev ? `${ev.level !== "info" ? pill(ev.level) : ""}<span title="${esc(stamp(ev.ts))}">${esc(ev.text)}</span>` : `<span class="dim">No events reported</span>`}</div>
-        ${actions(a)}</div>`;
-    }
+  const picks = new Map();   // job -> owner chosen but not confirmed yet; kept across redraws
 
-    async function load() {
-      try {
-        const [d, f] = await Promise.all([api("/api/agents"), api("/api/agents/activity?limit=40")]);
-        if (disposed) return;
-        data = d;
-        // Keep older pages the person loaded; refresh only the newest.
-        const older = feed.items.filter((i) => f.items.length && i.ts < f.items[f.items.length - 1].ts);
-        feed = { items: [...f.items, ...older], more: older.length ? feed.more : f.more };
-        render();
-      } catch (ex) { if (!disposed) $("#ag-body").innerHTML = `<p class="error">${esc(ex.message)}</p>`; }
-    }
+  /* Jobs with no owner, and the owners suggested for migrated ones. */
+  function unassigned(data, team) {
+    const list = ownedBy(data, "");
+    if (!list.length) return "";
+    team = team.filter((m) => !m.operator);
+    const chosen = (a) => (team.some((m) => m.id === picks.get(a.name)) ? picks.get(a.name) : a.suggested);
+    const pick = (a) => `<div class="sj-confirm" data-agent="${esc(a.name)}"><span>Suggested owner for <b>${esc(a.title)}</b>:</span>
+      <select aria-label="Owner for ${esc(a.title)}">${team.map((m) => `<option value="${esc(m.id)}"${m.id === chosen(a) ? " selected" : ""}>${esc(m.nick)} (${esc(m.role)})</option>`).join("")}</select>
+      <button class="btn small" data-aa="confirm">Confirm</button><button class="btn small ghost" data-aa="decline">Leave unassigned</button></div>`;
+    const ask = list.filter((a) => a.suggested);
+    return `<section class="ag-card"><h2>Unassigned <span class="muted">${list.length}</span></h2>
+      ${ask.length ? `<div class="sj-asks"><p class="muted">These jobs were already there. Say who they belong to. Their crontab lines and history don't change.</p>${ask.map(pick).join("")}</div>` : ""}
+      <div class="sj-list">${list.map((a) => jobRow(a, data.needs)).join("")}</div></section>`;
+  }
 
-    $("#ag").addEventListener("click", (e) => onAction(e, data, load, async (b) => {
-      if (b.dataset.aa === "more") {
-        const last = feed.items[feed.items.length - 1];
-        const f = await api(`/api/agents/activity?limit=40&before=${last.ts}`);
-        feed = { items: [...feed.items, ...f.items], more: f.more };
-        render();
-        return true;
-      }
-      return false;
-    }));
-    onReply(load);
-    load();
-    const timer = setInterval(() => !document.hidden && load(), 10000);
-    return { dispose() { disposed = true; clearInterval(timer); } };
+  /* Everything that needs you, across all scheduled tasks. */
+  function allNeeds(data) {
+    if (!data.needs.length) return "";
+    return `<section class="ag-card ag-needs-card"><h2>Needs you <span class="muted">${data.needs.length}</span>
+      <button class="btn small ghost" data-aa="dismiss-all"${data.needs.some((i) => i.kind === "event") ? "" : " hidden"}>Dismiss all</button></h2>
+      ${needsList(data.needs.map((i) => ({ ...i, reply: 0 })))}
+      ${data.needs.some((i) => i.reply) ? `<p class="muted">Reply boxes are under each task below.</p>` : ""}</section>`;
+  }
+
+  function extras(data) {
+    const { other_jobs: other, setup, agents } = data;
+    const mine = other.filter((j) => j.source === "crontab"), system = other.filter((j) => j.source !== "crontab");
+    return `${other.length ? `<details class="ag-card ag-other" data-k="other"><summary><h2>Other cron jobs <span class="muted">(${mine.length} in your crontab, not tracked)</span></h2></summary>
+        <p class="muted">To track one, run it through <code>sidus-run</code>. Change its crontab line (<code>crontab -e</code>) to the suggested one; pick any short name.</p>
+        ${otherJobs(mine, true)}${system.length ? `<h3>System jobs (/etc/crontab, /etc/cron.d)</h3>${otherJobs(system, false)}` : ""}</details>` : ""}
+      ${agents.length && !setup.on_path ? setupNote(setup) : ""}`;
   }
 
   function otherJobs(jobs, suggest) {
@@ -198,20 +175,6 @@
       <button class="btn small ghost" data-copy="${esc(j.suggest)}">Copy</button></div>` : ""}</div>`).join("");
   }
 
-  function emptyState(setup) {
-    const cmd = setup.cmd;
-    return `<section class="ag-card ag-empty"><h2>Track a job</h2>
-      <p>Agents shows jobs that run on their own: what ran, when, whether it worked, its output, and what it reports doing. It reads a small database the jobs write to, so it uses no tokens and runs nothing in the background.</p>
-      <ol>
-        <li>In <code>crontab -e</code>, run the job through <code>sidus-run</code> with a short name:
-          <code class="ag-code">*/15 * * * * cd /path/to/project &amp;&amp; ${esc(cmd)} my-job -- python job.py</code></li>
-        <li>Optional: have the job say what it did:
-          <code class="ag-code">${esc(cmd)} event "Created 3 draft listings"</code>
-          <code class="ag-code">${esc(cmd)} event --level attention "Order 3715 needs a reply"</code>
-          From Python, copy <code>sidus/agents/report.py</code> into the project and call <code>report("…")</code>.</li>
-      </ol>
-      ${setup.on_path ? "" : setupText(setup)}</section>`;
-  }
   const setupText = (setup) => `<p class="muted">Use the full path in crontab lines: cron's PATH is only <code>/usr/bin:/bin</code>. For a shorter, stable path (<code>/usr/local/bin/sidus-run</code>), run <code>python -m sidus install-sidus-run</code> once as root on this machine (the Proxmox install does this for you). Until then use <code>${esc(setup.shim)}</code>.</p>`;
   const setupNote = (setup) => `<section class="ag-card">${setupText(setup)}</section>`;
 
@@ -222,6 +185,9 @@
     const b = e.target.closest("button[data-aa]");
     if (!b) return;
     const name = b.closest("[data-agent]")?.dataset.agent || data?.agent?.name;
+    if (b.dataset.aa === "new" || b.dataset.aa === "edit") {
+      return dialog(b.dataset.aa === "edit" ? name : null, b.dataset.owner || "", reload);
+    }
     b.disabled = true;
     try {
       if (extra && (await extra(b))) return;
@@ -237,6 +203,11 @@
         const li = b.closest("[data-event]");
         await api(`/api/agents/events/${li.dataset.event}/dismiss`, { method: "POST" });
         li.remove();
+      } else if (act === "confirm" || act === "decline") {
+        const owner = act === "confirm" ? b.closest(".sj-confirm").querySelector("select").value : "";
+        await api(`/api/agents/tasks/${encodeURIComponent(name)}/confirm`, { method: "POST", body: { owner } });
+        picks.delete(name);
+        b.blur();
       } else if (act === "dismiss-all") {
         await api("/api/agents/events/dismiss", { method: "POST", body: { agent: data?.agent?.name || "" } });
       }
@@ -246,11 +217,85 @@
     finally { b.disabled = false; }
   }
 
-  /* ---------------- #/agents/<name> ---------------- */
+  /* ---------------- New and Edit ---------------- */
+
+  const DAY_NAMES = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
+  const two = (n) => String(n).padStart(2, "0");
+  /* A cron expression as the dialog's fields. */
+  function preset(expr) {
+    let m;
+    if (!expr) return { type: "none" };
+    if ((m = expr.match(/^\*\/(\d+) \* \* \* \*$/))) return { type: "every", n: m[1] };
+    if ((m = expr.match(/^(\d+) (\d+) \* \* (\*|[0-6])$/))) return { type: m[3] === "*" ? "daily" : "weekly", time: `${two(m[2])}:${two(m[1])}`, day: m[3] };
+    return { type: "cron", expr };
+  }
+  function expression(f) {
+    const type = f.stype.value;
+    if (type === "none") return "";
+    if (type === "every") return `*/${f.every.value} * * * *`;
+    if (type === "cron") return f.cron.value.trim();
+    const [h, m] = f.time.value.split(":").map(Number);
+    return `${m} ${h} * * ${type === "weekly" ? f.day.value : "*"}`;
+  }
+
+  async function dialog(name, owner, reload) {
+    let t, team;
+    try {
+      const [d, a] = await Promise.all([api("/api/agents"), api("/api/pm/agents")]);
+      team = a.agents.filter((x) => !x.operator);   // an operator can't own one
+      t = name ? d.agents.find((x) => x.name === name) : { title: "", group: "", owner, mode: "script", cron: "", brief: "", command_text: "", folder: "", kind: "read", minutes: 20, token_budget: 60000 };
+    } catch (ex) { toast(ex.message, 6000); return true; }
+    if (!t) return true;
+    const s = preset(t.cron), dlg = document.querySelector("#dialog");
+    const opt = (v, label, cur) => `<option value="${esc(v)}"${String(v) === String(cur) ? " selected" : ""}>${esc(label)}</option>`;
+    dlg.innerHTML = `<form class="tm-form sj-form"><h2>${name ? "Edit" : "New"} scheduled task</h2>
+      <div class="tm-row"><label>Name<input name="title" maxlength="200" required value="${esc(t.title)}"></label>
+        <label>Group<input name="grp" maxlength="60" value="${esc(t.group)}"></label></div>
+      <div class="tm-row"><label>Owner<select name="owner">${opt("", "Unassigned", t.owner)}${team.map((m) => opt(m.id, `${m.nick} (${m.role})`, t.owner)).join("")}</select></label>
+        <label>Mode<select name="mode"${t.in_crontab ? " disabled" : ""}>${opt("script", "Script: runs a command, no model", t.mode)}${opt("agent", "Agent: the owner's model works from a brief", t.mode)}</select></label></div>
+      ${t.in_crontab ? `<p class="muted tm-note">Cron starts this one (${esc(t.schedule.summary)}). Change its schedule or command with <code>crontab -e</code>.</p>` : `
+      <div class="tm-row"><label>Schedule<select name="stype">${[["none", "Not scheduled"], ["every", "Every N minutes"], ["daily", "Daily"], ["weekly", "Weekly"], ["cron", "Cron expression"]].map(([v, l]) => opt(v, l, s.type)).join("")}</select></label>
+        <label data-s="every">Minutes<input name="every" type="number" min="1" max="59" value="${esc(s.n || 15)}"></label>
+        <label data-s="weekly">Day<select name="day">${DAY_NAMES.map((d, i) => opt(i, d, s.day)).join("")}</select></label>
+        <label data-s="daily weekly">Time<input name="time" type="time" value="${esc(s.time || "08:00")}"></label>
+        <label data-s="cron">Expression<input name="cron" value="${esc(s.expr || "")}" placeholder="0 8 * * 1-5"></label></div>
+      <label data-m="script">Command<textarea name="command" rows="3" spellcheck="false">${esc(t.command_text)}</textarea></label>`}
+      <label data-m="agent">Brief<textarea name="brief" rows="6">${esc(t.brief || "")}</textarea></label>
+      <label>Folder<input name="cwd" value="${esc(t.folder)}" spellcheck="false"></label>
+      <div class="tm-row" data-m="agent"><label>Kind<select name="kind">${opt("read", "Read and report", t.kind)}${opt("code", "Change code (own branch)", t.kind)}</select></label>
+        <label>Minutes cap<input name="minutes" type="number" min="1" max="1440" value="${esc(t.minutes || 20)}"></label>
+        <label>Token cap<input name="token_budget" type="number" min="1000" step="1000" value="${esc(t.token_budget || 60000)}"></label></div>
+      <p class="error" role="alert"></p>
+      <div class="dialog-actions"><button type="button" class="btn" data-close>Cancel</button><button type="submit" class="btn primary">Save</button></div></form>`;
+    const form = dlg.querySelector("form"), f = form.elements;
+    const show = () => {
+      for (const el of form.querySelectorAll("[data-m]")) el.hidden = el.dataset.m !== f.mode.value;
+      for (const el of form.querySelectorAll("[data-s]")) el.hidden = !el.dataset.s.split(" ").includes(f.stype.value);
+    };
+    show();
+    form.onchange = show;
+    dlg.querySelector("[data-close]").onclick = () => dlg.close();
+    form.onsubmit = async (e) => {
+      e.preventDefault();
+      const body = { title: f.title.value, grp: f.grp.value, owner: f.owner.value, mode: f.mode.value, cwd: f.cwd.value.trim(),
+        brief: f.brief.value, kind: f.kind.value, minutes: Number(f.minutes.value) || 20, token_budget: Number(f.token_budget.value) || 60000 };
+      if (!t.in_crontab) Object.assign(body, { schedule: expression(f), command: f.command.value });
+      try {
+        await api(name ? `/api/agents/tasks/${encodeURIComponent(name)}` : "/api/agents/tasks", { method: name ? "PATCH" : "POST", body });
+        dlg.close();
+        toast("Saved");
+        await reload();
+      } catch (ex) { form.querySelector(".error").textContent = ex.message; }
+    };
+    dlg.showModal();
+    return true;
+  }
+
+  /* ---------------- #/job/<name> ---------------- */
 
   function agentView(name, openRun) {
-    setMain(`${topbar(name)}<div class="scroll"><div class="page ag-page" id="ag">
-      <div class="ag-back"><a href="#/agents">← Agents</a></div>
+    setMain(`${topbar(name)}<div class="scroll"><div class="page ag-page ag-host" id="ag">
+      <div class="ag-back"><a href="#/team">← Team</a></div>
       <div id="ag-body"><p class="muted">Loading…</p></div></div></div>`);
     let disposed = false, data = null, runs = { runs: [], more: false, quiet_count: 0 }, feed = { items: [], more: false };
     let showQuiet = false;
@@ -260,14 +305,16 @@
     function render() {
       if (disposed || !data) return;
       const a = data.agent;
-      if (!a) { $("#ag-body").innerHTML = `<h1>${esc(name)}</h1><p class="muted">No agent by this name. <a href="#/agents">Back to Agents</a></p>`; return; }
+      const back = document.querySelector("#ag .ag-back a");
+      if (a?.owner) back.setAttribute("href", ownerHref(a.owner));
+      if (!a) { $("#ag-body").innerHTML = `<h1>${esc(name)}</h1><p class="muted">No scheduled task by this name. <a href="#/team">Back to the Team</a></p>`; return; }
       const needs = data.needs.filter((i) => i.agent === name);
-      const forget = !a.schedule ? `<button class="btn small ghost danger" data-aa="forget" title="Delete its run history">Forget</button>` : "";
+      const forget = !a.in_crontab ? `<button class="btn small ghost danger" data-aa="forget" title="Delete it and its run history">Delete</button>` : "";
       keepOpen(() => { $("#ag-body").innerHTML = `
         <div class="page-head ag-head" data-agent="${esc(a.name)}">
-          <div><h1><span class="ag-dot ag-state-${esc(a.state)}"></span>${esc(a.name)} <span class="ag-state-text">${esc(STATE_TEXT[a.state])}</span></h1>
+          <div><h1><span class="ag-dot ag-state-${esc(a.state)}"></span>${esc(a.title)} <span class="ag-state-text">${esc(STATE_TEXT[a.state])}</span></h1>
             <p class="muted ag-sub">${scheduleText(a)}${a.project ? ` · ${esc(a.project)}` : ""}</p></div>
-          <div class="ag-actions">${actions(a).replace(/^<div class="ag-actions">|<\/div>$/g, "")}${forget}</div>
+          <div class="ag-actions">${actions(a).replace(/^<div class="ag-actions">|<\/div>$/g, "")}<button class="btn small ghost" data-aa="edit">Edit</button>${forget}</div>
         </div>
         ${needs.length ? `<section class="ag-card ag-needs-card"><h2>Needs you
           <button class="btn small ghost" data-aa="dismiss-all"${needs.some((i) => i.kind === "event") ? "" : " hidden"}>Dismiss all</button></h2>${needsList(needs, { showAgent: false })}</section>` : ""}
@@ -281,7 +328,7 @@
         <section class="ag-card"><h2>Events</h2>${activityList(feed.items, { showAgent: false })}
           ${feed.more ? `<button class="btn small ghost" data-aa="more-events">Show older</button>` : ""}</section>
         <details class="ag-card ag-about" data-k="about"><summary><h2>How it runs</h2></summary>
-          ${a.schedule ? `<p><b>Crontab</b> <span class="muted">${esc(a.schedule.source)}</span></p><code class="ag-code">${esc(a.schedule.schedule)} ${esc(a.schedule.command)}</code>` : `<p class="muted">No crontab line runs <code>sidus-run ${esc(a.name)}</code>. Run now repeats its last command.</p>`}
+          ${a.schedule ? `<p><b>Crontab</b> <span class="muted">${esc(a.schedule.source)}</span></p><code class="ag-code">${esc(a.schedule.schedule)} ${esc(a.schedule.command)}</code>` : `<p class="muted">${a.mode === "agent" ? "Each run is a task for its owner." : `No crontab line runs <code>sidus-run ${esc(a.name)}</code>. Run now repeats its command.`}</p>`}
           ${a.command ? `<p><b>Command</b></p><code class="ag-code">${esc(a.command)}</code><p><b>Folder</b> <code>${esc(a.cwd || "")}</code></p>` : ""}
         </details>`; });
       for (const [id, d] of open) if (d) fillRun(id, d);
@@ -379,9 +426,9 @@
         return true;
       }
       if (act === "forget") {
-        if (!confirm(`Forget ${name}? Its runs, output and events are deleted.`)) return true;
+        if (!confirm(`Delete ${name}? Its schedule, runs, output and events are deleted.`)) return true;
         await api(`/api/agents/a/${encodeURIComponent(name)}`, { method: "DELETE" });
-        location.hash = "#/agents";
+        location.hash = ownerHref(data.agent?.owner);
         return true;
       }
       return false;
@@ -393,8 +440,7 @@
     return { dispose() { disposed = true; clearInterval(timer); } };
   }
 
-  function onReply(reload) {
-    const root = $("#ag");
+  function onReply(reload, root = $("#ag")) {
     async function send(form) {
       const ta = form.querySelector("textarea"), btn = form.querySelector("button");
       const text = ta.value.trim();
@@ -427,13 +473,13 @@
 
   /* Re-rendering replaces the page; keep the <details> the person opened (and the scroll of open outputs). */
   function keepOpen(paint) {
-    const opened = new Set([...document.querySelectorAll("#ag details[data-k]")].filter((d) => d.open).map((d) => d.dataset.k));
-    const scrolls = new Map([...document.querySelectorAll("#ag .ag-run[data-run] .ag-out")].map((p) => [p.closest("[data-run]").dataset.run, p.scrollTop]));
-    const active = document.activeElement?.closest?.("#ag form.ag-replybox") && document.activeElement;
+    const opened = new Set([...document.querySelectorAll(".ag-host details[data-k]")].filter((d) => d.open).map((d) => d.dataset.k));
+    const scrolls = new Map([...document.querySelectorAll(".ag-host .ag-run[data-run] .ag-out")].map((p) => [p.closest("[data-run]").dataset.run, p.scrollTop]));
+    const active = document.activeElement?.closest?.(".ag-host form.ag-replybox") && document.activeElement;
     const focus = active ? { key: active.form.dataset.reply, start: active.selectionStart, end: active.selectionEnd } : null;
     paint();
-    for (const d of document.querySelectorAll("#ag details[data-k]")) if (opened.has(d.dataset.k)) d.open = true;
-    for (const f of document.querySelectorAll("#ag form.ag-replybox")) {
+    for (const d of document.querySelectorAll(".ag-host details[data-k]")) if (opened.has(d.dataset.k)) d.open = true;
+    for (const f of document.querySelectorAll(".ag-host form.ag-replybox")) {
       const ta = f.querySelector("textarea");
       if (drafts.has(f.dataset.reply)) ta.value = drafts.get(f.dataset.reply);
       if (focus && focus.key === f.dataset.reply) { ta.focus(); ta.setSelectionRange(focus.start, focus.end); }
@@ -441,6 +487,27 @@
     keepOpen.scrolls = scrolls;
   }
 
-  window.sidus.registerRoute(/^#\/agents\/?$/, () => listView());
-  window.sidus.registerRoute(/^#\/agents\/([a-z0-9._-]+)(?:\?run=(\d+))?$/, (m) => agentView(decodeURIComponent(m[1]), m[2] ? Number(m[2]) : null));
+  window.sidus.scheduled = {
+    jobList, unassigned, allNeeds, extras, keepOpen,
+    bind(root, reload) {
+      root.addEventListener("click", (e) => onAction(e, null, reload));
+      root.addEventListener("change", (e) => {
+        const row = e.target.closest(".sj-confirm");
+        if (row) picks.set(row.dataset.agent, e.target.value);
+      });
+      onReply(reload, root);
+    },
+  };
+
+  /* Old addresses: the Agents page is now the Team, and a job is on its owner's page. */
+  function moved(name) {
+    let gone = false;
+    (name ? api("/api/agents") : Promise.resolve(null))
+      .then((d) => { if (!gone) location.replace(ownerHref(d?.agents.find((a) => a.name === name)?.owner)); })
+      .catch(() => { if (!gone) location.replace("#/team"); });
+    return { dispose() { gone = true; } };
+  }
+  window.sidus.registerRoute(/^#\/agents\/?$/, () => moved(null));
+  window.sidus.registerRoute(/^#\/agents\/([a-z0-9._-]+)(?:\?.*)?$/, (m) => moved(m[1]));
+  window.sidus.registerRoute(/^#\/job\/([a-z0-9._-]+)(?:\?run=(\d+))?$/, (m) => agentView(m[1], m[2] ? Number(m[2]) : null));
 })();

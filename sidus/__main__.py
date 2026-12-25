@@ -5,8 +5,11 @@
                                         and turn password sign-in back on
     python -m sidus install-sidus-run  put the sidus-run (Agents page) and sidus-notify (phone) commands on PATH,
                                         in /usr/local/bin
+    python -m sidus rollback           put the last deploy's backup back and restart (also
+                                        python3 /opt/sidus.rollback.py, if Sidus itself can't start)
 """
 import argparse
+import os
 import secrets
 import sys
 
@@ -18,7 +21,12 @@ def main() -> None:
     reset.add_argument("--username", help="also rename the owner account")
     inst = sub.add_parser("install-sidus-run", help="link sidus-run into a folder on PATH")
     inst.add_argument("--dir", default="/usr/local/bin")
+    sub.add_parser("rollback", help="put the last deploy's backup back")
     args = parser.parse_args()
+
+    if args.command == "rollback":
+        rollback()
+        return
 
     if args.command == "install-sidus-run":
         install_sidus_run(args.dir)
@@ -31,8 +39,18 @@ def main() -> None:
     import uvicorn
 
     from .config import settings
-    uvicorn.run("sidus.app:app", host=settings.host, port=settings.port, proxy_headers=True,
-                forwarded_allow_ips="*", ws_ping_interval=20, log_level="warning")
+    uvicorn.run("sidus.app:app", host=settings.host, port=settings.port,
+                proxy_headers=False,   # sidus/proxies.py does it, for the configured proxies only
+                ws_ping_interval=20, log_level="warning")
+
+
+def rollback() -> None:
+    """Hand over to the copy of the deployer the last deploy left outside the install, which needs nothing from here."""
+    target = os.environ.get("SIDUS_DEPLOY_TARGET") or os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+    script = target.rstrip("/") + ".rollback.py"
+    if not os.path.isfile(script):
+        sys.exit(f"There is no backup to roll back to ({script} is missing).")
+    os.execv(sys.executable, [sys.executable, "-I", script])
 
 
 def install_sidus_run(folder: str) -> None:

@@ -91,6 +91,23 @@ def test_status():
     assert s({"claude": None, "exit": None}) == "starting" and s({"claude": None, "exit": 0}) == "exited"
 
 
+def test_claude_workers_get_only_sidus_tools(env):
+    d, r, fake, pct, notes = env
+    d.create_task("A", "a", "principal-engineer", str(WORKSPACE))
+    r.tick()
+    kw = fake.started[0][1]
+    args = kw["extra_args"]
+    assert "--strict-mcp-config" in args
+    assert list(json.loads(args[args.index("--mcp-config") + 1])["mcpServers"]) == ["sidus"]
+    denied = args[args.index("--disallowedTools") + 1].split()
+    assert {"Task", "Agent", "AskUserQuestion", "CronCreate", "CronDelete", "CronList", "RemoteTrigger", "SendMessage",
+            "ListAgents", "Artifact"} <= set(denied)
+    assert not {"Bash", "Read", "Write", "Edit", "WebFetch", "WebSearch", "ToolSearch"} & set(denied)
+    assert not any(t.startswith("mcp__sidus") for t in denied)
+    assert kw["extra_env"]["ENABLE_CLAUDEAI_MCP_SERVERS"] == "false"
+    assert kw["extra_env"]["CLAUDE_CODE_DISABLE_ARTIFACT"] == "1"
+
+
 def test_local_server_is_checked_before_starting(env, monkeypatch):
     d, r, fake, pct, notes = env
     monkeypatch.setattr(ollama, "get", lambda sid: SERVER)
@@ -197,7 +214,9 @@ def test_team_from_0_16_moves_over(tmp_path):
     got = {a["id"]: (a["adapter"], a["auto"], a["folders"], a["max_tasks"]) for a in d.agents()}
     assert got == {"project-manager": ("claude", "ask", [], 1), "principal-engineer": ("claude", "under", [], 1),
                    "local-coder": ("local", "auto", [], 1), "builder": ("openrouter", "ask", [], 1),
-                   "refactorer": ("codex", "ask", [], 1), "engineer": ("claude", "under", [], 1)}
+                   "refactorer": ("codex", "ask", [], 1), "engineer": ("claude", "under", [], 1),
+                   "operator": ("claude", "ask", [], 1)}
+    assert not d.agent("operator")["enabled"]
     assert d.agent("local-coder")["server"] == "81734cad"
     d.update_agent("local-coder", {"auto": "ask"})
     d = pmdb.DB(tmp_path / "pm.db")                     # only once: the owner's later choice stays

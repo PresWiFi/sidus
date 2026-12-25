@@ -1,6 +1,6 @@
 # Phone notifications
 
-Sidus can send notifications to the Sidus phone app (Android) and take your replies. Use it for:
+Sidus can send notifications to the Sidus phone app (Android) and take your replies. It can do the same through a [Telegram bot](#telegram); use either or both. Use it for:
 
 - **Sessions waiting for you.** A Claude or Codex session worked for a while (20 s or more), stopped, and has been waiting for 15 s with nobody looking at it. The notification shows its last message. Your reply is typed into that session, as if you had typed it in Sidus. If the session is working again or has closed by then, the reply isn't typed and you're told why.
 - **Agents.** "Needs you" events and failed runs from the [Agents](agents.md) page. You can answer an agent's question from the phone.
@@ -26,6 +26,42 @@ Each message from the phone has a random id and a timestamp. Sidus ignores repea
 2. Restart Sidus, open **Phone**, and press **Pair a phone**.
 3. In the phone app, scan the QR code or type the code.
 4. Press **Send a test**.
+
+## Telegram
+
+1. In Telegram, create a bot with @BotFather.
+2. Open **Phone**, paste the bot's token and press **Save token**.
+3. Press **Get pairing code** and send the code to the bot in a private chat. It works once, for 10 minutes and 5 guesses.
+
+By default (**Telegram: approvals and waiting only**) Telegram gets only approval requests, questions, sessions and agents waiting on your answer, `sidus-notify --level needs` notes and the test note; the web list and the phone app still get everything. Turn it off to send every notification made after pairing. Silent ones don't sound. Items that wait on you (proposed merges, task approvals, hire requests, blocked tasks, questions) are sent once each with a link, including ones already waiting when you pair; a reply to them does nothing, unless you turn on [buttons](#telegram-buttons). To answer, use Telegram's reply on the notification. Text that isn't a reply goes nowhere, and approvals have to be typed. Without buttons turned on, the only button is **Dismiss**. Messages from other users, groups, edited messages and messages older than 15 minutes are ignored.
+
+Telegram messages are not end-to-end encrypted: Telegram can read them. Sidus hides what looks like a token or key, but that is pattern matching, not a guarantee. The bot token is stored in `<data>/telegram-token` (mode 0600). Sidus only makes outgoing connections to `api.telegram.org`.
+
+### Telegram buttons
+
+**Phone** > **Decide from Telegram**, off by default. Notifications sent after you turn it on then get buttons:
+
+| Item | Buttons |
+|---|---|
+| A task that needs your OK | Approve, Deny (cancels it) |
+| A hire request | Approve (as proposed, turned off), Deny |
+| A proposed merge, once Sidus has tested the merge result | Merge, then a second tap within 2 minutes. The message shows the commit, the files, the damage answers and Sidus's own test run |
+| A question with fixed answers, from the project manager (`options`) or from Claude Code | One button per answer. Not when several answers may be picked |
+
+Deploys, rollbacks and Claude Code's permission requests have no buttons: tap **Deploy** on the Tasks page. A merge from Telegram never starts a deploy, also with auto-deploy on. There is no merge button when Sidus runs from that checkout, or while a deploy waits or runs.
+
+Claude Code's questions come with the "session waiting" notifications, so with the same rules: that switch is on, the session worked for 20 seconds and nobody has it open.
+
+- Only the paired user in the paired private chat can press a button. Each one holds a random token for one item, one action and one message. It works once and expires after 24 hours.
+- A button is refused if the item changed since the message was sent. For a merge that includes the branch's commit, and Sidus merges exactly that commit.
+- Every tap and refusal is in the Activity log, which is in Sidus's data folder, out of reach of sandboxed agents.
+- It needs the worker sandbox and the [project manager sandbox](security.md#project-manager-sandbox). If either is off, buttons stop working. No agent tool can send or press one.
+
+What this doesn't protect against is in [Security](security.md#telegram-buttons).
+
+## Outside the sandbox
+
+The Phone page lists what runs without a sandbox and so could read the bot token: an operator that is turned on, enabled scheduled prompts, script jobs that aren't paused, and tabs without a sandbox. It only warns; nothing is blocked. It doesn't see processes started outside Sidus.
 
 ## sidus-notify
 

@@ -6,6 +6,8 @@ Subagent logs in nested folders count toward their parent session's tokens.
 from __future__ import annotations
 
 import json
+import math
+import os
 import re
 import threading
 import time
@@ -14,12 +16,75 @@ from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
 from pathlib import Path
 
+from . import safe_open
 from .config import settings
 from .usage import parse_time
 
 SEARCH_TEXT_LIMIT = 20_000
 PASTED_RE = re.compile(r'\n*</?pasted_content id="[^"]*">\n?')
 COMMAND_RE = re.compile(r"<command-name>(.*?)</command-name>", re.S)
+
+
+# The logs can be written from a sandbox, so anything can be in them, under any name.
+LOG_MAX = 256 << 20    # of one file, this much is read
+LINE_MAX = 32 << 20    # a longer line is skipped
+WALK_DEPTH = 8         # folders below ~/.claude/projects
+
+
+def _logs(root: Path):
+    """The *.jsonl names below `root`. Links to folders aren't followed, and the depth is bounded."""
+    top = str(root).rstrip("/").count("/")
+    for at, dirs, files in os.walk(root):
+        if at.count("/") - top >= WALK_DEPTH:
+            dirs.clear()
+        yield from (Path(at, n) for n in files if n.endswith(".jsonl"))
+
+
+def _lines(fh, f: "_File"):
+    """The complete lines added since the last read, one at a time."""
+    end = min(os.fstat(fh.fileno()).st_size, LOG_MAX)
+    fh.seek(f.offset)
+    while f.offset < end:
+        part = fh.readline(min(end - f.offset, LINE_MAX))
+        if not part:
+            break
+        f.offset += len(part)
+        whole = part.endswith(b"\n")
+        if not f.skip:
+            f.partial += part
+            if len(f.partial) > LINE_MAX:
+                f.partial, f.skip = b"", True
+        if whole:
+            line, f.partial, f.skip = f.partial[:-1], b"", False
+            if line.strip():
+                yield line
+
+
+def _load(raw: bytes) -> dict | None:
+    """The entry on a line, with text that can be sent on; None if it isn't one."""
+    try:
+        o = json.loads(raw.decode("utf-8", "replace"))
+        if rb"\ud" in raw.lower():   # half a surrogate pair can't be encoded
+            o = json.loads(json.dumps(o, ensure_ascii=False).encode("utf-8", "replace"))
+    except (ValueError, RecursionError):
+        return None
+    return o if isinstance(o, dict) else None
+
+
+def _str(value) -> str | None:
+    return value if isinstance(value, str) else None
+
+
+def _count(value) -> int:
+    return value if type(value) is int and 0 <= value < 10**12 else 0
+
+
+def _time(value) -> float | None:
+    try:
+        ts = parse_time(value).timestamp()
+    except (AttributeError, TypeError, ValueError, OverflowError):
+        return None
+    return ts if 0 < ts < 4e9 else None
 
 
 def short_model(model: str) -> str:
@@ -78,7 +143,7 @@ class Session:
 
     def summary(self) -> dict:
         return {
-            "id": self.id, "title": self.title, "ai_title": self.ai_title, "first_prompt": (self.first_prompt or "")[:300],
+            "id": self.id, "title": self.title, "full_title": self.custom_title or self.ai_title, "named": bool(self.custom_title or self.ai_title), "ai_title": self.ai_title, "first_prompt": (self.first_prompt or "")[:300],
             "last_prompt": (self.last_prompt or "")[:300], "cwd": self.cwd, "project": Path(self.cwd).name if self.cwd else self.project_dir,
             "git_branch": self.git_branch, "started": self.started, "updated": self.updated,
             "prompts": self.prompts, "replies": self.replies, "cost": self.cost, "version": self.version,
@@ -92,6 +157,7 @@ class _File:
     mtime: float = 0
     size: int = 0
     partial: bytes = b""
+    skip: bool = False    # in the middle of a line that is too long
 
 
 class Index:
@@ -120,79 +186,73 @@ class Index:
         if not self.root.exists():
             return
         seen = set()
-        for path in self.root.rglob("*.jsonl"):
+        for path in _logs(self.root):
             rel = path.relative_to(self.root).parts
-            if len(rel) < 2:
+            if len(rel) < 2 or not safe_open.utf8(str(path)):
                 continue
-            seen.add(path)
             try:
                 st = path.stat()
             except OSError:
                 continue
             f = self.files.get(path)
             if f and (st.st_mtime, st.st_size) == (f.mtime, f.size):
+                seen.add(path)
                 continue
+            try:   # before there is a session: a pipe or a link must not take a real log's place
+                fh = safe_open.open_under(self.root, path)
+            except OSError:
+                continue
+            seen.add(path)
             session_id = path.stem if len(rel) == 2 else rel[1]
             sess = self.sessions.get(session_id)
             if sess is None:
                 if len(rel) != 2:
+                    fh.close()
                     continue  # subagent log whose parent we have not seen yet; picked up next scan
                 sess = self.sessions[session_id] = Session(session_id, path, rel[0])
             if f is None or st.st_size < f.offset:
                 if f is not None and len(rel) == 2:  # file was rewritten; start this session over
                     sess = self.sessions[session_id] = Session(session_id, path, rel[0])
                 f = self.files[path] = _File()
-            self._read(path, f, sess, is_main=len(rel) == 2)
+            with fh:
+                self._read(fh, f, sess, is_main=len(rel) == 2)
             f.mtime, f.size = st.st_mtime, st.st_size
         for gone in set(self.files) - seen:
             del self.files[gone]
             if gone.stem in self.sessions and self.sessions[gone.stem].path == gone:
                 del self.sessions[gone.stem]
 
-    def _read(self, path: Path, f: _File, sess: Session, is_main: bool) -> None:
+    def _read(self, fh, f: _File, sess: Session, is_main: bool) -> None:
         try:
-            with path.open("rb") as fh:
-                fh.seek(f.offset)
-                chunk = fh.read()
+            for raw in _lines(fh, f):
+                if (obj := _load(raw)) is not None:
+                    try:
+                        self._apply(sess, obj, is_main)
+                    except Exception:  # noqa: BLE001 - an entry of an unexpected shape
+                        continue
         except OSError:
             return
-        data = f.partial + chunk
-        f.offset += len(chunk)
-        lines = data.split(b"\n")
-        f.partial = lines.pop()  # incomplete last line, finished on a later read
-        for raw in lines:
-            if not raw.strip():
-                continue
-            try:
-                obj = json.loads(raw)
-            except ValueError:
-                continue
-            if isinstance(obj, dict):
-                self._apply(sess, obj, is_main)
 
     def _apply(self, s: Session, o: dict, is_main: bool) -> None:
         t = o.get("type")
-        ts = parse_time(o.get("timestamp"))
+        ts = _time(o.get("timestamp"))
         if ts:
-            ts = ts.timestamp()
             s.updated = max(s.updated or ts, ts)
             if is_main:
                 s.started = min(s.started or ts, ts)
         if is_main:
-            if o.get("cwd"):
-                s.cwd = o["cwd"]
-            if o.get("gitBranch"):
-                s.git_branch = o["gitBranch"]
-            if o.get("version"):
-                s.version = o["version"]
-        if t == "ai-title" and o.get("aiTitle"):
+            s.cwd = _str(o.get("cwd")) or s.cwd
+            s.git_branch = _str(o.get("gitBranch")) or s.git_branch
+            s.version = _str(o.get("version")) or s.version
+        if t == "ai-title" and _str(o.get("aiTitle")):
             s.ai_title = o["aiTitle"]
-        elif t == "custom-title" and o.get("customTitle"):
+        elif t == "custom-title" and _str(o.get("customTitle")):
             s.custom_title = o["customTitle"]
-        elif t == "summary" and o.get("summary") and not s.ai_title:
+        elif t == "summary" and _str(o.get("summary")) and not s.ai_title:
             s.ai_title = o["summary"]
         elif t == "cost-state" and is_main and o.get("totalCostUSD") is not None:
-            s.cost = float(o["totalCostUSD"])
+            cost = float(o["totalCostUSD"])
+            s.cost = cost if math.isfinite(cost) else s.cost
         elif t == "user" and is_main and not o.get("isMeta") and not o.get("isSidechain"):
             text = _user_text((o.get("message") or {}).get("content"))
             if text:
@@ -208,13 +268,13 @@ class Index:
                 return
             if is_main and not o.get("isSidechain"):
                 s.replies += 1
-            usage, model = msg.get("usage"), msg.get("model") or "unknown"
+            usage, model = msg.get("usage"), _str(msg.get("model")) or "unknown"
             if isinstance(usage, dict) and not model.startswith("<") and ts:
-                key = (msg.get("id"), o.get("requestId"))
+                key = (str(msg.get("id")), str(o.get("requestId")))
                 old = self.token_records.get(key)
-                rec = (ts, model, usage.get("input_tokens") or 0, usage.get("output_tokens") or 0,
-                       usage.get("cache_creation_input_tokens") or 0, usage.get("cache_read_input_tokens") or 0,
-                       Path(o["cwd"]).name if o.get("cwd") else s.project_dir, s.id)
+                rec = (ts, model, _count(usage.get("input_tokens")), _count(usage.get("output_tokens")),
+                       _count(usage.get("cache_creation_input_tokens")), _count(usage.get("cache_read_input_tokens")),
+                       Path(o["cwd"]).name if _str(o.get("cwd")) else s.project_dir, s.id)
                 # Streamed replies are logged several times; the last copy has the final counts.
                 if old:
                     for k, i in (("input", 2), ("output", 3), ("cache_write", 4), ("cache_read", 5)):
@@ -324,27 +384,22 @@ class _Transcript:
     def read(self, path: Path) -> bool:
         """Parse what was appended. False if the file was rewritten and must be read again from the start."""
         f = self.file
-        if path.stat().st_size < f.offset:
-            return False
-        with path.open("rb") as fh:
-            fh.seek(f.offset)
-            chunk = fh.read()
-        f.offset += len(chunk)
-        lines = (f.partial + chunk).split(b"\n")
-        f.partial = lines.pop()
-        for raw in lines:
-            if not any(t in raw for t in (b'"user"', b'"assistant"', b'queued_command', b'compact_boundary')):
-                continue
-            try:
-                o = json.loads(raw.decode("utf-8", "replace"))
-            except ValueError:
-                continue
-            if isinstance(o, dict) and not o.get("isSidechain"):
-                self.apply(o)
+        with safe_open.open_under(path.parent, path) as fh:   # a link may not lead elsewhere
+            if os.fstat(fh.fileno()).st_size < f.offset:
+                return False
+            for raw in _lines(fh, f):
+                if not any(t in raw for t in (b'"user"', b'"assistant"', b'queued_command', b'compact_boundary')):
+                    continue
+                o = _load(raw)
+                if o is not None and not o.get("isSidechain"):
+                    try:
+                        self.apply(o)
+                    except Exception:  # noqa: BLE001 - an entry of an unexpected shape
+                        continue
         return True
 
     def apply(self, o: dict) -> None:
-        kind, ts = o.get("type"), o.get("timestamp")
+        kind, ts = o.get("type"), _str(o.get("timestamp"))
         msg = o.get("message") if isinstance(o.get("message"), dict) else {}
         if kind == "user":
             self._user(o, msg.get("content"), ts)
@@ -384,10 +439,11 @@ class _Transcript:
                 key = (msg.get("id"), b["text"][:200])
                 if key not in self.seen:
                     self.seen.add(key)
-                    self.items.append({"role": "assistant", "text": b["text"], "ts": ts, "model": msg.get("model")})
+                    self.items.append({"role": "assistant", "text": b["text"], "ts": ts, "model": _str(msg.get("model"))})
             elif b.get("type") == "tool_use" and b.get("id") not in self.tools:
                 inp = b.get("input") if isinstance(b.get("input"), dict) else {}
-                tool = {"role": "tool", "name": b.get("name"), "summary": _tool_summary(b.get("name", ""), inp),
+                name = _str(b.get("name")) or ""
+                tool = {"role": "tool", "name": name, "summary": _tool_summary(name, inp),
                         "input": json.dumps(inp, indent=2)[:4000], "result": None, "ts": ts}
                 self.tools[b["id"]] = tool
                 self.items.append(tool)

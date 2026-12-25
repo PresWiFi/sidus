@@ -1,0 +1,218 @@
+{
+  "name": "Sidus webhooks",
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "sidus",
+        "responseMode": "responseNode",
+        "options": {
+          "rawBody": true
+        }
+      },
+      "id": "c6acd6e0-b7b8-531c-aa23-740ccbd4d806",
+      "name": "Sidus webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [
+        0,
+        0
+      ],
+      "webhookId": "faf79260-bffa-5be8-939f-a0b6451c619a"
+    },
+    {
+      "parameters": {
+        "jsCode": "// Needs NODE_FUNCTION_ALLOW_BUILTIN=crypto. See docs/n8n.md.\nconst crypto = require('crypto');\nconst SECRET = 'REPLACE_WITH_SIGNING_SECRET';\n\nconst item = $input.first();\nconst headers = item.json.headers;\nconst raw = await this.helpers.getBinaryDataBuffer(0, Object.keys(item.binary)[0]);\nconst timestamp = String(headers['x-sidus-timestamp'] ?? '');\nconst signature = Buffer.from(String(headers['x-sidus-signature'] ?? ''));\nconst want = Buffer.from(crypto.createHmac('sha256', SECRET).update(timestamp + '.').update(raw).digest('hex'));\n\nconst ok = SECRET !== 'REPLACE_WITH_SIGNING_SECRET'\n  && /^\\d+$/.test(timestamp) && Math.abs(Date.now() / 1000 - Number(timestamp)) <= 300\n  && signature.length === want.length && crypto.timingSafeEqual(signature, want);\nif (!ok) return [{ json: { ok: false, repeat: false } }];\n\nconst id = String(headers['x-sidus-delivery'] ?? '');\nconst store = $getWorkflowStaticData('global');\nconst seen = store.seen ?? [];\nconst repeat = seen.includes(id);\nif (!repeat) store.seen = [...seen, id].slice(-1000);\nreturn [{ json: { ok: true, repeat, event: JSON.parse(raw.toString('utf8')) } }];\n"
+      },
+      "id": "60c3d116-54b1-5ef3-8a3b-e20d11f10347",
+      "name": "Verify",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        240,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "combinator": "and",
+          "conditions": [
+            {
+              "id": "ok",
+              "leftValue": "={{ $json.ok }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "8e094131-4974-50ea-bee1-42f56d23f926",
+      "name": "Valid?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [
+        480,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "respondWith": "noData",
+        "options": {
+          "responseCode": 200
+        }
+      },
+      "id": "70b2ef57-d86c-57b3-bb89-8680cfad43ca",
+      "name": "Accept",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        720,
+        -100
+      ]
+    },
+    {
+      "parameters": {
+        "respondWith": "noData",
+        "options": {
+          "responseCode": 401
+        }
+      },
+      "id": "8e8e8008-0837-5c60-868e-6fd7012011e3",
+      "name": "Refuse",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        720,
+        120
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "combinator": "and",
+          "conditions": [
+            {
+              "id": "new",
+              "leftValue": "={{ $('Verify').item.json.repeat }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "false",
+                "singleValue": true
+              }
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "c554f5bc-5692-5b43-b11c-405a34f162e8",
+      "name": "Not a repeat?",
+      "type": "n8n-nodes-base.filter",
+      "typeVersion": 2,
+      "position": [
+        960,
+        -100
+      ]
+    },
+    {
+      "parameters": {
+        "mode": "raw",
+        "jsonOutput": "={{ $('Verify').item.json.event }}",
+        "options": {}
+      },
+      "id": "9af2f190-b50c-543a-ab68-b56017ece764",
+      "name": "New event",
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.4,
+      "position": [
+        1200,
+        -100
+      ]
+    }
+  ],
+  "connections": {
+    "Sidus webhook": {
+      "main": [
+        [
+          {
+            "node": "Verify",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Verify": {
+      "main": [
+        [
+          {
+            "node": "Valid?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Valid?": {
+      "main": [
+        [
+          {
+            "node": "Accept",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Refuse",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Accept": {
+      "main": [
+        [
+          {
+            "node": "Not a repeat?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Not a repeat?": {
+      "main": [
+        [
+          {
+            "node": "New event",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1"
+  }
+}

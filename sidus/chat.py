@@ -14,6 +14,7 @@ from pydantic import BaseModel
 from . import asks, tmux
 from .codex_sessions import codex_index, transcript as codex_transcript
 from .config import settings
+from .notify.telegram import scrub
 from .sessions import index, transcript
 from .store import all_meta
 
@@ -141,10 +142,14 @@ def send(sid: str, name: str, text: str) -> dict:
     s = _find(sid)
     if not s or not s.cwd:
         raise ValueError("This chat has no saved conversation, so it can't be continued.")
+    from .pm import api as pm_api
     if live:
         tmux.kill(live["name"])   # only the shell left behind after the agent exited
+    if own := pm_api.resume_options(sid):   # one of the project manager's, which has a sandbox
+        r = tmux.new_session(settings.workspaces[0], **own, prompt=text)
+        return {"name": r["name"], "sid": sid, "resumed": True}
     label = (all_meta().get(sid) or {}).get("name") or s.custom_title or s.ai_title or Path(s.cwd).name
-    r = tmux.new_session(s.cwd, label=label[:60], resume=sid, prompt=text, **tmux.resume_options(sid, s.agent))
+    r = tmux.new_session(s.cwd, label=scrub(label)[:60], resume=sid, prompt=text, **tmux.resume_options(sid, s.agent))
     return {"name": r["name"], "sid": sid, "resumed": True}
 
 

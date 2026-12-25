@@ -10,6 +10,7 @@ from conftest import WORKSPACE
 class FakeTmux:
     def __init__(self):
         self.live, self.started, self.sent, self.killed = {}, [], [], []
+        self.pasted = []
 
     def new_session(self, cwd, **kw):
         self.started.append((cwd, kw))
@@ -20,6 +21,10 @@ class FakeTmux:
         return list(self.live.values())
 
     def send_text(self, name, text):
+        self.sent.append((name, text))
+
+    def paste(self, name, text):
+        self.pasted.append((name, text))
         self.sent.append((name, text))
 
     def kill(self, name):
@@ -124,6 +129,8 @@ def test_pm_session_kwargs(env):
     kw = pmrunner.pm_session_kwargs(d, r.base)
     assert kw["name"] == "pm" and kw["model"] == "sonnet"
     assert json.loads(kw["extra_args"][1])["mcpServers"]["sidus"]["args"][-1] == "manager"
+    assert kw["extra_args"][::2] == ["--mcp-config", "--allowedTools", "--append-system-prompt"]
+    assert len(kw["extra_args"]) == 6 and "extra_env" not in kw      # the worker limits aren't the manager's
 
 
 def test_trust_prompt_marks_task_blocked(env):
@@ -330,3 +337,49 @@ def test_empty_chat_restarts_without_note(rot):
     d.set_meta("rotate_now", True)
     r.tick(now=_at(17, 16))                                   # nothing said in it: no handoff prompt
     assert fake.sent == [] and killed == ["pm"]
+
+
+def test_priority_only_orders_the_queue(env):
+    d, r, fake, pct, notes = env
+    d.set_meta("max_running", 1)
+    low, undated, dated = (d.create_task("t", "t", "principal-engineer", str(WORKSPACE), priority=p, due=due)["id"]
+                           for p, due in ((3, "2027-01-01"), (1, None), (1, "2027-03-01")))
+    started = lambda: [kw["name"] for _, kw in fake.started]  # noqa: E731
+    d.set_meta("automation", {"planning": True})
+    for i in (dated, undated, low):
+        r.tick()
+        assert started()[-1] == f"task-{i}"
+        d.set_task(i, status="done", finished=1.0, collected=1.0)
+    pct["v"] = 75.0                      # over the limit: top priority still needs the owner's OK
+    urgent = d.create_task("u", "u", "principal-engineer", str(WORKSPACE), priority=1, due="2020-01-01")
+    r.tick()
+    assert d.task(urgent["id"])["status"] == "needs_ok" and len(fake.started) == 3
+
+
+def test_finished_task_tabs_close_and_nothing_else(env):
+    d, r, fake, pct, notes = env
+    later = 100_000
+    tabs = {}
+
+    def task(name, status="done", collected=2000, **tab):
+        t = d.create_task(name, "x", "principal-engineer", str(WORKSPACE))
+        d.set_task(t["id"], status=status, session=name, started=1000, finished=2000, collected=collected, reported=2000)
+        tabs[name] = {"name": name, "created": 1000, "activity": 2000, "attached": 0, "claude": {"status": "idle"},
+                      "exit": None, **tab}
+
+    task("done")
+    task("failed", status="failed")
+    task("asking", status="needs_you")
+    task("viewed", attached=1)
+    task("working", claude={"status": "busy"})
+    task("used", activity=later - 60)
+    task("reused", created=3000)          # a later tab that took the finished one's name
+    task("older", created=500)
+    task("uncollected", collected=None)
+    tabs["pm"] = {"name": "pm", "created": 1000, "activity": 0, "attached": 0, "claude": None}
+    tabs["hg-mine"] = {**tabs["pm"], "name": "hg-mine"}
+
+    r._close_finished(dict(tabs), 2000 + pmrunner.TAB_KEEP - 1)
+    assert fake.killed == []
+    r._close_finished(dict(tabs), later)
+    assert sorted(fake.killed) == ["done", "failed"]

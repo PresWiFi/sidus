@@ -121,7 +121,7 @@ def _alive(run: dict) -> bool:
 
 def _settle_running() -> None:
     """Runs whose wrapper is gone (killed, machine restarted) become "lost" instead of running forever."""
-    for r in q("SELECT id, pid, started FROM runs WHERE status = 'running'"):
+    for r in q("SELECT id, pid, started FROM runs WHERE status = 'running' AND trigger != 'agent'"):
         if not _alive(r):
             x("UPDATE runs SET status = 'lost', ended = COALESCE(ended, ?) WHERE id = ? AND status = 'running'",
               (time.time(), r["id"]))
@@ -138,8 +138,17 @@ def _is_quiet(r: dict) -> bool:
     return r["status"] == "ok" and not r["events"] and not r["output_bytes"]
 
 
+def _scheduled():
+    """pm/scheduled.py and pm.db. Imported late: it imports this module."""
+    from ..pm import api as pm_api
+    from ..pm import scheduled
+    return scheduled, pm_api.db()
+
+
 def agents_view() -> dict:
     _settle_running()
+    scheduled, d = _scheduled()
+    scheduled.sync(d)
     now = time.time()
     jobs = cron.jobs()
     by_agent = {j.agent: j for j in jobs if j.agent}
@@ -157,13 +166,14 @@ def agents_view() -> dict:
         finished = [r for r in recent if r["status"] != "running"]
         streak = 0
         for r in finished:
-            if r["status"] == "ok":
+            if r["status"] in ("ok", "blocked"):
                 break
             streak += 1
         last_event = q("SELECT ts, level, text, link FROM events WHERE agent = ? ORDER BY ts DESC LIMIT 1", (name,))
         talks = bool(q("""SELECT 1 FROM events WHERE agent = ? AND reply = 1
                           UNION ALL SELECT 1 FROM replies WHERE agent = ? LIMIT 1""", (name, name)))
         state = ("running" if running else "paused" if a.get("paused") else
+                 "blocked" if finished and finished[0]["status"] == "blocked" else   # also once its question is dismissed
                  "failed" if streak else "ok" if finished else "new")
         c = counts.get(name) or {}
         out.append({
@@ -178,6 +188,7 @@ def agents_view() -> dict:
             "seen": bool(a), "accepts_replies": talks,
         })
     other = [{**j.view(), "suggest": _suggest(j)} for j in jobs if not j.agent]
+    scheduled.decorate(d, out)
     return {"agents": out, "needs": needs_view(out), "other_jobs": other, "setup": setup_view(),
             "timezone": time.strftime("%Z")}
 
@@ -227,9 +238,14 @@ def counts() -> dict:
     if not DB_PATH.exists():
         return {"attention": 0, "failing": 0}
     attention = q("SELECT COUNT(*) AS n FROM events WHERE level IN ('attention','error') AND dismissed IS NULL")[0]["n"]
-    latest = q("""SELECT r.status FROM runs r JOIN (SELECT agent, MAX(started) AS s FROM runs
-                  WHERE status != 'running' GROUP BY agent) m ON r.agent = m.agent AND r.started = m.s""")
-    return {"attention": attention, "failing": sum(1 for r in latest if r["status"] in ("failed", "lost"))}
+    return {"attention": attention, "failing": len(failing())}
+
+
+def failing() -> list[dict]:
+    """The latest finished run of every job where it failed."""
+    return q("""SELECT r.id, r.agent, r.ended, r.started FROM runs r JOIN (SELECT agent, MAX(started) AS s FROM runs
+                WHERE status != 'running' GROUP BY agent) m ON r.agent = m.agent AND r.started = m.s
+                WHERE r.status IN ('failed', 'lost')""")
 
 
 def setup_view() -> dict:
@@ -305,6 +321,10 @@ def run_now(name: str) -> dict:
     _settle_running()
     if q("SELECT 1 FROM runs WHERE agent = ? AND status = 'running'", (name,)):
         raise ValueError(f"{name} is already running.")
+    scheduled, d = _scheduled()
+    t = scheduled.get(d, name)
+    if t and (t["mode"] == "agent" or t["command"] and not cron.for_agent(name)):
+        return scheduled.run(d, t, manual=True)
     job = cron.for_agent(name)
     if job:
         cron.start(job.command, job.env)
@@ -319,6 +339,9 @@ def run_now(name: str) -> dict:
 def _wake(name: str) -> str:
     """After a reply: start the agent so it can read it, unless it's running (it reads replies itself)."""
     _settle_running()
+    scheduled, d = _scheduled()
+    if (o := scheduled.open_task(d, name)) and o["status"] == "needs_you":
+        return "continuing"  # the next tick starts a run that reads the reply
     if q("SELECT 1 FROM runs WHERE agent = ? AND status = 'running'", (name,)):
         return "running"
     try:
@@ -361,6 +384,9 @@ def set_paused(name: str, paused: bool) -> None:
                   (name, now, now))
         c.execute("UPDATE agents SET paused = ?, paused_at = ?, skipped = CASE WHEN ? THEN 0 ELSE skipped END WHERE name = ?",
                   (1 if paused else 0, now if paused else None, 1 if paused else 0, name))
+    if not paused:
+        scheduled, d = _scheduled()
+        scheduled.resumed(d, name)
 
 
 def dismiss(event_id: int | None, agent: str | None = None) -> int:
@@ -376,6 +402,10 @@ def dismiss(event_id: int | None, agent: str | None = None) -> int:
 def forget(name: str) -> None:
     if cron.for_agent(name):
         raise ValueError(f"{name} is still in the crontab. Remove its line first.")
+    scheduled, d = _scheduled()
+    if scheduled.open_task(d, name):
+        raise ValueError(f"{name} has an open task. Cancel it first.")
+    scheduled.forget(d, name)
     ids = [r["id"] for r in q("SELECT id FROM runs WHERE agent = ?", (name,))]
     with _lock:
         c = con()
@@ -385,6 +415,20 @@ def forget(name: str) -> None:
         c.execute("DELETE FROM agents WHERE name = ?", (name,))
     for i in ids:
         (OUT_DIR / f"{i}.log").unlink(missing_ok=True)
+
+
+# ---------- scheduled tasks ----------
+
+def save_task(name: str | None, fields: dict) -> dict:
+    scheduled, d = _scheduled()
+    if name:
+        return scheduled.update(d, name, fields)
+    return scheduled.create(d, scheduled.valid_name(fields.get("title") or ""), fields)
+
+
+def confirm_owner(name: str, owner: str) -> dict:
+    scheduled, d = _scheduled()
+    return scheduled.confirm(d, name, owner)
 
 
 # ---------- routes ----------
@@ -420,6 +464,39 @@ class ReplyIn(BaseModel):
 @router.get("")
 async def list_agents():
     return await _call(agents_view)
+
+
+class TaskIn(BaseModel):
+    title: str | None = None
+    grp: str | None = None
+    owner: str | None = None
+    mode: str | None = None
+    schedule: str | None = None
+    brief: str | None = None
+    command: str | None = None
+    cwd: str | None = None
+    kind: str | None = None
+    minutes: float | None = None
+    token_budget: int | None = None
+
+
+class ConfirmIn(BaseModel):
+    owner: str = ""
+
+
+@router.post("/tasks")
+async def add_task(body: TaskIn):
+    return await _call(save_task, None, body.model_dump(exclude_none=True))
+
+
+@router.patch("/tasks/{name}")
+async def edit_task(name: str, body: TaskIn):
+    return await _call(save_task, _name(name), body.model_dump(exclude_none=True))
+
+
+@router.post("/tasks/{name}/confirm")
+async def confirm_task(name: str, body: ConfirmIn):
+    return await _call(confirm_owner, _name(name), body.owner)
 
 
 @router.get("/activity")

@@ -5,11 +5,15 @@ from __future__ import annotations
 
 import asyncio
 import hmac
+import hashlib
+import json
 import os
 import re
+import sqlite3
 import time
 from types import SimpleNamespace
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from fastapi import APIRouter, HTTPException, Request, Response
 from pydantic import BaseModel
@@ -17,11 +21,12 @@ from pydantic import BaseModel
 from ..config import env, settings
 from ..files import inside_workspace
 from ..store import kv_get
-from .. import asks, tmux
-from . import adapters
+from .. import asks, store, tmux
+from . import access, adapters
 from . import db as pmdb
 from . import runner as pmrunner
-from . import costs, routing, sandbox, souls, worktrees
+from . import toollog
+from . import automation, board, costs, goals, deploy_request, forecast, hires, hooks, manager_box, memory, metrics, outbox, policy, proposals, routing, sandbox, scheduled, souls, teams, templates, threads, tool_access, worktrees
 from .mcp import Server
 
 router = APIRouter(prefix="/api/pm")
@@ -47,11 +52,18 @@ def _notify(title: str, body: str) -> None:
         pass
 
 
+def _waiting(items: dict, new: list) -> None:
+    from ..notify.service import notifier
+    notifier.sync_waiting(items, new)
+
+
 def runner() -> pmrunner.Runner:
     global _runner
     if _runner is None or _runner.d is not db():
         _runner = pmrunner.Runner(db(), agents_dir(), settings.data_dir, claude_pct=claude_pct, usage=usage, plans=plans, notify=_notify,
-                                  pm_cwd=settings.workspaces[0], activity=_last_activity, title=_chat_title)
+                                  pm_cwd=settings.workspaces[0], activity=_last_activity, title=_chat_title,
+                                  automate=True, chat_tokens=_chat_tokens,
+                                  schedules=scheduled, waiting=_waiting)
     return _runner
 
 
@@ -158,7 +170,12 @@ class AgentIn(BaseModel):
     folders: list[str] | None = None
     max_tasks: int | None = None
     homelab: bool | None = None
+    operator: bool | None = None
     fallback: list[str] | None = None
+    task_tokens: int | None = None
+    task_minutes: int | None = None
+    month_tokens: int | None = None
+    denied: list[str] | None = None
 
 
 def _fields(body: AgentIn) -> dict:
@@ -172,6 +189,16 @@ def _fields(body: AgentIn) -> dict:
     return f
 
 
+# What an agent may do; names, colours and budgets aren't recorded.
+ACCESS = ("enabled", "homelab", "operator", "folders", "denied", "auto", "auto_limit", "adapter", "server", "model", "tier",
+          "fallback")
+
+
+def _record_access(what: str, agent_id: str, old: dict, new: dict) -> None:
+    if lines := memory.changes(old, new, ACCESS, f"agent:{agent_id}"):
+        memory.decide(db(), f"You {what} agent {agent_id}.\n" + "\n".join(lines.values()), lines)
+
+
 @router.get("/agents")
 async def list_agents():
     pct = claude_pct()
@@ -181,21 +208,42 @@ async def list_agents():
             "connect": connect_command()}
 
 
+@router.get("/tools")
+async def list_tools():
+    """Read-only: Team > Tools."""
+    return await _run(tool_access.overview, db())
+
+
 @router.post("/agents")
 async def add_agent(body: AgentIn):
-    a = await _run(db().add_agent, body.id, _fields(body))
+    def add() -> dict:
+        a = db().add_agent(body.id, _fields(body), owner=True)   # owner: the sign-in guard in app.py
+        _record_access("added", a["id"], {}, a)
+        return a
+    a = await _run(add)
     return _agent_view(a, claude_pct())
 
 
 @router.patch("/agents/{agent_id}")
 async def update_agent(agent_id: str, body: AgentIn):
-    a = await _run(db().update_agent, agent_id, _fields(body))
+    def update() -> dict:
+        old = db().agent(agent_id)
+        a = db().update_agent(agent_id, _fields(body), owner=True)
+        _record_access("changed", agent_id, old, a)
+        return a
+    a = await _run(update)
+    if body.enabled is False or body.operator is False:
+        await _run(runner().close_operators, agent_id)
     return _agent_view(a, claude_pct())
 
 
 @router.delete("/agents/{agent_id}")
 async def delete_agent(agent_id: str):
-    await _run(db().delete_agent, agent_id)
+    def delete() -> None:
+        old = db().agent(agent_id)
+        db().delete_agent(agent_id)
+        _record_access("removed", agent_id, old, {})
+    await _run(delete)
     return {"ok": True}
 
 
@@ -204,6 +252,12 @@ def _agent_or_404(agent_id: str) -> dict:
     if not a:
         raise KeyError(agent_id)
     return a
+
+
+def _soul_touched(a: dict) -> None:
+    """The owner changed the soul file: a template undo keeps the worker, also if the text is changed back."""
+    with db().tx():
+        db().touch_agent(a, {"soul": True})
 
 
 class SoulIn(BaseModel):
@@ -219,13 +273,17 @@ async def get_soul(agent_id: str):
 @router.put("/agents/{agent_id}/soul")
 async def put_soul(agent_id: str, body: SoulIn):
     a = await _run(_agent_or_404, agent_id)
-    return await _run(souls.write, agents_dir(), a, body.text)
+    soul = await _run(souls.write, agents_dir(), a, body.text)
+    await _run(_soul_touched, a)
+    return soul
 
 
 @router.delete("/agents/{agent_id}/soul")
 async def reset_soul(agent_id: str):
     a = await _run(_agent_or_404, agent_id)
-    return await _run(souls.reset, agents_dir(), a)
+    soul = await _run(souls.reset, agents_dir(), a)
+    await _run(_soul_touched, a)
+    return soul
 
 
 # ---------- tasks ----------
@@ -243,6 +301,7 @@ class TaskIn(BaseModel):
     difficulty: str = "normal"
     private: bool | None = None
     homelab: bool = False
+    operator: bool = False
     review: bool = False
 
 
@@ -252,18 +311,51 @@ def create_task(title: str, brief: str, agent: str, cwd: str, after: list[int], 
         raise ValueError(f"Folder not found: {cwd}")
     if not inside_workspace(cwd):
         raise ValueError("The folder must be inside a workspace.")
-    if more.get("kind") == "code":
+    if more.get("kind") == "code" and not more.get("operator"):
         worktrees.need_repo(cwd)
     return db().create_task(title, brief, agent, cwd, after, **more)
 
 
+PLAN = ("milestone", "priority", "due")
+
+
+def _merge_refusal(t: dict) -> str:
+    """Why merging the task would be refused now; "" if it wouldn't."""
+    try:
+        return policy.untested(db(), runner()._mergeable(t["id"]))
+    except (KeyError, ValueError, OSError) as e:
+        return str(e)
+
+
 def _shown(t: dict) -> dict:
-    return {k: v for k, v in t.items() if k != "token"}
+    hidden = ("token",) if automation.planning(db()) else ("token", *PLAN)
+    return {k: v for k, v in t.items() if k not in hidden}
+
+
+def _reviews(t: dict) -> dict:
+    """What the Tasks page says about a task's reviews: the ones that count (db.reviews), and for damage also an
+    earlier try that answered yes or unsure."""
+    counting = db().reviews(t["id"])
+    ids = {x["id"] for x in counting}
+    damage = [x for x in db().reviews(t["id"], every=True)
+              if x["id"] in ids or (x["damage"] or {}).get("answer") in ("yes", "unsure")]
+    return {"reviews": [{k: x[k] for k in ("id", "agent", "status", "verdict")} for x in counting],
+            "damage_reviews": [{k: x[k] for k in ("agent", "damage")} for x in damage]}
 
 
 @router.get("/tasks")
 async def list_tasks(status: str = "", limit: int = 200):
-    return {"tasks": [_shown(t) for t in await _run(db().tasks, status or None, max(1, min(limit, 1000)))], **db().limits()}
+    def read() -> dict:
+        talk = threads.of_tasks(db())
+        pick = lambda: db().tasks(status or None, max(1, min(limit, 1000)), "latest")  # noqa: E731
+        tasks = pick()
+        for t in tasks:
+            policy.void_damage(db(), t)
+            policy.void_check(db(), t)
+        tasks = pick()
+        return {"tasks": [_shown(t) | _reviews(t) | {"threads": talk.get(t["id"], []),
+                                        "merge_refusal": _merge_refusal(t)} for t in tasks], **db().limits()}
+    return await _run(read)
 
 
 @router.post("/tasks")
@@ -271,38 +363,69 @@ async def add_task(body: TaskIn):
     return _shown(await _run(lambda: create_task(body.title, body.brief, body.agent, body.cwd, body.after, kind=body.kind,
                                                  criteria=body.criteria, minutes=body.minutes,
                                                  token_budget=body.token_budget, difficulty=body.difficulty,
-                                                 private=body.private, homelab=body.homelab, review=body.review,
+                                                 private=body.private, homelab=body.homelab, review=body.review, operator=body.operator,
                                                  why="You picked this worker")))
+
+
+@router.get("/tasks/{task_id}/calls")
+async def task_calls(task_id: int):
+    t = await _run(db().task, task_id)
+    if not t:
+        raise HTTPException(404, "No such task")
+    a = await _run(db().agent, t["agent"])
+    platform = (t["ran_as"] or {}).get("adapter") or (a["adapter"] if a else "claude")
+    return {**await _run(toollog.calls, db(), task_id), "recorded": platform == "claude"}
 
 
 @router.get("/tasks/{task_id}")
 async def get_task(task_id: int):
-    t = await _run(db().task, task_id)
+    def read() -> dict | None:
+        t = db().task(task_id)
+        if t:
+            policy.void_damage(db(), t)
+            policy.void_check(db(), t)
+            t = db().task(task_id)
+        return t and _shown(t) | _reviews(t) | {"merge_refusal": _merge_refusal(t)}
+    t = await _run(read)
     if not t:
         raise HTTPException(404, "No such task")
-    return _shown(t)
+    return t
 
 
 def approve(task_id: int, agent: str = "") -> dict:
     d = db()
-    t = d.task(task_id)
-    if not t:
-        raise KeyError(task_id)
-    if t["status"] != "needs_ok":
-        raise ValueError("This task isn't waiting for approval.")
-    fields: dict = {"approved": time.time(), "status": "queued"}
-    if agent and agent != t["agent"]:
-        a = d.agent(agent)
-        if not a or a["is_pm"] or not a["enabled"]:
-            raise ValueError(f"No worker called {agent}.")
-        pmdb.check_folder(a, t["cwd"])
-        if t["homelab"] and not a["homelab"]:
-            raise ValueError(f"{a['nick']} has no homelab access, and this task needs it.")
-        fields.update(agent=agent, why="You picked this worker")
-    t = d.set_task(task_id, **fields)
-    who = d.agent(t["agent"])
-    d.log("approval", f"You approved #{task_id} for {who['nick'] if who else t['agent']}", task=task_id, agent=t["agent"])
-    return t
+    with d.lock:   # undoing a team change can give the task to another worker (teams.py)
+        t = d.task(task_id)
+        if not t:
+            raise KeyError(task_id)
+        if t["status"] != "needs_ok":
+            raise ValueError("This task isn't waiting for approval.")
+        fields: dict = {"approved": time.time(), "status": "queued"}
+        if agent and agent != t["agent"]:
+            a = d.agent(agent)
+            if not a or a["is_pm"] or not a["enabled"]:
+                raise ValueError(f"No worker called {agent}.")
+            pmdb.check_operator(a, t["operator"])
+            pmdb.check_folder(a, t["cwd"])
+            if t["homelab"] and not a["homelab"]:
+                raise ValueError(f"{a['nick']} has no homelab access, and this task needs it.")
+            if routing.full_homelab(agent) or routing.full_homelab(t["agent"]):
+                raise ValueError("A task can't move to or from the homelab worker. Cancel it and make a new one.")
+            if a["release"] or (d.agent(t["agent"]) or {}).get("release"):
+                raise ValueError("A task can't move to or from the release agent. Cancel it and make a new one.")
+            fields.update(agent=agent, why="You picked this worker")
+        a = d.agent(fields.get("agent", t["agent"]))
+        grants = access.grants(a or {}, t)
+        if t["kind"] == "code" and not grants["code"]:
+            raise ValueError(f"{a['nick']} is not allowed to change project code.")
+        if t["homelab"] and not grants["homelab"]:
+            raise ValueError(f"{a['nick']} is not allowed homelab access.")
+        t = d.set_task(task_id, **fields)
+        who = d.agent(t["agent"])
+        with d.lock:
+            event = d.log("approval", f"You approved #{task_id} for {who['nick'] if who else t['agent']}", task=task_id, agent=t["agent"])
+            memory.decide(d, f"You approved task #{task_id} for agent {t['agent']}.", [f"approve:{task_id}"], events=[event], task=t)
+        return t
 
 
 def cancel(task_id: int) -> dict:
@@ -310,6 +433,8 @@ def cancel(task_id: int) -> dict:
     t = d.task(task_id)
     if not t:
         raise KeyError(task_id)
+    if t["mode"] == "script":
+        raise ValueError("A script run can't be cancelled here. Pause the scheduled task instead.")
     if t["status"] not in pmdb.OPEN:
         raise ValueError("This task has already ended.")
     t = d.set_task(task_id, status="cancelled", finished=time.time())
@@ -329,6 +454,302 @@ async def approve_task(task_id: int, body: ApproveIn):
 @router.post("/tasks/{task_id}/cancel")
 async def cancel_task(task_id: int):
     return _shown(await _run(cancel, task_id))
+
+
+@router.post("/tasks/{task_id}/retry")
+async def retry_task(task_id: int):
+    return _shown(await _run(runner().retry, task_id))
+
+
+# ---------- backlog and automation ----------
+
+class BacklogIn(BaseModel):
+    text: str
+
+
+@router.get("/backlog")
+async def list_backlog():
+    return {"backlog": [_shown(x) for x in await _run(db().backlog)]}
+
+
+@router.post("/backlog")
+async def add_backlog(body: BacklogIn):
+    return _shown(await _run(db().add_backlog, body.text))
+
+
+@router.delete("/backlog/{item_id}")
+async def remove_backlog(item_id: int):
+    await _run(db().remove_backlog, item_id)
+    return {"ok": True}
+
+
+class AutomationIn(BaseModel):
+    daily: bool | None = None
+    daily_time: str | None = None
+    briefing: bool | None = None
+    briefing_time: str | None = None
+    alerts: bool | None = None
+    ask_depth: int | None = None
+    ask_open: int | None = None
+    ask_daily: int | None = None
+    ask_tokens: int | None = None
+    ask_minutes: int | None = None
+    ask_wait: int | None = None
+    planning: bool | None = None
+    templates: bool | None = None
+    hooks_in: bool | None = None
+    memory: bool | None = None
+    memory_read: bool | None = None
+    memory_write: bool | None = None
+
+
+class MemoryStateIn(BaseModel):
+    state: str
+    why: str = ""
+
+
+def _memory_page(d, limit: int, before: int | None, where: str, args: tuple) -> tuple[list[dict], bool]:
+    """Newest first, older than `before`, filtered before the limit. Also whether there are older ones."""
+    records = d.q(f"""SELECT r.*, t.text, i.id AS item, s.state, s.who AS state_who, s.at AS state_at,
+                            s.why AS state_why
+                     FROM mem_records r LEFT JOIN mem_text t ON t.record=r.id
+                     LEFT JOIN mem_items i ON i.id=(SELECT MIN(id) FROM mem_items WHERE record=r.id)
+                     LEFT JOIN mem_states s ON s.id=(SELECT MAX(id) FROM mem_states WHERE record=r.id)
+                     WHERE (? IS NULL OR r.id < ?) AND {where} ORDER BY r.id DESC LIMIT ?""",
+                  (before, before, *args, limit + 1))
+    return records[:limit], len(records) > limit
+
+
+@router.get("/memory")
+async def get_memory(limit: int = 100, before: int | None = None, source: str | None = None,
+                     timeline_before: int | None = None):
+    """Owner's memory records and decision timeline (each paged), sources, state changes and the access log."""
+    if not 1 <= limit <= 200:
+        raise HTTPException(400, "Limit is 1 to 200.")
+    d = db()
+    records, more = _memory_page(d, limit, before, "(? IS NULL OR r.source_id=?)", (source, source))
+    timeline, timeline_more = _memory_page(d, limit, timeline_before, "r.source_id LIKE 'decision/%'", ())
+    sources = d.q("""SELECT source_id, group_concat(DISTINCT channel) AS channel, COUNT(*) AS records
+                    FROM mem_records GROUP BY source_id ORDER BY MAX(id) DESC""")
+    on = automation.get_settings(d)
+    log = d.q("""SELECT s.id, s.record, s.state, s.who, s.at, s.why, r.author, r.source_id
+                FROM mem_states s JOIN mem_records r ON r.id=s.record ORDER BY s.id DESC LIMIT 200""")
+    reads = d.q("SELECT who, query, at FROM mem_reads ORDER BY id DESC LIMIT 200")
+    return {"records": records, "more": more, "timeline": timeline, "timeline_more": timeline_more,
+            "sources": sources, "state_log": log, "access_log": reads,
+            "memory": on["memory"], "memory_read": on["memory_read"], "memory_write": on["memory_write"]}
+
+
+@router.get("/memory/search")
+async def search_memory(q: str = "", limit: int = 100, source: str | None = None):
+    if not q.strip():
+        return {"records": []}
+    try:
+        return {"records": memory.search(db(), memory.OWNER, q, limit, source)}
+    except ValueError as e:
+        raise HTTPException(400, str(e)) from e
+
+
+@router.get("/memory/graph/{item_id}")
+async def memory_graph(item_id: int, depth: int = 2, limit: int = 50):
+    try:
+        return memory.graph(db(), memory.OWNER, item_id, depth, limit)
+    except ValueError as e:
+        raise HTTPException(400, str(e)) from e
+
+
+@router.patch("/memory/{record}/state")
+async def set_memory_state(record: int, body: MemoryStateIn):
+    if body.state not in ("confirmed", "withdrawn", "redacted"):
+        raise HTTPException(400, "State must be confirmed, withdrawn, or redacted.")
+    d = db()
+
+    def change():
+        if not memory.get(d, memory.OWNER, record):
+            raise KeyError(record)
+        memory.set_state(d, record, body.state, who="owner", why=body.why)
+        return memory.get(d, memory.OWNER, record)
+
+    try:
+        return await asyncio.to_thread(change)   # redacting waits for other database readers
+    except (RuntimeError, sqlite3.OperationalError) as e:   # e.g. erased, but the WAL is still busy: try again
+        raise HTTPException(503, str(e)) from e
+    except KeyError as e:
+        raise HTTPException(404, "Memory record not found.") from e
+    except ValueError as e:
+        raise HTTPException(400, str(e)) from e
+
+
+@router.get("/automation")
+async def get_automation():
+    return await _run(automation.get_settings, db())
+
+
+@router.put("/automation")
+async def put_automation(body: AutomationIn):
+    return await _run(automation.set_settings, db(), body.model_dump(exclude_none=True))
+
+
+# ---------- planning: the web sign-in only; the project manager's chat has its own tools in mcp.py ----------
+
+class GoalIn(BaseModel):
+    title: str | None = None
+    note: str | None = None
+    status: str | None = None
+    priority: int | None = None
+    due: str | None = None
+    project_id: int | None = None
+
+
+class MilestoneIn(BaseModel):
+    goal: int | None = None
+    title: str | None = None
+    note: str | None = None
+    starts: str | None = None
+    due: str | None = None
+    priority: int | None = None
+    status: str | None = None
+    position: int | None = None
+
+
+class PlanIn(BaseModel):
+    milestone: int | None = None
+    priority: int | None = None
+    due: str | None = None
+
+
+class HooksIn(BaseModel):
+    on: bool = False
+    url: str = ""
+    events: list[str] = []
+    new_secret: bool = False
+
+
+@router.get("/hooks-out")
+async def get_hooks():
+    """Outgoing webhooks. These two routes are for the owner's web sign-in: no MCP tool or token reaches them."""
+    return await _run(outbox.view, db())
+
+
+@router.put("/hooks-out")
+async def set_hooks(body: HooksIn, response: Response):
+    response.headers["Cache-Control"] = "no-store"
+    def save() -> dict:
+        before = outbox.view(db())
+        out = outbox.configure(db(), **body.model_dump())
+        after = outbox.view(db())
+        lines = memory.changes(before, after, ("on", "events"), "hooks_out")
+        # The URL's path or query may be a token, and the signing secret never goes in.
+        if before["url"] != after["url"]:
+            host = lambda u: urlsplit(u).hostname or "none"  # noqa: E731
+            lines["hooks_out.url"] = f"url (host only): {host(before['url'])} -> {host(after['url'])}"
+        if "secret" in out:
+            lines["hooks_out.secret"] = "signing secret: a new one was made"
+        if lines:
+            memory.decide(db(), "You changed outgoing webhooks.\n" + "\n".join(lines.values()), lines)
+        return out
+    return await _run(save)
+
+
+async def _plan(fn):
+    """Like _run, but there is nothing here while planning is off."""
+    def go():
+        if not automation.planning(db()):
+            raise KeyError("planning")
+        return fn()
+    return await _run(go)
+
+
+# ---------- business templates: the web sign-in only, and no MCP tool ----------
+
+async def _templates(fn):
+    """Like _run, but there is nothing here while templates are off."""
+    def go():
+        if not automation.templates(db()):
+            raise KeyError("templates")
+        return fn()
+    return await _run(go)
+
+
+@router.get("/templates")
+async def list_templates():
+    return await _templates(lambda: templates.view(db()))
+
+
+@router.post("/templates/{template_id}/apply")
+async def apply_template(template_id: str):
+    return await _templates(lambda: templates.apply(db(), agents_dir(), template_id))
+
+
+@router.post("/template-applications/{application_id}/undo")
+async def undo_template(application_id: int):
+    return await _templates(lambda: templates.undo(db(), agents_dir(), application_id))
+
+
+@router.get("/board")
+async def get_board():
+    return await _plan(lambda: board.board(db()) | {"inbox": hooks.inbox(db())})
+
+
+class InboxIn(BaseModel):
+    backlog: str | None = None   # what the owner wrote for the backlog; without it the delivery is dismissed
+
+
+@router.post("/inbox/{delivery_id}")
+async def close_delivery(delivery_id: int, body: InboxIn):
+    """A webhook delivery the owner has read. Incoming webhooks themselves are in integrations.py."""
+    return await _run(hooks.close, db(), delivery_id, body.backlog)
+
+
+@router.get("/goals")
+async def list_goals():
+    return await _plan(lambda: {"goals": [g | {"milestones": [m | {"unfinished": goals.unfinished(db(), m["id"])}
+                                                              for m in goals.milestones(db(), g["id"])]}
+                                          for g in goals.goals(db())]})
+
+
+@router.post("/goals")
+async def add_goal(body: GoalIn):
+    f = body.model_dump(exclude_unset=True)
+    return await _plan(lambda: goals.create_goal(db(), f.pop("title", ""), **f))
+
+
+@router.patch("/goals/{goal_id}")
+async def edit_goal(goal_id: int, body: GoalIn):
+    return await _plan(lambda: goals.update_goal(db(), goal_id, **body.model_dump(exclude_unset=True)))
+
+
+@router.delete("/goals/{goal_id}")
+async def delete_goal(goal_id: int):
+    await _plan(lambda: goals.delete_goal(db(), goal_id))
+    return {"ok": True}
+
+
+@router.post("/milestones")
+async def add_milestone(body: MilestoneIn):
+    f = body.model_dump(exclude_unset=True)
+    return await _plan(lambda: goals.create_milestone(db(), f.pop("goal", None), f.pop("title", ""), **f))
+
+
+@router.patch("/milestones/{milestone_id}")
+async def edit_milestone(milestone_id: int, body: MilestoneIn):
+    return await _plan(lambda: goals.update_milestone(db(), milestone_id, owner=True, **body.model_dump(exclude_unset=True)))
+
+
+@router.delete("/milestones/{milestone_id}")
+async def delete_milestone(milestone_id: int):
+    await _plan(lambda: goals.delete_milestone(db(), milestone_id))
+    return {"ok": True}
+
+
+@router.patch("/tasks/{task_id}/plan")
+async def plan_task(task_id: int, body: PlanIn):
+    return await _plan(lambda: db().set_plan("tasks", task_id, body.model_dump(exclude_unset=True)))
+
+
+@router.patch("/backlog/{item_id}")
+async def plan_backlog(item_id: int, body: PlanIn):
+    return await _plan(lambda: db().set_plan("backlog", item_id, body.model_dump(exclude_unset=True)))
 
 
 class ReviewIn(BaseModel):
@@ -357,6 +778,28 @@ async def merge_task(task_id: int):
     return _shown(await _run(runner().merge, task_id))
 
 
+# Owner only: the sign-in guard in app.py covers these, and no MCP tool reaches them.
+@router.post("/tasks/{task_id}/test-again")
+async def test_again(task_id: int):
+    """Only queues the test of the merge result. It never merges."""
+    return _shown(await _run(runner().test_again, task_id))
+
+
+@router.get("/merge-all")
+async def merge_all_plan():
+    keys = ("id", "title", "files", "tests", "sidus_check", "base_branch", "brings")
+    return {"tasks": [{k: t[k] for k in keys} for t in await _run(runner().merge_plan)]}
+
+
+class MergeAllIn(BaseModel):
+    ids: list[int]   # what the owner was shown and confirmed
+
+
+@router.post("/merge-all")
+async def merge_all(body: MergeAllIn):
+    return {"results": await _run(runner().merge_all, body.ids)}
+
+
 @router.post("/tasks/{task_id}/discard")
 async def discard_task(task_id: int):
     return _shown(await _run(runner().discard, task_id))
@@ -374,13 +817,129 @@ class LimitsIn(BaseModel):
 
 @router.put("/limits")
 async def put_limits(body: LimitsIn):
+    old = db().limits()
     if body.max_running is not None:
         if not 1 <= body.max_running <= 20:
             raise HTTPException(400, "Between 1 and 20 tasks can run at the same time.")
         db().set_meta("max_running", body.max_running)
     if body.paused is not None:
         db().set_meta("paused", body.paused)
-    return db().limits()
+    new = db().limits()
+    if lines := memory.changes(old, new, ("max_running", "paused"), "limits"):
+        memory.decide(db(), "You changed task limits.\n" + "\n".join(lines.values()), lines)
+    return new
+
+
+# ---------- hire requests: the web sign-in, or the owner's Telegram button (decisions.py). With pm_hires on, the
+# project manager decides through review_hire; no other agent can approve ----------
+
+class HireApproveIn(BaseModel):
+    enable_now: bool = False
+    edits: dict = {}
+
+
+class HireDeclineIn(BaseModel):
+    reason: str = ""
+
+
+@router.get("/hires")
+async def list_hires():
+    return {"hires": await _run(hires.listing, db()),
+            "options": {k: v[3] for k, v in hires.OPTIONS.items()}}
+
+
+def hire(hire_id: int, enable_now: bool = False, edits: dict | None = None) -> dict:
+    return hires.approve(db(), hire_id, agents_dir(), enable_now=enable_now, edits=edits,
+                         allowed_folder=lambda f: os.path.isdir(f) and inside_workspace(f))
+
+
+@router.post("/hires/{hire_id}/approve")
+async def approve_hire(hire_id: int, body: HireApproveIn):
+    return await _run(hire, hire_id, body.enable_now, body.edits)
+
+
+@router.post("/hires/{hire_id}/decline")
+async def decline_hire(hire_id: int, body: HireDeclineIn):
+    return await _run(hires.decline, db(), hire_id, body.reason)
+
+
+# ---------- team changes: undoing one here takes the web sign-in. The project manager's own way is teams.py's tools ----------
+
+@router.get("/team-changes")
+async def list_team_changes():
+    d = db()
+    return {"changes": await _run(teams.history, d), "agents": {a["id"]: a["nick"] for a in await _run(d.agents)},
+            "on": (await _run(policy.get_settings, d))["pm_team"]}
+
+
+@router.post("/team-changes/{change_id}/undo")
+async def undo_team_change(change_id: int):
+    return await _run(lambda: teams.undo(runner(), change_id, "Undone on the Team > Changes page.", by="owner"))
+
+
+# ---------- deploy requests: the web sign-in only, so the project manager can ask but not start one ----------
+
+@router.get("/deploy-request")
+async def get_deploy_request():
+    return {"request": await _run(db().get_meta, deploy_request.KEY)}
+
+
+@router.post("/deploy-request/{request_id}/approve")
+async def approve_deploy(request_id: int):
+    return {"deploy": await _run(deploy_request.approve, runner(), request_id)}
+
+
+@router.post("/deploy-request/{request_id}/dismiss")
+async def dismiss_deploy(request_id: int):
+    await _run(deploy_request.dismiss, db(), request_id)
+    return {"ok": True}
+
+
+# ---------- conversations: the owner's view ----------
+
+class ReplyIn(BaseModel):
+    text: str
+
+
+class MuteIn(BaseModel):
+    muted: bool
+
+
+def _team() -> dict:
+    return {a["id"]: {k: a[k] for k in ("nick", "role", "color")} for a in db().agents()}
+
+
+@router.get("/threads")
+async def list_threads():
+    return await _run(lambda: {"threads": threads.listing(db()), "agents": _team(), "muted": threads.muted(db())})
+
+
+@router.get("/threads/{thread_id}")
+async def get_thread(thread_id: int):
+    def read() -> dict:
+        try:
+            t = threads.get(db(), thread_id)
+        except ValueError:
+            raise KeyError(thread_id)
+        return {"thread": t, "messages": threads.messages(db(), thread_id), "agents": _team(), "muted": threads.muted(db())}
+    return await _run(read)
+
+
+@router.post("/threads/{thread_id}/reply")
+async def reply_thread(thread_id: int, body: ReplyIn):
+    await _run(threads.reply, db(), thread_id, body.text)
+    return {"ok": True}
+
+
+@router.post("/threads/{thread_id}/close")
+async def close_thread(thread_id: int):
+    await _run(threads.close, db(), thread_id)
+    return {"ok": True}
+
+
+@router.put("/mute/{agent_id}")
+async def mute_member(agent_id: str, body: MuteIn):
+    return {"muted": await _run(threads.mute, db(), agent_id, body.muted)}
 
 
 # ---------- MCP: workers and managers call in here with a token instead of the web sign-in ----------
@@ -404,14 +963,16 @@ def _output(t: dict) -> str:
 
 
 def mcp_server(token: str, manager: str) -> Server | None:
-    """Who a token belongs to: the manager token, or a worker's while its task is open."""
+    """Who a token belongs to: the project manager's chat, another manager, or a worker while its task is open."""
     if not token:
         return None
+    if hmac.compare_digest(token.encode(), pmrunner.pm_token_file(settings.data_dir).read_text().strip().encode()):
+        return Server("manager", db(), manager="pm", workspaces=settings.workspaces, output=_output, notify=_notify, pm_chat=True, runner=runner)
     known = pmrunner.manager_token_file(settings.data_dir).read_text().strip()
     if hmac.compare_digest(token.encode(), known.encode()):
         return Server("manager", db(), manager=manager, workspaces=settings.workspaces, output=_output, notify=_notify)
     t = db().task_by_token(token)
-    return Server("worker", db(), t["id"]) if t else None
+    return Server("worker", db(), t["id"], workspaces=settings.workspaces, notify=_notify, runner=runner, token=token) if t else None
 
 
 @router.post("/mcp")
@@ -467,23 +1028,59 @@ async def get_costs(days: int = 30):
     return await _run(read)
 
 
+@router.get("/metrics")
+async def get_metrics():
+    """For the owner's web sign-in: no MCP tool or token reaches it."""
+    return await _run(metrics.summary, db())
+
+
+@router.get("/forecast")
+async def get_forecast():
+    """For the owner's web sign-in, like the metrics."""
+    return await _run(forecast.summary, db())
+
+
+# The web sign-in only: no MCP tool decides, and integration tokens have their own route list.
+@router.get("/proposals")
+async def get_proposals():
+    return {"proposals": await _run(proposals.listing, db())}
+
+
+@router.post("/proposals/{proposal_id}/accept")
+async def accept_proposal(proposal_id: int):
+    await _run(proposals.accept, db(), proposal_id)
+    return {"ok": True}
+
+
+@router.post("/proposals/{proposal_id}/dismiss")
+async def dismiss_proposal(proposal_id: int):
+    await _run(proposals.dismiss, db(), proposal_id)
+    return {"ok": True}
+
+
 # ---------- the PM's own tab ----------
 
 def pm_state() -> dict:
     live = next((x for x in tmux.list_sessions() if x["name"] == pmrunner.PM_SESSION), None)
     pm = db().pm()
-    return {"agent": pm, "session": live["name"] if live else None,
+    return {"agent": pm, "planning": automation.planning(db()), "session": live["name"] if live else None,
             "status": ((live or {}).get("claude") or {}).get("status") if live else None,
-            "needs_ok": len(db().tasks("needs_ok")) + sum(t["merge"] == "proposed" for t in db().tasks()), "open": len(db().tasks("open"))}
+            "needs_ok": len(db().tasks("needs_ok")) + sum(t["merge"] == "proposed" for t in db().tasks())
+            + sum(h["status"] == "owner" for h in hires.listing(db())) + bool(db().get_meta(deploy_request.KEY)), "open": len(db().tasks("open"))}
 
 
-REPORT_RE = re.compile(r'^\[Sidus\] Task #(\d+) ')
-TASK_RE = re.compile(r'"task"\s*:\s*(\d+)')
+REPORT_RE = re.compile(r'^\[Sidus\] Task #(\d{1,9}) ')
+TASK_RE = re.compile(r'"task"\s*:\s*(\d{1,9})(?!\d)')
 
 
 def _transcript_path(claude_id: str) -> Path | None:
     root = settings.claude_dir / "projects"
-    return next(iter(root.glob(f"*/{claude_id}.jsonl")), None) if claude_id else None
+    if not claude_id:
+        return None
+    inside = os.path.join(os.path.realpath(root), "")
+    # The manager's box can write in there: a folder, pipe or link with the chat's name doesn't count.
+    return next((p for p in root.glob(f"*/{claude_id}.jsonl")
+                 if p.is_file() and os.path.realpath(p).startswith(inside)), None)
 
 
 def _last_activity(claude_id: str) -> float | None:
@@ -529,7 +1126,9 @@ def pm_chat() -> dict:
     tasks = {t["id"]: {k: t[k] for k in ("id", "title", "agent", "status", "session", "result")}
              for t in (db().task(i) for i in ids) if t}
     question = None
-    if status == "waiting" or (live and not status):
+    if manager_box.ended(live):
+        status = "exited"
+    if status in ("waiting", "exited") or (live and not status):
         try:
             question = tmux.capture(pmrunner.PM_SESSION, 30)
         except tmux.TmuxError:
@@ -537,7 +1136,7 @@ def pm_chat() -> dict:
     open_asks = asks.pending().get((live or {}).get("claude_id") or "", [])
     if (live or {}).get("screen_status") != "waiting":
         open_asks = [a for a in open_asks if a["kind"] == "question"]
-    return {"asks": open_asks, "session": live["name"] if live else None, "status": status, "items": items, "tasks": tasks,
+    return {"sandboxed": manager_box.boxed(live), "asks": open_asks, "session": live["name"] if live else None, "status": status, "items": items, "tasks": tasks,
             "claude_id": (live or {}).get("claude_id"), "rotation": bool(db().get_meta("rotation")),
             "previous": next((c for c in db().chats(5) if c["ended"]), None),
             "pm": db().pm(),
@@ -551,17 +1150,46 @@ def restore_options(item: dict) -> dict | bool | None:
     return runner().restore_options(item)
 
 
-def open_pm() -> dict:
-    """Start the PM's tab if it isn't running."""
+def resume_options(claude_id: str, fork: bool = False) -> dict | None:
+    """new_session arguments to reopen one of the PM's chats from the Sessions list or its chat page, in the same box as
+    the PM's tab. None if it isn't one, or its sandbox is off: then it is resumed like any other chat."""
+    d = db()
+    if not manager_box.wanted(d) or not d.chat(claude_id):
+        return None
+    chat = d.open_chat()
+    main = not fork and bool(chat and chat["claude_id"] == claude_id) \
+        and not any(x["name"] == pmrunner.PM_SESSION for x in tmux.list_sessions(with_live=False))
+    return {**pmrunner.pm_session_kwargs(d, agents_dir(), resume=claude_id, main=main), "fork": fork}
+
+
+def open_pm(prompt: str = "") -> dict:
+    """Start the PM's tab if it isn't running, or if its sandbox ended in it."""
     tabs = tmux.list_sessions(with_live=False)
+    old = next((x for x in tabs if x["name"] == pmrunner.PM_SESSION), None)
+    if manager_box.ended(old):
+        tmux.stop(old["name"])
+        tabs.remove(old)
+        db().set_meta("pm_resume", old["claude_id"])
     if not any(x["name"] == pmrunner.PM_SESSION for x in tabs):
         # Before 0.17.1 a reboot brought the PM's chat back under another name and without its tools. Take it over.
         chat = db().open_chat()
         stray = next((x for x in tabs if chat and x["claude_id"] == chat["claude_id"]), None)
         if stray:
+            db().set_meta("pm_resume", stray["claude_id"])   # in case the new tab can't start
             tmux.stop(stray["name"])
-        tmux.new_session(settings.workspaces[0], **pmrunner.pm_session_kwargs(db(), agents_dir()),
-                         **({"resume": chat["claude_id"]} if stray else {}))
+        again = stray["claude_id"] if stray else db().get_meta("pm_resume") or ""
+        if again and not stray and _last_activity(again) is None:
+            again = ""   # nothing was said in it
+        kw = pmrunner.pm_session_kwargs(db(), agents_dir(), resume=again)
+        if prompt:
+            kw["prompt"] = prompt
+        project_id = None if again else db().get_meta("next_project")
+        if project_id:
+            kw["project_id"] = project_id
+        tmux.new_session(settings.workspaces[0], **kw)
+        db().set_meta("pm_resume", None)
+        if not again:
+            db().set_meta("next_project", None)
         db().log("chat", f"{db().pm()['nick']}'s chat started")
     return pm_state()
 
@@ -571,9 +1199,18 @@ async def state():
     return await _run(pm_state)
 
 
+def pm_chat_since(rev: str) -> dict:
+    """pm_chat(), or only that nothing changed since `rev`, so a poll doesn't send the whole chat again."""
+    out = pm_chat()
+    new = hashlib.sha256(json.dumps(out, sort_keys=True, default=str).encode()).hexdigest()
+    if rev == new:
+        return {"unchanged": True, **{k: out[k] for k in ("session", "status", "rotation")}}
+    return {**out, "rev": new}
+
+
 @router.get("/chat")
-async def chat():
-    return await _run(pm_chat)
+async def chat(rev: str = ""):
+    return await _run(pm_chat_since, rev)
 
 
 class SendIn(BaseModel):
@@ -586,6 +1223,9 @@ def _say(text: str) -> bool:
     live = next((x for x in tmux.list_sessions() if x["name"] == pmrunner.PM_SESSION), None)
     if not live:
         raise ValueError("The chat isn't running yet.")
+    if manager_box.ended(live):
+        open_pm(text)
+        return False
     return deliver(live, text)
 
 
@@ -621,10 +1261,7 @@ def past_chat(claude_id: str) -> dict:
     ids = {it["task"] for it in items if it.get("task")}
     note = None
     if c["note"]:
-        try:
-            note = Path(c["note"]).read_text(encoding="utf-8", errors="replace")
-        except OSError:
-            pass
+        note = pmrunner.read_note(c["note"])
     return {"chat": c, "items": items, "note": note, "pm": db().pm(), "cwd": settings.workspaces[0],
             "tasks": {t["id"]: {k: t[k] for k in ("id", "title", "agent", "status", "session", "result")}
                       for t in (db().task(i) for i in ids) if t},
@@ -643,12 +1280,20 @@ async def chat_one(claude_id: str):
     return await _run(past_chat, claude_id)
 
 
+class NewChatIn(BaseModel):
+    project_id: int | None = None
+
+
 @router.post("/new-chat")
-async def new_chat():
+async def new_chat(body: NewChatIn | None = None):
     """Ask for a fresh chat: the runner gets a handoff note from the PM, then restarts it (within a few seconds,
     or once the PM finishes what it's doing)."""
     if db().get_meta("rotation"):
         raise HTTPException(409, "A new chat is already being started")
+    project_id = body.project_id if body else None
+    if project_id is not None and not store.project(project_id):
+        raise HTTPException(400, "That project doesn't exist any more")
+    db().set_meta("next_project", project_id)
     db().set_meta("rotate_now", True)
     return {"ok": True}
 

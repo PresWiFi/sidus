@@ -26,6 +26,7 @@ details.ag-card[open] > summary { margin-bottom: 10px; }
 .ag-state-running { background: var(--good); box-shadow: 0 0 0 3px color-mix(in srgb, var(--good) 25%, transparent); animation: pulse 1.6s infinite; }
 .ag-state-failed { background: var(--critical); }
 .ag-state-paused { background: var(--warning); }
+.ag-state-blocked { background: var(--warning); }
 .ag-state-new { background: transparent; border: 1.5px solid var(--text-3); }
 .ag-state-text { font-size: 13px; font-weight: 500; color: var(--text-2); margin-left: 6px; }
 .ag-head h1 { display: flex; align-items: center; }
@@ -34,6 +35,7 @@ details.ag-card[open] > summary { margin-bottom: 10px; }
 .ag-done, .ag-run-ok { background: color-mix(in srgb, var(--good) 15%, transparent); color: var(--good-ink); }
 .ag-attention { background: color-mix(in srgb, var(--warning) 22%, transparent); color: var(--text); }
 .ag-error, .ag-run-failed, .ag-run-lost { background: color-mix(in srgb, var(--critical) 15%, transparent); color: var(--critical-ink); }
+.ag-run-blocked { background: color-mix(in srgb, var(--series-1) 15%, transparent); color: var(--series-1); }
 .ag-run-running { background: color-mix(in srgb, var(--series-1) 15%, transparent); color: var(--series-1); }
 .ag-ok { color: var(--good-ink); font-weight: 600; }
 .ag-bad { color: var(--critical-ink); font-weight: 600; }

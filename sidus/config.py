@@ -42,6 +42,7 @@ class Settings:
     codex_home: Path = Path.home() / ".codex"   # Codex CLI's login, config, and session logs
     # Folders new sessions may start in. The first one is the default.
     workspaces: list[str] = field(default_factory=list)
+    context_dir: str = ""           # markdown context files; default <first workspace>/context
     password: str = ""
     opencode_cmd: str = "opencode"   # OpenCode CLI, for PM workers on OpenRouter or local models
     tmux_socket: str = ""             # empty = tmux's default socket
@@ -53,7 +54,12 @@ class Settings:
     usage_poll_minutes: float = 5
     secure_cookies: bool = False      # set when served over HTTPS only
     max_upload_mb: int = 512
-    public_url: str = ""              # address people open Sidus at, e.g. https://sidus.example.ts.net (SSO redirect)
+    homelab_ssh: Path = Path.home() / ".ssh-homelab-worker"   # workers get this as ~/.ssh, never the owner's
+    homelab_worker: str = ""          # id of the one worker that gets the full key instead; empty: nobody
+    homelab_full_ssh: Path = Path.home() / ".ssh-homelab-full"
+    # Proxies whose X-Forwarded-* headers count: addresses, networks or host names. See proxies.py.
+    trusted_proxies: list[str] = field(default_factory=lambda: ["127.0.0.1", "::1"])
+    public_url: str = ""              # address people open Sidus at, e.g. https://sidus.example.ts.net (SSO redirect, links)
 
     @classmethod
     def from_env(cls) -> "Settings":
@@ -66,6 +72,7 @@ class Settings:
         s.claude_dir = Path(e.get("CLAUDE_CONFIG_DIR") or s.claude_dir).expanduser()
         s.codex_home = Path(e.get("CODEX_HOME") or s.codex_home).expanduser()
         s.workspaces = _list(env("WORKSPACES", "")) or [str(Path.home())]
+        s.context_dir = os.path.expanduser(env("CONTEXT_DIR") or os.path.join(s.workspaces[0], "context"))
         s.password = env("PASSWORD", "")
         s.opencode_cmd = env("OPENCODE_CMD", "") or s.opencode_cmd
         s.tmux_socket = env("TMUX_SOCKET", "")
@@ -77,6 +84,10 @@ class Settings:
         s.usage_poll_minutes = max(1.0, float(env("USAGE_POLL_MINUTES", s.usage_poll_minutes)))
         s.secure_cookies = _bool(env("SECURE_COOKIES"))
         s.max_upload_mb = max(1, int(env("MAX_UPLOAD_MB") or s.max_upload_mb))
+        s.homelab_ssh = Path(env("HOMELAB_SSH") or s.homelab_ssh).expanduser()
+        s.homelab_worker = (env("HOMELAB_WORKER") or "").strip()
+        s.homelab_full_ssh = Path(env("HOMELAB_FULL_SSH") or s.homelab_full_ssh).expanduser()
+        s.trusted_proxies = _list(env("TRUSTED_PROXIES", "")) or s.trusted_proxies
         s.public_url = (env("PUBLIC_URL") or "").strip().rstrip("/")
         s.data_dir.mkdir(parents=True, exist_ok=True)
         return s

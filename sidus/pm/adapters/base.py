@@ -92,8 +92,16 @@ class Adapter:
         to add. Called only for sandboxed tasks, before every start."""
         return {}
 
+    def servers(self, agent: dict) -> list[str]:
+        """URLs of the owner's own servers this worker needs, which network limits then let through."""
+        return []
+
     def login_until(self) -> float | None:
         """When the sign-in a sandboxed CLI gets runs out, if it can't renew it itself."""
+        return None
+
+    def login_hash(self) -> str | None:
+        """One-way identifier for the sign-in a sandboxed CLI receives, if supported."""
         return None
 
     def start(self, tabs, job: Job) -> dict:
@@ -156,7 +164,9 @@ def box_dir(session: dict) -> str | None:
 
 
 def label(task: dict, agent: dict) -> str:
-    return f"#{task['id']} {agent['nick']}: {task['title']}"[:80]
+    from ...notify.telegram import scrub   # not at the top: it reads the settings
+
+    return scrub(f"#{task['id']} {agent['nick']}: {task['title']}")[:80]
 
 
 def folder_allowed(agent: dict, cwd: str) -> bool:
@@ -166,14 +176,22 @@ def folder_allowed(agent: dict, cwd: str) -> bool:
     return not roots or any(real == r or real.startswith(r.rstrip("/") + "/") for r in roots)
 
 
-def processes(pane_pid: int) -> list:
-    """The tab's shell and everything under it."""
+def processes(pane_pid: int, scan: dict) -> list:
+    """The tab's shell and everything under it. `scan` is shared by one listing, so /proc is read once for all tabs."""
     import psutil
-    try:
-        p = psutil.Process(pane_pid)
-        return [p, *p.children(recursive=True)]
-    except psutil.Error:
-        return []
+    if "children" not in scan:
+        scan["procs"], scan["children"] = {}, {}
+        for p in psutil.process_iter(["ppid"]):
+            scan["procs"][p.pid] = p
+            scan["children"].setdefault(p.info["ppid"], []).append(p)
+    found = [scan["procs"][pane_pid]] if pane_pid in scan["procs"] else []
+    seen = {pane_pid}
+    for p in found:   # grows as it goes: children, then theirs
+        for c in scan["children"].get(p.pid, []):
+            if c.pid not in seen:
+                seen.add(c.pid)
+                found.append(c)
+    return found
 
 
 def log_usage(session) -> dict | None:

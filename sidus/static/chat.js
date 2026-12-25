@@ -357,7 +357,7 @@
         const d = await opts.fetch(rev, limit);
         if (disposed) return;
         if (!d.unchanged) { data = d; rev = d.rev || ""; opts.onData?.(d); }
-        if (!disposed) draw();
+        if (!d.unchanged) draw();   // nothing new: a phone needn't render it all again
       } catch (e) {
         if (!data && !disposed) thread.innerHTML = `<p class="muted pc-empty">${esc(e.message)}</p>`;
       } finally { loading = false; }
@@ -432,7 +432,7 @@
     delete firstMessages[ref];
     return mountChat(root, {
       first, draft: ref, openTerminal,
-      fetch: (rev, limit) => api(`/api/chat?${new URLSearchParams({ sid: sid || "", name: sid ? "" : name || "", rev, limit })}`),
+      fetch: (rev, limit) => api(`/api/chat?${new URLSearchParams({ sid: sid || "", name: sid ? "" : name || "", rev, limit })}`, { timeout: 20000 }),
       send: async (text) => {
         const r = await api("/api/chat/send", { method: "POST", body: { sid: sid || "", name: sid ? "" : name || "", text } });
         if (r.resumed) loadSessions();
@@ -460,23 +460,39 @@
     const root = document.querySelector("#pc-new");
     const box = composer(document.querySelector("#nc-box"), {
       drop: root, draft: "new", placeholder: "Message Claude",
-      extra: pick("nc-cwd", "Folder Claude works in", folders().map((p) => [p, label(p)]))
+      extra: `<select class="pc-pick" id="nc-project" title="Project" aria-label="Project" hidden></select>`
+        + pick("nc-cwd", "Folder Claude works in", folders().map((p) => [p, label(p)]))
         + pick("nc-model", "Model", [["", "Default model"], ["opus", "Opus"], ["sonnet", "Sonnet"], ["haiku", "Haiku"]])
         + pick("nc-mode", "When Claude asks before acting", [["", "Default mode"], ["default", "Ask first"], ["acceptEdits", "Accept edits"], ["plan", "Plan first"], ["auto", "Auto"], ["bypassPermissions", "Never ask"]]),
       async onSend(text) {
-        const r = await api("/api/tmux/new", { method: "POST", body: { prompt: text, cwd: val("cwd"), model: val("model"), permission_mode: val("mode") } });
+        const r = await api("/api/tmux/new", { method: "POST", body: { prompt: text, project_id: +val("project") || null, cwd: val("cwd"), model: val("model"), permission_mode: val("mode") } });
         firstMessages[r.claude_id || r.name] = text;
         await loadSessions().catch(() => {});
         location.hash = r.claude_id ? `#/s/${r.claude_id}` : `#/t/${r.name}`;
       },
     });
     const val = (k) => document.querySelector(`#nc-${k}`)?.value || "";
-    root.addEventListener("change", (e) => { if (e.target.matches(".pc-pick")) store.set(`sidus.new.${e.target.id.slice(3)}`, e.target.value); });
+    root.addEventListener("change", (e) => { if (e.target.id === "nc-project") return useFolder();   // not remembered: a project is chosen each time
+      if (e.target.matches(".pc-pick")) store.set(`sidus.new.${e.target.id.slice(3)}`, e.target.value); });
+    function useFolder() {
+      const folder = state.projects.find((p) => p.id === +val("project"))?.folder;
+      if (!folder) return;
+      const sel = document.querySelector("#nc-cwd");
+      if (![...sel.options].some((o) => o.value === folder)) sel.add(new Option(label(folder), folder));
+      sel.value = folder;
+    }
     document.querySelector("#nc-more").addEventListener("click", () => openNewSession());
 
     function live() {
       const el = document.querySelector("#nc-live");
       if (!el) return;
+      const proj = document.querySelector("#nc-project");
+      const opts = window.sidus.projectOptions(+proj.value);
+      if (proj.dataset.opts !== opts.replace(" selected", "")) {
+        proj.innerHTML = opts;
+        proj.dataset.opts = opts.replace(" selected", "");
+      }
+      proj.hidden = !state.projects.length;
       const sel = document.querySelector("#nc-cwd");
       for (const p of folders()) if (![...sel.options].some((o) => o.value === p)) sel.add(new Option(label(p), p));
       const rows = state.sessions.filter((s) => s.tmux?.claude)

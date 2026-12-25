@@ -11,10 +11,10 @@ def d(tmp_path):
 
 def test_seeds_default_team_once(d, tmp_path):
     ids = [a["id"] for a in d.agents()]
-    assert ids[0] == "project-manager" and "principal-engineer" in ids and len(ids) == 9
+    assert ids[0] == "project-manager" and "principal-engineer" in ids and len(ids) == 10
     d.update_agent("reviewer", {"nick": "Nova"})
     again = pmdb.DB(tmp_path / "pm.db")
-    assert again.agent("reviewer")["nick"] == "Nova" and len(again.agents()) == 9
+    assert again.agent("reviewer")["nick"] == "Nova" and len(again.agents()) == 10
 
 
 def test_principal_engineer_auto_starts_under_limit(d):

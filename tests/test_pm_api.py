@@ -27,6 +27,7 @@ def test_agents_edit_and_soul(client, tmp_path):
     s = client.put("/api/pm/agents/local-coder/soul", json={"text": "# Bolt\nQuick and terse.\n"}).json()
     assert s["custom"] and (tmp_path / "agents" / "local-coder" / "SOUL.md").read_text() == "# Bolt\nQuick and terse.\n"
     assert client.delete("/api/pm/agents/local-coder/soul").json()["custom"] is False
+    assert "edited" in pmapi.db().touched(pmapi.db().agent("local-coder"))   # a template undo keeps the worker
 
 
 def test_task_flow_approve_cancel(client, monkeypatch):
@@ -118,3 +119,14 @@ def test_usage_for_the_pm_skips_old_readings(monkeypatch):
     kv["last_codex_usage"]["as_of"] = 0
     kv["last_usage"] = None
     assert pmapi.usage() == {}
+
+
+def test_chat_poll_sends_only_changes(client, monkeypatch):
+    out = {"session": "pm", "status": "idle", "rotation": False, "items": [{"role": "user", "text": "hi " * 2000}]}
+    monkeypatch.setattr(pmapi, "pm_chat", lambda: dict(out))
+    r = client.get("/api/pm/chat", headers={"Accept-Encoding": "gzip"})
+    assert r.headers["content-encoding"] == "gzip" and len(r.json()["items"]) == 1
+    same = client.get("/api/pm/chat", params={"rev": r.json()["rev"]}).json()
+    assert same["unchanged"] and "items" not in same
+    out["status"] = "busy"
+    assert client.get("/api/pm/chat", params={"rev": r.json()["rev"]}).json()["items"]

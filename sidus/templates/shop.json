@@ -1,0 +1,23 @@
+{
+  "id": "shop",
+  "version": 1,
+  "name": "Small online shop",
+  "summary": "Open a small online shop with a few products and get the first orders.",
+  "workers": [
+    {"role": "Product copywriter", "nick": "Bellatrix", "strengths": "Product descriptions, category texts and shop pages that are accurate and easy to scan."},
+    {"role": "Shop developer", "nick": "Alnair", "strengths": "Shop setup, theme changes, product data files and small scripts."},
+    {"role": "Customer support writer", "nick": "Adhara", "strengths": "Answers to common questions, order messages, and drafts of shipping and returns pages."}
+  ],
+  "goals": [
+    {
+      "title": "Open the shop and get the first orders",
+      "note": "Start with a few products and make buying them work well before adding more.",
+      "milestones": [
+        {"title": "Products and prices set", "note": "The first products, their costs, prices, stock and shipping costs are listed."},
+        {"title": "Shop ready for orders", "note": "Product pages, payment, shipping and returns, and contact pages are done. The owner has checked the legal texts."},
+        {"title": "Shop open", "note": "A trial order went through from payment to delivery message, and the shop is public."},
+        {"title": "First ten orders", "note": "Orders are delivered, questions are answered, and what customers asked is noted for the next changes."}
+      ]
+    }
+  ]
+}

@@ -9,6 +9,8 @@
     needs_you: "Blocked", done: "Done", failed: "Failed", cancelled: "Cancelled" };
   const AUTO = { ask: "Always ask me", auto: "Start without asking", under: "Start without asking while Claude usage is under the limit" };
 
+  const OPERATOR_RISK = "It runs as root on this machine, outside the sandbox, without permission prompts. A bad instruction can damage or delete things on this machine.";
+
   const avatar = (a, size = 34) => `<span class="tm-av" style="--c:${esc(a.color)};--s:${size}px">${esc((a.nick || "?").trim().charAt(0).toUpperCase())}</span>`;
   const when = (ts) => (ts ? new Date(ts * 1000).toLocaleString(undefined, { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" }) : "");
   const chip = (s) => `<span class="tm-chip tm-${esc(s)}">${esc(STATUS[s] || s)}</span>`;
@@ -32,12 +34,13 @@
 
   /* ---------------- #/team ---------------- */
   function teamView() {
-    setMain(`${topbar("Team")}<div class="scroll"><div class="page tm-page" id="tm"><p class="muted">Loading…</p></div></div>`);
+    setMain(`${topbar("Team")}<div class="scroll"><div class="page tm-page ag-host" id="tm"><p class="muted">Loading…</p></div></div>`);
     let disposed = false;
     async function load() {
-      let data, tasks;
+      let data, tasks, auto, jobs;
+      const sj = window.sidus.scheduled;
       try {
-        [data, tasks] = await Promise.all([api("/api/pm/agents"), api("/api/pm/tasks?status=open")]);
+        [data, tasks, auto, jobs] = await Promise.all([api("/api/pm/agents"), api("/api/pm/tasks?status=open"), api("/api/pm/automation"), api("/api/agents")]);
       } catch (e) { if (!disposed) document.getElementById("tm").innerHTML = `<p>${esc(e.message)}</p>`; return; }
       if (disposed) return;
       const busy = {};
@@ -49,30 +52,47 @@
       const card = (a) => {
         const open = busy[a.id] || [];
         const running = open.some((t) => t.status === "running");
-        return `<a class="tm-card${a.enabled ? "" : " off"}" href="#/team/${esc(a.id)}">
+        return `<div class="tm-card${a.enabled ? "" : " off"}"><a class="tm-card-link" href="#/team/${esc(a.id)}">
           <span class="tm-head">${avatar(a)}<span class="tm-name"><b>${esc(a.nick)}</b><span>${esc(a.role)}</span></span>
             <span class="tm-dot${running ? " busy" : ""}" title="${running ? "Working" : "Idle"}"></span></span>
           <span class="tm-meta">${esc(data.adapters.find((p) => p.id === a.adapter)?.label || a.adapter)} · ${esc(a.model || "default model")}</span>
           <span class="tm-meta"><span class="tm-tier tm-t-${esc(a.tier)}">${esc(TIER[a.tier])}</span>${a.enabled ? (a.needs_approval ? " · asks first" : " · starts on its own") : " · turned off"}${open.length ? ` · ${open.length} open` : ""}</span>
+          ${a.operator && a.enabled ? `<span class="tm-meta tm-down">${data.sandbox.on ? `Runs as root on this machine${a.needs_approval ? ", asks first" : " without asking"}` : "Won't start: the sandbox is off"}</span>` : ""}
           ${a.unavailable ? `<span class="tm-meta tm-down">${esc(a.unavailable)}</span>` : ""}
-        </a>`;
+        </a>${sj.jobList(jobs, a.id)}</div>`;
       };
-      document.getElementById("tm").innerHTML = `<div class="page-head"><h1>Team</h1>
-          <p class="muted ag-sub">Click anyone to change their name, role, model or soul file.${data.claude_pct != null ? ` Claude 5-hour window: ${Math.round(data.claude_pct)}%.` : ""}</p></div>
+      sj.keepOpen(() => { document.getElementById("tm").innerHTML = `<div class="page-head"><h1>Team</h1>
+          <p class="muted ag-sub">Click anyone to change their name, role, model or soul file.${data.claude_pct != null ? ` Claude 5-hour window: ${Math.round(data.claude_pct)}%.` : ""} <a href="#/team/tools">Tools and access</a> · <a href="#/team/changes">Changes</a>${auto.templates ? ` · <a href="#/team/templates">Templates</a>` : ""}</p></div>
+        ${sj.allNeeds(jobs)}
         <div class="tm-org">
           <div class="tm-you">You</div><div class="tm-line"></div>
-          ${pm ? `<a class="tm-card tm-pm" href="#/team/${esc(pm.id)}"><span class="tm-head">${avatar(pm, 40)}<span class="tm-name"><b>${esc(pm.nick)}</b><span>${esc(pm.role)} · ${esc(pm.model)}</span></span></span></a>
+          ${pm ? `<div class="tm-card tm-pm"><a class="tm-card-link" href="#/team/${esc(pm.id)}"><span class="tm-head">${avatar(pm, 40)}<span class="tm-name"><b>${esc(pm.nick)}</b><span>${esc(pm.role)} · ${esc(pm.model)}</span></span></span></a>${sj.jobList(jobs, pm.id)}</div>
             <a class="btn small" href="#/pm">Open chat</a>` : ""}
           <div class="tm-line"></div>
           <div class="tm-grid">${workers.map(card).join("")}</div>
         </div>
+        ${sj.unassigned(jobs, data.agents)}
+        ${sj.extras(jobs)}
         ${data.sandbox.problem ? `<div class="notice"><span>Workers can't start: ${esc(data.sandbox.problem)}</span></div>` : ""}
+        <form class="ag-card tm-form" id="tm-auto"><h2>Automation</h2>
+          ${[["daily", "Daily check: ask the project manager to start up to 2 backlog items"], ["briefing", "Morning briefing to your phone"]].map(([k, label]) => `<div class="tm-auto">
+            <label class="check"><input type="checkbox" name="${k}"${auto[k] ? " checked" : ""}> ${label}</label>
+            <input type="time" name="${k}_time" value="${esc(auto[`${k}_time`])}" aria-label="Time for ${k}"></div>`).join("")}
+          <label class="check"><input type="checkbox" name="alerts"${auto.alerts ? " checked" : ""}> Usage alerts at 80% and 95%, and when usage data is stale</label></form>
         <details class="ag-card tm-brief"><summary>Let another session hand out tasks</summary><p class="muted">Run this once on this computer. Every Claude Code session you start in that folder can then use these workers.</p><pre>${esc(data.connect)}</pre></details>
         <form class="ag-card tm-form" id="tm-add"><h2>Add a worker</h2>
           <div class="tm-row"><label>Name<input name="nick" maxlength="40" required></label>
             <label>Platform<select name="adapter">${platforms(data.adapters, "claude")}</select></label></div>
           <div class="tm-actions"><button class="btn" type="submit">Add</button></div>
-          <p class="muted tm-note">It starts turned off. Set it up on its own page, then turn it on.</p></form>`;
+          <p class="muted tm-note">It starts turned off. Set it up on its own page, then turn it on.</p></form>`; });
+      document.getElementById("tm-auto").addEventListener("change", async (e) => {
+        const el = e.target, box = el.type === "checkbox";
+        if (!el.value) return;
+        try { await api("/api/pm/automation", { method: "PUT", body: { [el.name]: box ? el.checked : el.value } }); toast("Saved"); }
+        catch (ex) { toast(ex.message, 6000); }
+        if (box) el.blur();
+      });
+      document.getElementById("tm-auto").addEventListener("submit", (e) => e.preventDefault());
       const form = document.getElementById("tm-add");
       if (draft) { form.elements.nick.value = draft.nick; form.elements.adapter.value = draft.adapter; if (draft.focus) form.elements.nick.focus(); }
       form.addEventListener("submit", async (e) => {
@@ -85,15 +105,22 @@
         } catch (ex) { toast(ex.message, 6000); }
       });
     }
+    window.sidus.scheduled.bind(document.getElementById("tm"), load);
     load();
-    const timer = setInterval(() => !document.hidden && document.activeElement?.tagName !== "SELECT" && load(), 10000);
+    const timer = setInterval(() => !document.hidden && !document.querySelector("#dialog[open]") && document.activeElement?.tagName !== "SELECT" && !document.activeElement?.closest?.("#tm-auto") && load(), 10000);
     return { dispose() { disposed = true; clearInterval(timer); } };
   }
 
   /* ---------------- #/team/<id> ---------------- */
   function agentView(id) {
-    setMain(`${topbar("Team")}<div class="scroll"><div class="page tm-page" id="tm"><p class="muted">Loading…</p></div></div>`);
+    setMain(`${topbar("Team")}<div class="scroll"><div class="page tm-page ag-host" id="tm"><p class="muted">Loading…</p></div></div>`);
     let disposed = false;
+    async function loadJobs() {
+      let jobs;
+      try { jobs = await api("/api/agents"); } catch { return; }
+      const el = document.getElementById("tm-jobs");
+      if (!disposed && el) window.sidus.scheduled.keepOpen(() => { el.innerHTML = window.sidus.scheduled.jobList(jobs, id); });
+    }
     async function load() {
       let data, soul, servers;
       try {
@@ -107,6 +134,7 @@
       const root = document.getElementById("tm");
       root.innerHTML = `<div class="ag-back"><a href="#/team">← Team</a></div>
         <div class="tm-title">${avatar(a, 48)}<div><h1>${esc(a.nick)}</h1><div class="muted">${esc([a.role, a.is_pm ? "" : TIER[a.tier]].filter(Boolean).join(" · "))}</div></div></div>
+        <section class="ag-card" id="tm-jobs"></section>
         <form class="ag-card tm-form" id="tm-form">
           <h2>Who they are</h2>
           <div class="tm-row">
@@ -129,13 +157,17 @@
           <div class="tm-row">
             <label>Tasks at the same time<input name="max_tasks" type="number" min="1" max="10" value="${a.max_tasks}"></label>
           </div>
+          <div class="tm-row">${[["task_tokens", "Token cap per task"], ["task_minutes", "Minute cap per task"], ["month_tokens", "Token budget, 30 days"]].map(([k, label]) => `<label>${label} (0: none)<input name="${k}" type="number" min="0" value="${a[k]}"></label>`).join("")}</div>
           <label>Allowed folders, one per line (empty: any workspace folder)<textarea name="folders" rows="2" spellcheck="false">${esc(a.folders.join("\n"))}</textarea></label>
-          <p class="muted tm-note">${data.sandbox.on ? "A worker sees only its own copy of the project, and these folders read-only." : "The sandbox is off, so a running worker can open any file."}</p>
-          <label class="check"><input type="checkbox" name="homelab"${a.homelab ? " checked" : ""}> Can use this computer's SSH keys (homelab access)</label>
-          <div class="tm-row">${[0, 1, 2].map((i) => `<label>${["If unavailable, give it to", "then", "then"][i]}<select name="fallback"><option value="">Nobody</option>${data.agents.filter((x) => !x.is_pm && x.id !== a.id).map((x) => `<option value="${esc(x.id)}"${a.fallback[i] === x.id ? " selected" : ""}>${esc(x.nick)} (${esc(x.role)})</option>`).join("")}</select></label>`).join("")}</div>
-          <p class="muted tm-note">Used when the platform is down or at its limit. Their own approval setting still counts. Free models never take over private work, and Opus only takes hard tasks.</p>
+          <p class="muted tm-note">${a.operator ? "The folders only limit what a task may be about: an operator can open and change everything on this machine." : data.sandbox.on ? "A worker sees only its own copy of the project, and these folders read-only." : "The sandbox is off, so a running worker can open any file."}</p>
+          <label class="check"><input type="checkbox" name="homelab"${a.homelab ? " checked" : ""}> Homelab access: look things up and propose changes (the worker in SIDUS_HOMELAB_WORKER can also make them)</label>
+          ${a.operator ? "" : `<fieldset><legend>Denied access</legend>${[["code", "Change project code"], ["homelab", "Homelab"], ["ask_member", "Ask a teammate"], ["request_hire", "Request a hire"], ["memory_read", "Read team memory"], ["memory_write", "Write to team memory"]].map(([key, label]) => `<label class="check"><input type="checkbox" name="denied" value="${key}"${(a.denied || []).includes(key) ? " checked" : ""}> ${label}</label>`).join("")}<p class="muted tm-note">Denials only remove access the worker would otherwise have.</p></fieldset>`}
+          <label class="check"><input type="checkbox" name="operator"${a.operator ? " checked" : ""}> Operator: changes this machine as root, outside the sandbox, and gets no other work</label>
+          <div class="tm-row" data-fallback${a.operator ? " hidden" : ""}>${[0, 1, 2].map((i) => `<label>${["If unavailable, give it to", "then", "then"][i]}<select name="fallback"><option value="">Nobody</option>${data.agents.filter((x) => !x.is_pm && !x.operator && x.id !== a.id).map((x) => `<option value="${esc(x.id)}"${a.fallback[i] === x.id ? " selected" : ""}>${esc(x.nick)} (${esc(x.role)})</option>`).join("")}</select></label>`).join("")}</div>
+          <p class="muted tm-note" data-fallback${a.operator ? " hidden" : ""}>Used when the platform is down or at its limit. Their own approval setting still counts. Free models never take over private work, and Opus only takes hard tasks.</p>
           <label>Good at (the project manager reads this)<textarea name="strengths" rows="2">${esc(a.strengths)}</textarea></label>
           <label>Limits<textarea name="limits" rows="2">${esc(a.limits)}</textarea></label>
+          <p class="error" data-operator${a.operator ? "" : " hidden"}>${OPERATOR_RISK} Only you and the project manager can give it tasks. Turning it off cancels a running task and closes its tab.${data.sandbox.on ? "" : " The sandbox is off (SIDUS_SANDBOX), so an operator won't start."}</p>
           <label class="check"><input type="checkbox" name="enabled"${a.enabled ? " checked" : ""}> Turned on</label>`}
           <div class="tm-actions"><button class="btn" type="submit">Save</button>${a.is_pm ? "" : `<button class="btn ghost" type="button" data-remove>Remove worker</button>`}</div>
         </form>
@@ -145,6 +177,8 @@
           <textarea name="text" rows="16" class="tm-soul" spellcheck="false">${esc(soul.text)}</textarea>
           <div class="tm-actions"><button class="btn" type="submit">Save soul file</button><button class="btn ghost" type="button" data-reset>Reset to default</button></div>
         </form>`;
+      window.sidus.scheduled.bind(root.querySelector("#tm-jobs"), loadJobs);
+      loadJobs();
       const f = root.querySelector("#tm-form");
       const platform = () => {
         const p = data.adapters.find((x) => x.id === f.elements.adapter.value);
@@ -161,6 +195,11 @@
       });
       f.addEventListener("change", (e) => {
         if (e.target.name === "adapter") platform();
+        if (e.target.name === "operator") {
+          for (const el of f.querySelectorAll("[data-fallback]")) el.hidden = e.target.checked;
+          f.querySelector("[data-operator]").hidden = !e.target.checked;
+          if (e.target.checked) f.elements.homelab.checked = false;
+        }
         if (e.target.name === "auto") f.querySelector(".tm-limit").hidden = e.target.value !== "under";
       });
       f.addEventListener("submit", async (e) => {
@@ -170,11 +209,14 @@
           if (fd.has(k) && !f.elements[k]?.disabled) body[k] = fd.get(k);
         }
         if (fd.has("auto_limit")) body.auto_limit = Number(fd.get("auto_limit"));
-        if (fd.has("max_tasks")) body.max_tasks = Number(fd.get("max_tasks"));
+        for (const k of ["max_tasks", "task_tokens", "task_minutes", "month_tokens"]) if (fd.has(k)) body[k] = Number(fd.get(k));
         if (fd.has("folders")) body.folders = fd.get("folders").split("\n").map((x) => x.trim()).filter(Boolean);
         if (fd.has("fallback")) body.fallback = fd.getAll("fallback").filter(Boolean);
+        if (f.elements.denied) body.denied = [...f.querySelectorAll('input[name="denied"]:checked')].map((x) => x.value);
         if (f.elements.homelab) body.homelab = f.elements.homelab.checked;
+        if (f.elements.operator) body.operator = f.elements.operator.checked;
         if (!a.is_pm) body.enabled = !!f.elements.enabled.checked;
+        if (body.operator && body.enabled && !(a.operator && a.enabled) && !confirm(`Turn ${a.nick} on as operator? ${OPERATOR_RISK}`)) return;
         try { await api(`/api/pm/agents/${encodeURIComponent(id)}`, { method: "PATCH", body }); toast("Saved"); load(); }
         catch (ex) { toast(ex.message, 6000); }
       });
@@ -190,7 +232,8 @@
       });
     }
     load();
-    return { dispose() { disposed = true; } };
+    const timer = setInterval(() => !document.hidden && !document.querySelector("#dialog[open]") && loadJobs(), 10000);
+    return { dispose() { disposed = true; clearInterval(timer); } };
   }
 
   /* ---------------- #/tasks, #/tasks/<id> to point at one ---------------- */
@@ -198,7 +241,66 @@
     setMain(`${topbar("Tasks")}<div class="scroll"><div class="page tm-page" id="tm"><p class="muted">Loading…</p></div></div>`);
     let disposed = false;
     const openResult = new Set(), openDiff = new Set(), openGoal = new Set(), diffs = new Map();
-    let found = false;
+    const openCalls = new Set(), calls = new Map();
+    let found = false, hireData = { hires: [], options: {} }, deployReq = null;
+    const enableNow = new Set();   // hire requests ticked "enable now", kept across redraws
+    const hireRow = (h) => {
+      const c = h.config, mine = h.status === "owner";
+      const config = [hireData.options[c.option] || c.model, `${c.max_tasks} task at a time`, `${c.task_tokens.toLocaleString()} tokens and ${c.task_minutes} min a task`,
+        `folders: ${c.folders.join(", ") || "its own"}`, c.homelab ? "homelab access" : "no homelab", "sandboxed"].join(" · ");
+      return `<li class="tm-task" data-hire="${h.id}">
+        <div class="tm-task-main"><b>${esc(h.role)}</b><span class="muted">Asked by ${esc(h.requester_nick)} on <a href="#/tasks/${h.task}">#${h.task}</a> · ${esc(when(h.created))} · ${mine ? "Needs your OK" : "Waiting for the project manager"}</span></div>
+        <p class="tm-note"><b>Reason:</b> ${esc(h.why)}</p>
+        <p class="tm-note"><b>Workload:</b> ${esc(h.workload)}</p>
+        <p class="tm-note"><b>Estimated monthly cost:</b> ${esc(h.cost)}</p>
+        <p class="tm-note"><b>Proposed config:</b> ${esc(config)}</p>
+        ${c.soul ? `<p class="tm-note"><b>Soul draft:</b> ${esc(c.soul)}</p>` : ""}
+        ${h.thread ? `<p class="tm-note"><a href="#/conversations/${h.thread}">Discussion (thread #${h.thread})</a></p>` : ""}
+        ${h.notes ? `<p class="tm-note"><b>${esc(pmNick())}:</b> ${esc(h.notes)}</p>` : ""}
+        <div class="tm-task-actions">
+          ${mine ? `<button class="btn small" data-act="hire-approve">Approve</button><button class="btn small ghost" data-act="hire-edit">Edit then approve</button>` : ""}
+          <button class="btn small ghost" data-act="hire-decline">Decline</button>
+          ${mine ? `<label class="check"><input type="checkbox" data-enable${enableNow.has(h.id) ? " checked" : ""}> Enable now</label>` : ""}
+        </div></li>`;
+    };
+    const deployCard = (r) => {
+      const more = (shown, total) => (total > shown ? `<li class="muted">and ${total - shown} more</li>` : "");
+      const commits = r.live_commit ? `${r.commits_total} commit${r.commits_total === 1 ? "" : "s"}` : "Latest commits (the installed code matches no recent commit, so what is new can't be told)";
+      return `<section class="ag-card" id="tm-deploy"><h2>Deploy request</h2><ul class="tm-tasks"><li class="tm-task">
+        <div class="tm-task-main"><b>Sidus ${esc(r.live_version)} → ${esc(r.version)}</b><span class="muted">Asked by ${esc(r.requester || pmNick())} · ${esc(when(r.created))} · <code>${esc(r.commit.slice(0, 7))}</code> on ${esc(r.branch)}</span></div>
+        <p class="tm-note">${esc(r.note)}</p>
+        <details class="tm-brief"><summary>${commits}</summary><ul>${r.commits.map((c) => `<li><code>${esc(c.id)}</code> ${esc(c.subject)}</li>`).join("")}${more(r.commits.length, r.commits_total)}</ul></details>
+        <details class="tm-brief"><summary>${r.files_total} changed file${r.files_total === 1 ? "" : "s"}</summary><ul>${r.files.map((f) => `<li>${esc(f.status)} <code>${esc(f.path)}</code></li>`).join("")}${more(r.files.length, r.files_total)}</ul></details>
+        <div class="tm-task-actions"><button class="btn small" data-act="deploy-approve">Deploy</button><button class="btn small ghost" data-act="deploy-dismiss">Dismiss</button></div></li></ul></section>`;
+    };
+    function editHire(h) {
+      const c = h.config, dlg = document.querySelector("#dialog");
+      const num = (k, label) => `<label>${label}<input name="${k}" type="number" required value="${c[k]}"></label>`;
+      dlg.innerHTML = `<form class="tm-form" method="dialog"><h2>Hire: ${esc(h.role)}</h2>
+        <label>Name<input name="nick" maxlength="60" required value="${esc(c.nick)}"></label>
+        <label>Role<input name="role" maxlength="60" required value="${esc(c.role)}"></label>
+        <label>Model<select name="option">${opts(hireData.options, c.option)}</select></label>
+        <label>Soul draft<textarea name="soul" rows="3" maxlength="2000">${esc(c.soul)}</textarea></label>
+        <label>Allowed folders, one per line (empty: its own)<textarea name="folders" rows="2" spellcheck="false">${esc(c.folders.join("\n"))}</textarea></label>
+        ${num("task_tokens", "Token cap per task")}${num("task_minutes", "Minute cap per task")}${num("month_tokens", "Token budget, 30 days")}
+        <label class="check"><input type="checkbox" name="homelab"${c.homelab ? " checked" : ""}> Homelab access (look up and propose)</label>
+        <label class="check"><input type="checkbox" name="enable_now"${enableNow.has(h.id) ? " checked" : ""}> Enable now</label>
+        <p class="error" role="alert"></p>
+        <div class="dialog-actions"><button type="button" class="btn" data-close>Cancel</button><button type="submit" class="btn primary">Approve</button></div></form>`;
+      const form = dlg.querySelector("form");
+      dlg.querySelector("[data-close]").onclick = () => dlg.close();
+      form.onsubmit = async (e) => {
+        e.preventDefault();
+        const f = form.elements, edits = { nick: f.nick.value, role: f.role.value, option: f.option.value, soul: f.soul.value,
+          folders: f.folders.value.split("\n").map((x) => x.trim()).filter(Boolean), homelab: f.homelab.checked };
+        for (const k of ["task_tokens", "task_minutes", "month_tokens"]) edits[k] = Number(f[k].value);
+        try {
+          await api(`/api/pm/hires/${h.id}/approve`, { method: "POST", body: { enable_now: f.enable_now.checked, edits } });
+          dlg.close(); toast("Hired"); load(); pollState();
+        } catch (ex) { form.querySelector(".error").textContent = ex.message; }
+      };
+      dlg.showModal();
+    }
     const hasBranch = (t) => t.branch && t.collected && !["merged", "discarded"].includes(t.merge);
     const pmNick = () => state.pm?.agent?.nick || "The project manager";
     const facts = (t) => {
@@ -207,23 +309,63 @@
       if (t.tokens) out.push(`${t.tokens.toLocaleString()} tokens`);
       if (t.cost_usd) out.push(`$${t.cost_usd.toFixed(t.cost_usd < 0.1 ? 4 : 2)}`);
       if (t.merge === "merged" || t.merge === "discarded") out.push(t.merge);
+      if (t.mode === "script") out.push("script, no model");
+      if (t.operator) out.push("operator, as root");
       if (t.manager !== "pm") out.push(`from ${t.manager}`);
       return out.map((x) => ` · ${esc(x)}`).join("");
     };
     const OPEN = ["waiting", "needs_ok", "queued", "running", "needs_you"];
-    const reviewText = (t, all, by) => {
-      const made = all.filter((r) => r.review_of === t.id).reverse();
+    const reviewText = (t, by) => {
+      const made = t.reviews || [];
       if (!made.length) return t.reviewed ? "Review: nobody could take it." : "Review: starts when the task is done.";
       return "Review: " + made.map((r) => `${esc(by[r.agent]?.nick || r.agent)} (#${r.id}) ${r.verdict === "approve" ? "approves" : r.verdict === "changes" ? "<b>wants changes</b>" : OPEN.includes(r.status) ? (r.status === "needs_ok" ? "needs your OK" : "is working on it") : "gave no verdict"}`).join(", ");
+    };
+    // What damage a Sidus change could do, as the reviewers and the project manager answered.
+    const damageHtml = (t, by) => {
+      const made = t.damage_reviews || [];
+      const answered = made.some((r) => r.damage?.answer);
+      if (t.review_of || !(t.damage?.answer || answered)) return "";
+      const one = (who, x) => `<li class="${x?.answer === "no" && !x.void ? "ok" : x?.answer && !x.void ? "bad" : ""}">${who}: ${x?.answer ? `<b>${esc(x.answer)}</b>${x.reason ? ` ${esc(x.reason)}` : ""} <span class="muted">at <code>${esc(x.commit.slice(0, 8))}</code>${x.void ? ", void: the branch has changed since" : ""}</span>` : "no answer"}</li>`;
+      return `<p class="tm-note muted">Could it change access, reach or secrets, or delete stored data?</p><ul class="tm-tests">${made.length ? made.map((r) => one(`Reviewer ${esc(by[r.agent]?.nick || r.agent)}`, r.damage)).join("") : one("Reviewer")}${one("Project manager", t.damage)}</ul>`;
+    };
+    // Sidus's own run of the owner's test command on the merge result, next to what the worker reported.
+    // The API computes whether the current merge would be refused; void alone doesn't decide it.
+    const mergeButton = (t) => {
+      const refused = !!t.merge_refusal;
+      const label = refused ? "Merge unavailable" : `Merge into ${esc(t.base_branch || "?")}`;
+      const button = `<button class="btn small${refused ? " ghost" : ""}" data-act="merge"${refused ? " disabled" : ""}>${label}</button>`;
+      if (!refused) return button;
+      const again = t.kind === "code" && t.sidus_check?.state !== "pending" ? `<button class="btn small ghost" data-act="test-again">Test again</button>` : "";
+      return `${button}<span class="muted">${esc(t.merge_refusal)}</span>${again}`;
+    };
+    const checkHtml = (t) => {
+      if (t.kind !== "code") return "";
+      const c = t.sidus_check || {};
+      if (c.state === "pending") return `<p class="tm-note">Sidus's test of the merge result: waiting or running…</p>`;
+      const label = { passed: "Passed", failed: "Failed", timeout: "Timed out" }[c.state] || "Not checked";
+      const cls = c.void ? "" : c.state === "passed" ? "ok" : label === "Not checked" ? "" : "bad";
+      return `<ul class="tm-tests"><li class="${cls}">Sidus's test of the merge result: <b>${label}</b>${c.base ? ` <span class="muted"><code>${esc(c.commit.slice(0, 8))}</code> into <code>${esc(c.base.slice(0, 8))}</code>${c.void ? ", void: a branch has moved since" : ""}</span>` : ""}${c.command ? ` <code>${esc(c.command)}</code>` : ""}${c.details ? (c.state === "not_checked" ? ` ${esc(c.details)}` : `<details><summary>Output</summary><pre>${esc(c.details)}</pre></details>`) : ""}</li></ul>`;
     };
     const diffHtml = (text) => text.split("\n").map((l) => {
       const c = /^(\+\+\+|---|diff |index )/.test(l) ? "h" : l[0] === "+" ? "a" : l[0] === "-" ? "r" : l.startsWith("@@") ? "h" : "";
       return c ? `<span class="${c}">${esc(l)}</span>` : esc(l);
     }).join("\n");
+    const callsHtml = (r) => {
+      const none = r.recorded ? "No tool calls recorded." : "Tool calls are only recorded for Claude Code workers.";
+      if (!r.calls.length) return `<p class="tm-note muted">${none}</p>`;
+      const rows = r.calls.map((c) => `<tr class="${c.ok === 0 ? "bad" : ""}"><td>${esc(new Date(c.ts * 1000).toLocaleTimeString())}</td><td>${esc(c.tool)}</td><td><code>${esc(c.summary)}</code></td><td>${c.ok === null ? "no result" : c.ok ? "ok" : "error"}</td></tr>`).join("");
+      return `${r.total > r.calls.length ? `<p class="tm-note">First ${r.calls.length} of ${r.total}.</p>` : ""}<table>${rows}</table>`;
+    };
+    const loadCalls = async (id) => {
+      try { calls.set(id, await api(`/api/pm/tasks/${id}/calls`)); }
+      catch (ex) { toast(ex.message, 6000); return; }
+      const box = document.querySelector(`[data-task="${id}"] .tm-calls`);
+      if (box) box.innerHTML = callsHtml(calls.get(id));
+    };
     async function load() {
       if (document.querySelector("#tm select:focus, #tm input:focus")) return;   // don't redraw under someone's hands
-      let tasks, agents;
-      try { [tasks, agents] = await Promise.all([api("/api/pm/tasks?limit=100"), api("/api/pm/agents")]); }
+      let tasks, agents, backlog;
+      try { [tasks, agents, { backlog }, hireData, { request: deployReq }] = await Promise.all([api("/api/pm/tasks?limit=100"), api("/api/pm/agents"), api("/api/pm/backlog"), api("/api/pm/hires"), api("/api/pm/deploy-request")]); }
       catch (e) { if (!disposed) document.getElementById("tm").innerHTML = `<p>${esc(e.message)}</p>`; return; }
       if (wanted && !tasks.tasks.some((t) => t.id === wanted)) {
         try { tasks.tasks.push(await api(`/api/pm/tasks/${wanted}`)); } catch { /* no such task */ }
@@ -235,24 +377,31 @@
         const a = by[t.agent] || { nick: t.agent, role: "", color: "#6b6a65" };
         return `<li class="tm-task" data-task="${t.id}">
           <div class="tm-task-head">${avatar(a, 28)}<div class="tm-task-main"><b>#${t.id} ${esc(t.title)}</b>
-            <span class="muted">${esc(a.nick)}${a.role ? `, ${esc(a.role)}` : ""} · ${esc(when(t.started || t.created))}${t.after.length ? ` · after #${t.after.join(", #")}` : ""}${facts(t)}</span></div>${chip(t.status)}</div>
+            <span class="muted">${esc(a.nick)}${a.role ? `, ${esc(a.role)}` : ""} · ${esc(when(t.started || t.created))}${t.after.length ? ` · after #${t.after.join(", #")}` : ""}${t.retry_of ? ` · retry of <a href="#/tasks/${t.retry_of}">#${t.retry_of}</a>` : ""}${facts(t)}</span></div>${chip(t.status)}</div>
           ${t.result ? `<p class="tm-result${openResult.has(t.id) ? " open" : ""}" data-toggle>${esc(t.result)}</p>` : ""}
+          ${t.unreported ? `<p class="tm-note"><b>Ended without report: not verified</b></p>` : ""}
           ${t.attempts.map((x) => `<p class="tm-note">Moved on from ${esc(by[x.agent]?.nick || x.agent)}: ${esc(x.why)}</p>`).join("")}
           ${t.held ? `<p class="tm-note">Waiting: ${esc(t.held)}</p>` : ""}
           ${t.verdict ? `<p class="tm-note"><b>${t.verdict === "approve" ? "Approved" : "Wants changes"}</b></p>` : ""}
-          ${t.review && !t.review_of ? `<p class="tm-note">${reviewText(t, tasks.tasks, by)}</p>` : ""}
-          ${t.tests.length ? `<ul class="tm-tests">${t.tests.map((x) => `<li class="${x.passed ? "ok" : "bad"}"><b>${x.passed ? "Passed" : "Failed"}</b> <code>${esc(x.command)}</code>${x.details ? ` ${esc(x.details)}` : ""}</li>`).join("")}</ul>` : ""}
+          ${t.review && !t.review_of ? `<p class="tm-note">${reviewText(t, by)}</p>` : ""}
+          ${t.tests.length ? `<p class="tm-note muted">Reported by the worker:</p><ul class="tm-tests">${t.tests.map((x) => `<li class="${x.passed ? "ok" : "bad"}"><b>${x.passed ? "Passed" : "Failed"}</b> <code>${esc(x.command)}</code>${x.details ? ` ${esc(x.details)}` : ""}</li>`).join("")}</ul>` : ""}
+          ${damageHtml(t, by)}
+          ${checkHtml(t)}
           ${t.merge_note ? `<p class="tm-note ${t.merge === "merged" ? "muted" : ""}">${t.merge === "proposed" ? `${esc(t.manager === "pm" ? pmNick() : t.manager[0].toUpperCase() + t.manager.slice(1))} suggests merging: ` : ""}${esc(t.merge_note)}</p>` : ""}
           ${hasBranch(t) ? `<details class="tm-brief" data-diff${openDiff.has(t.id) ? " open" : ""}><summary>${t.files.length} file${t.files.length === 1 ? "" : "s"} on <code>${esc(t.branch)}</code></summary><pre class="tm-diff">${diffs.has(t.id) ? diffHtml(diffs.get(t.id)) : "Loading…"}</pre></details>` : ""}
+          ${t.threads?.length ? `<p class="tm-note">Conversations: ${t.threads.map((i) => `<a href="#/conversations/${i}">#${i}</a>`).join(", ")}</p>` : ""}
+          ${t.scheduled ? `<p class="tm-note"><a href="#/job/${esc(t.scheduled)}">Scheduled task ${esc(t.scheduled)}</a>${t.mode === "script" ? " (latest run)" : ""}</p>` : ""}
           <div class="tm-task-actions">
-            ${hasBranch(t) ? `<button class="btn small" data-act="merge"${t.review && !t.reviewed ? " disabled" : ""}>Merge into ${esc(t.base_branch || "?")}</button><button class="btn small ghost" data-act="discard">Discard changes</button>` : ""}
+            ${hasBranch(t) ? `${mergeButton(t)}<button class="btn small ghost" data-act="discard">Discard changes</button>` : ""}
             ${t.kind === "code" && !t.review && hasBranch(t) ? `<button class="btn small ghost" data-act="review">Have it reviewed</button>` : ""}
             ${t.kind === "code" && OPEN.includes(t.status) ? `<label class="check"><input type="checkbox" data-review${t.review ? " checked" : ""}> Review when done</label>` : ""}
             ${t.session ? `<a class="btn small ghost" href="#/t/${esc(t.session)}">Open tab</a>` : ""}
             ${t.status === "needs_ok" ? `<button class="btn small" data-act="approve">Approve</button>
-              <select data-pick aria-label="Give it to someone else"><option value="">or give it to…</option>${others.filter((o) => o.id !== t.agent).map((o) => `<option value="${esc(o.id)}">${esc(o.nick)} (${esc(o.role)})</option>`).join("")}</select>` : ""}
-            ${OPEN.includes(t.status) ? `<button class="btn small ghost" data-act="cancel">Cancel</button>` : ""}
+              <select data-pick aria-label="Give it to someone else"><option value="">or give it to…</option>${others.filter((o) => o.id !== t.agent && !o.release && !!o.operator === !!t.operator).map((o) => `<option value="${esc(o.id)}">${esc(o.nick)} (${esc(o.role)})</option>`).join("")}</select>` : ""}
+            ${t.mode !== "script" && (["failed", "needs_you", "cancelled"].includes(t.status) || (t.unreported && !["merged", "discarded"].includes(t.merge))) && !tasks.tasks.some((x) => x.retry_of === t.id && OPEN.includes(x.status)) ? `<button class="btn small ghost" data-act="retry">${t.status === "failed" ? "Retry" : "Resume"}</button>` : ""}
+            ${t.mode !== "script" && OPEN.includes(t.status) ? `<button class="btn small ghost" data-act="cancel">Cancel</button>` : ""}
           </div>
+          ${t.started && t.mode !== "script" ? `<details class="tm-brief" data-calls${openCalls.has(t.id) ? " open" : ""}><summary>Tool calls</summary><div class="tm-calls">${calls.has(t.id) ? callsHtml(calls.get(t.id)) : "Loading…"}</div></details>` : ""}
           <details class="tm-brief" data-goal${openGoal.has(t.id) ? " open" : ""}><summary>Goal</summary>${t.why ? `<p class="tm-note">Why ${esc(a.nick)}: ${esc(t.why)}</p>` : ""}${t.risk ? `<p class="tm-note">Why it's hard: ${esc(t.risk)}</p>` : ""}<pre>${esc(t.brief)}</pre>${t.criteria.length ? `<b>Done when</b><ul>${t.criteria.map((c) => `<li>${esc(c)}</li>`).join("")}</ul>` : ""}<span class="muted">${esc(t.cwd)}</span></details>
         </li>`;
       };
@@ -264,14 +413,53 @@
         const list = tasks.tasks.filter(fn);
         return list.length ? `<section class="ag-card"><h2>${esc(label)} <span class="muted">${list.length}</span></h2><ul class="tm-tasks">${list.map(row).join("")}</ul></section>` : "";
       }).join("");
+      const pending = hireData.hires.filter((h) => h.status === "owner" || h.status === "review");
+      const hireCard = pending.length ? `<section class="ag-card" id="tm-hires"><h2>Hire requests <span class="muted">${pending.length}</span></h2><ul class="tm-tasks">${pending.map(hireRow).join("")}</ul></section>` : "";
+      const draft = document.querySelector("#tm-backlog input")?.value || "";
       document.getElementById("tm").innerHTML = `<div class="page-head"><h1>Tasks</h1><p class="muted ag-sub">Work the project manager handed out. <a href="#/pm">Open the chat</a></p></div>
         <section class="ag-card tm-limits">${tasks.paused
           ? `<b>Paused. New tasks wait.</b><button class="btn small" data-act="resume">Resume</button>`
           : `<button class="btn small danger" data-act="stop-all">Stop everything</button>`}
+          ${tasks.tasks.filter((t) => t.merge === "proposed" && hasBranch(t)).length > 1 ? `<button class="btn small" data-act="merge-all">Merge all proposed</button>` : ""}
           <label>Tasks at the same time <input type="number" id="tm-max" min="1" max="20" value="${tasks.max_running}"></label></section>
-        ${html || `<section class="ag-card"><p>No tasks yet. Ask the project manager for something and it hands the work out from here.</p></section>`}`;
+        ${deployReq ? deployCard(deployReq) : ""}
+        ${hireCard}
+        ${html || `<section class="ag-card"><p>No tasks yet. Ask the project manager for something and it hands the work out from here.</p></section>`}`
+        + `<section class="ag-card"><h2>Backlog <span class="muted">${backlog.length}</span></h2>
+          <ul class="tm-backlog">${backlog.map((x) => `<li><span>${esc(x.text)}</span><button class="btn small ghost" data-act="unlist" data-item="${x.id}">Remove</button></li>`).join("")}</ul>
+          <form class="tm-form" id="tm-backlog"><input name="text" maxlength="2000" required placeholder="Something for later" aria-label="New backlog item" value="${esc(draft)}"><div class="tm-actions"><button class="btn small" type="submit">Add</button></div></form></section>`;
+      openCalls.forEach(loadCalls);
       const hit = wanted && document.querySelector(`[data-task="${wanted}"]`);
       if (hit) { hit.classList.add("hit"); if (!found) { found = true; hit.scrollIntoView({ block: "center" }); } }
+    }
+    async function mergeAll() {
+      const { tasks: plan } = await api("/api/pm/merge-all");
+      if (!plan.length) { toast("Nothing to merge"); return load(); }
+      const dlg = document.querySelector("#dialog");
+      const item = (t) => `<li><b>#${t.id} ${esc(t.title)}</b> <span class="muted">into ${esc(t.base_branch || "?")}</span>
+        ${t.brings.length ? `<p class="tm-note">Also brings in the unmerged work of #${t.brings.join(", #")}, which isn't proposed.</p>` : ""}
+        <p class="tm-note">${t.files.length} file${t.files.length === 1 ? "" : "s"}: ${t.files.map((f) => `<code>${esc(f.path)}</code>`).join(", ")}</p>
+        ${t.tests.length ? `<ul class="tm-tests">${t.tests.map((x) => `<li class="${x.passed ? "ok" : "bad"}"><b>${x.passed ? "Passed" : "Failed"}</b> <code>${esc(x.command)}</code></li>`).join("")}</ul>` : `<p class="tm-note">No tests reported.</p>`}${checkHtml({ ...t, kind: "code" })}</li>`;
+      dlg.innerHTML = `<form method="dialog"><h2>Merge ${plan.length} proposed</h2><p class="muted">In this order. It stops at the first conflict or error, and where Sidus runs tests also at the next merge into the same branch: its merge result has to be tested again first.</p>
+        <ol class="tm-merge-list">${plan.map(item).join("")}</ol>
+        <div class="dialog-actions"><button type="button" class="btn" data-close>Cancel</button><button type="button" class="btn primary" data-go>Merge all</button></div></form>`;
+      const close = dlg.querySelector("[data-close]"), go = dlg.querySelector("[data-go]");
+      close.onclick = () => dlg.close();
+      go.onclick = async () => {
+        go.disabled = close.disabled = true;
+        try {
+          const { results } = await api("/api/pm/merge-all", { method: "POST", body: { ids: plan.map((t) => t.id) } });
+          const label = { merged: "Merged", failed: "Failed", not_merged: "Not merged" };
+          dlg.querySelector("h2").textContent = `Merged ${results.filter((r) => r.status === "merged").length} of ${results.length}`;
+          dlg.querySelector("p").remove();
+          dlg.querySelector("ol").innerHTML = results.map((r) => `<li><b>${label[r.status]}</b>: #${r.id} ${esc(r.title)}<p class="tm-note">${esc(r.detail || "")}</p></li>`).join("");
+          go.remove();
+          close.textContent = "Close";
+        } catch (ex) { toast(ex.message, 8000); dlg.close(); }
+        close.disabled = false;
+        load(); pollState();
+      };
+      dlg.showModal();
     }
     const root = () => document.getElementById("tm");
     const onClick = async (e) => {
@@ -280,13 +468,41 @@
       const b = e.target.closest("button[data-act]");
       if (!b) return;
       const id = b.closest("[data-task]")?.dataset.task, act = b.dataset.act;
-      if (act === "stop-all" && !confirm("Cancel every open task and close the workers' tabs? Their changes so far stay on their branches.")) return;
+      if (act === "stop-all" && !confirm("Cancel every open task and close the workers' tabs? Their changes so far stay on their branches. What an operator already changed on this machine stays changed.")) return;
       if (act === "discard" && !confirm(`Delete the changes of task #${id}? This can't be undone.`)) return;
+      if (act.startsWith("deploy-")) {
+        b.disabled = true;
+        const path = act.slice(7);
+        try {
+          await api(`/api/pm/deploy-request/${deployReq.id}/${path}`, { method: "POST" });
+          toast(path === "approve" ? "Deploying. Sidus restarts in a moment." : "Dismissed", 6000);
+          await load(); pollState();
+        } catch (ex) { toast(ex.message, 8000); load(); }
+        return;
+      }
+      if (act.startsWith("hire-")) {
+        const h = hireData.hires.find((x) => x.id === Number(b.closest("[data-hire]").dataset.hire));
+        if (act === "hire-edit") return editHire(h);
+        let path = "approve", body = { enable_now: enableNow.has(h.id) };
+        if (act === "hire-decline") {
+          const reason = prompt(`Decline the hire request for ${h.role}? Reason (optional):`);
+          if (reason === null) return;
+          path = "decline"; body = { reason };
+        }
+        b.disabled = true;
+        try { await api(`/api/pm/hires/${h.id}/${path}`, { method: "POST", body }); toast(path === "approve" ? "Hired" : "Declined"); await load(); pollState(); }
+        catch (ex) { toast(ex.message, 8000); b.disabled = false; }
+        return;
+      }
+      if (act === "merge-all") { try { await mergeAll(); } catch (ex) { toast(ex.message, 8000); } return; }
       b.disabled = true;
       try {
         if (b.dataset.act === "approve") await api(`/api/pm/tasks/${id}/approve`, { method: "POST", body: {} });
         if (b.dataset.act === "cancel") await api(`/api/pm/tasks/${id}/cancel`, { method: "POST" });
         if (act === "merge" || act === "discard") { await api(`/api/pm/tasks/${id}/${act}`, { method: "POST" }); toast(act === "merge" ? "Merged" : "Discarded"); }
+        if (act === "test-again") await api(`/api/pm/tasks/${id}/test-again`, { method: "POST" });
+        if (act === "retry") { const r = await api(`/api/pm/tasks/${id}/retry`, { method: "POST" }); toast(`Started again as #${r.id}`); }
+        if (act === "unlist") await api(`/api/pm/backlog/${b.dataset.item}`, { method: "DELETE" });
         if (act === "review") await api(`/api/pm/tasks/${id}/review`, { method: "POST", body: { on: true } });
         if (act === "stop-all") { const r = await api("/api/pm/stop-all", { method: "POST" }); toast(`Stopped ${r.stopped} task${r.stopped === 1 ? "" : "s"}`); }
         if (act === "resume") await api("/api/pm/limits", { method: "PUT", body: { paused: false } });
@@ -296,6 +512,11 @@
     const onToggle = async (e) => {
       const el = e.target, id = Number(el.closest?.("[data-task]")?.dataset.task);
       if (!id) return;
+      if (el.matches("[data-calls]")) {
+        if (!el.open) openCalls.delete(id);
+        else if (!openCalls.has(id)) { openCalls.add(id); loadCalls(id); }   // a redraw reopens it: load() refreshes those
+        return;
+      }
       const set = el.matches("[data-diff]") ? openDiff : el.matches("[data-goal]") ? openGoal : null;
       if (!set) return;
       el.open ? set.add(id) : set.delete(id);
@@ -312,6 +533,12 @@
         try { await api("/api/pm/limits", { method: "PUT", body: { max_running: v } }); toast("Saved"); } catch (ex) { toast(ex.message, 6000); }
         return;
       }
+      if (e.target.matches("[data-enable]")) {
+        const id = Number(e.target.closest("[data-hire]").dataset.hire);
+        e.target.checked ? enableNow.add(id) : enableNow.delete(id);
+        e.target.blur();
+        return;
+      }
       if (e.target.matches("[data-review]")) {
         const box = e.target, on = box.checked;
         box.blur();
@@ -325,6 +552,13 @@
       try { await api(`/api/pm/tasks/${id}/approve`, { method: "POST", body: { agent: sel.value } }); await load(); pollState(); }
       catch (ex) { toast(ex.message, 6000); }
     };
+    root().addEventListener("submit", async (e) => {
+      if (e.target.id !== "tm-backlog") return;
+      e.preventDefault();
+      const input = e.target.elements.text;
+      try { await api("/api/pm/backlog", { method: "POST", body: { text: input.value } }); input.value = ""; input.blur(); await load(); }
+      catch (ex) { toast(ex.message, 6000); }
+    });
     root().addEventListener("click", onClick);
     root().addEventListener("change", onChange);
     root().addEventListener("toggle", onToggle, true);
@@ -333,7 +567,120 @@
     return { dispose() { disposed = true; clearInterval(timer); } };
   }
 
+  /* ---------------- #/team/tools ---------------- */
+  function toolsView() {
+    setMain(`${topbar("Team")}<div class="scroll"><div class="page tm-page ag-host" id="tm"><p class="muted">Loading…</p></div></div>`);
+    let disposed = false;
+    const used = (ts) => (ts ? when(ts) : "not recorded");
+    const row = (label, value, why, denied) => `<div class="tm-access"><b>${label}</b><div><span class="tm-chip${denied ? " tm-failed" : ""}">${esc(value)}</span><p class="muted tm-note">${esc(why)}</p></div></div>`;
+    const mcpTool = (t) => `<li${t.when.length ? "" : ' class="no"'}><code>${esc(t.name)}</code>
+      <span class="muted">${esc(t.when.length ? t.when.join(", ") : "")}${t.denied ? `${t.when.length ? " · " : ""}<span class="tm-denied">denied by owner</span>` : ""}</span>
+      <span class="muted">Last used: ${esc(used(t.last))}</span></li>`;
+    async function load() {
+      let data;
+      try { data = await api("/api/pm/tools"); }
+      catch (e) { if (!disposed) document.getElementById("tm").innerHTML = `<p>${esc(e.message)}</p>`; return; }
+      if (disposed) return;
+      document.getElementById("tm").innerHTML = `<div class="ag-back"><a href="#/team">← Team</a></div>
+        <div class="page-head"><h1>Tools</h1><p class="muted ag-sub">What each agent can use, and why. Read-only. Last use comes from the tool-call log: <b>Claude workers only</b>.</p></div>
+        ${data.agents.map((a) => `<section class="ag-card tm-tool-agent"><h2><a class="tm-head" href="#/team/${esc(a.id)}">${avatar(a, 28)}<span class="tm-name"><b>${esc(a.nick)}</b><span>${esc(a.role)}${a.enabled ? "" : " · turned off"}</span></span></a></h2>
+          ${row("CLI", a.cli.name, a.cli.why)}
+          ${row("SSH", a.ssh.access, a.ssh.why, a.ssh.denied)}
+          ${row("Operator", a.operator.access ? "yes" : "no", a.operator.why)}
+          <div class="tm-access"><b>MCP</b><ul class="tm-mcp">${a.mcp.map(mcpTool).join("")}</ul></div></section>`).join("")}
+        <section class="ag-card"><h2>Last use by tool</h2><p class="muted tm-note">Claude workers only. The project manager's chat and other platforms aren't logged.</p>
+          <ul class="tm-mcp">${data.tools.map((t) => `<li><code>${esc(t.name)}</code><span class="muted">${t.mcp ? "Sidus MCP" : "Other"}</span><span class="muted">${t.last ? `${esc(when(t.last.ts))} · ${esc(t.last.agent)}` : "not recorded"}</span></li>`).join("")}</ul></section>`;
+    }
+    load();
+    return { dispose() { disposed = true; } };
+  }
+
+  /* ---------------- #/team/changes ---------------- */
+  function changesView() {
+    setMain(`${topbar("Team")}<div class="scroll"><div class="page tm-page ag-host" id="tm"><p class="muted">Loading…</p></div></div>`);
+    let disposed = false;
+    const root = document.getElementById("tm");
+    const ACTION = { add: "Added", retire: "Turned off", restore: "Turned on", change_role: "Changed the role of", move: "Moved a task to" };
+    const FIELD = { enabled: "Turned on", role: "Role", role_note: "Role note", agent: "Worker", approved: "Your approval" };
+    async function load() {
+      let data;
+      try { data = await api("/api/pm/team-changes"); }
+      catch (e) { if (!disposed) root.innerHTML = `<p>${esc(e.message)}</p>`; return; }
+      if (disposed) return;
+      const nick = (id) => data.agents[id] || id;
+      const value = (k, v) => (k === "enabled" ? (v ? "yes" : "no") : k === "agent" ? nick(v) : k === "approved" ? (v ? when(v) : "none") : v || "none");
+      const what = (c) => (c.undoes ? `Undid change #${c.undoes}: ${nick(c.agent)}` : `${ACTION[c.action] || c.action} ${nick(c.agent)}`);
+      const row = (c) => `<li class="tm-task">
+        <div class="tm-task-main"><b>${esc(what(c))}</b><span class="muted">#${c.id} · ${c.by === "pm" ? esc(state.pm?.agent?.nick || "The project manager") : "You"} · ${esc(when(c.at))}${c.task ? ` · <a href="#/tasks/${c.task}">Task #${c.task}</a>` : ""}</span></div>
+        <p class="tm-note"><b>Reason:</b> ${esc(c.why)}</p>
+        ${Object.keys(c.after).map((k) => `<p class="tm-note"><b>${esc(FIELD[k] || k)}:</b> ${esc(value(k, c.before[k]))} → ${esc(value(k, c.after[k]))}</p>`).join("")}
+        ${c.undone_by ? `<p class="tm-note muted">Undone by change #${c.undone_by}.</p>` : data.on ? `<div class="tm-task-actions"><button class="btn small ghost" data-undo="${c.id}">Undo</button></div>` : ""}</li>`;
+      root.innerHTML = `<div class="ag-back"><a href="#/team">← Team</a></div>
+        <div class="page-head"><h1>Changes</h1><p class="muted ag-sub">The last 100 changes the project manager made to its team, and what was undone. Undoing an added worker turns it off.${data.on ? "" : " To undo one, turn on “Project manager changes its team” in Settings > Automation."}</p></div>
+        <section class="ag-card">${data.changes.length ? `<ul class="tm-tasks">${data.changes.map(row).join("")}</ul>` : `<p class="muted">No changes yet.</p>`}</section>`;
+    }
+    root.addEventListener("click", async (e) => {
+      const b = e.target.closest("[data-undo]");
+      if (!b) return;
+      b.disabled = true;
+      try { await api(`/api/pm/team-changes/${b.dataset.undo}/undo`, { method: "POST" }); toast("Undone"); }
+      catch (ex) { toast(ex.message, 8000); }
+      load();
+    });
+    load();
+    return { dispose() { disposed = true; } };
+  }
+
+  /* ---------------- #/team/templates ---------------- */
+  function templatesView() {
+    setMain(`${topbar("Team")}<div class="scroll"><div class="page tm-page ag-host" id="tm"><p class="muted">Loading…</p></div></div>`);
+    let disposed = false;
+    const root = document.getElementById("tm");
+    const back = `<div class="ag-back"><a href="#/team">← Team</a></div>`;
+    const noted = (x) => `<b>${esc(x.title)}</b>${x.note ? `<br><span class="muted">${esc(x.note)}</span>` : ""}`;
+    async function load() {
+      let data;
+      try { data = await api("/api/pm/templates"); }
+      catch (e) { if (!disposed) root.innerHTML = `${back}<p>${esc(e.message)}</p>`; return; }
+      if (disposed) return;
+      const w = data.worker;
+      const active = new Map(data.applications.filter((x) => !x.undone).map((x) => [x.template, x]));
+      const card = (t) => {
+        const app = active.get(t.id);
+        return `<section class="ag-card tm-tool-agent"><h2>${esc(t.name)}</h2><p class="tm-note">${esc(t.summary)}</p>
+          <details><summary>${app ? "What the template holds" : "What Apply adds"}</summary>
+            ${t.goals.map((g) => `<p class="tm-note">Goal: ${noted(g)}</p><ol class="tm-note">${g.milestones.map((m) => `<li>${noted(m)}</li>`).join("")}</ol>`).join("")}
+            <p class="tm-note">Workers, turned off (${esc(w.model)}, no homelab access, ${Number(w.task_tokens).toLocaleString()} tokens and ${Number(w.task_minutes)} minutes a task, ${Number(w.month_tokens).toLocaleString()} tokens a month):</p>
+            <ul class="tm-note">${t.workers.map((x) => `<li><b>${esc(x.nick)}</b> · ${esc(x.role)}<br><span class="muted">${esc(x.strengths)}</span></li>`).join("")}</ul></details>
+          <div class="tm-actions">${app ? `<span class="muted">Applied ${esc(when(app.at))}</span><button class="btn small ghost" data-undo="${Number(app.id)}">Undo</button>`
+            : `<button class="btn small" data-apply="${esc(t.id)}">Apply</button>`}</div></section>`;
+      };
+      const items = (title, list) => (list.length ? `<p class="tm-note"><b>${title}:</b></p><ul class="tm-note">${list.map((i) => `<li>${esc(i.kind)} ${esc(i.name)}${i.why ? `: ${esc(i.why)}` : ""}</li>`).join("")}</ul>` : "");
+      const undone = data.applications.filter((x) => x.undone);
+      root.innerHTML = `${back}<div class="page-head"><h1>Templates</h1><p class="muted ag-sub">Apply adds goals with milestones, and workers that are turned off. It adds no tasks or schedules and changes no settings.${data.planning ? "" : " Applying needs Planning: turn it on in Settings > Automation."}</p></div>
+        ${data.templates.map(card).join("")}
+        ${undone.length ? `<section class="ag-card tm-tool-agent"><h2>Undone</h2>${undone.map((x) => `<div><p class="tm-note"><b>${esc(x.name)}</b> <span class="muted">${esc(when(x.undone))} · ${x.result.removed.length} removed, ${x.result.kept.length} kept</span></p>
+          ${items("Kept", x.result.kept)}${items("Already gone", x.result.gone)}</div>`).join("")}</section>` : ""}`;
+    }
+    root.addEventListener("click", async (e) => {
+      const b = e.target.closest("[data-apply], [data-undo]");
+      if (!b) return;
+      const { apply, undo } = b.dataset;
+      b.disabled = true;
+      try {
+        await api(apply ? `/api/pm/templates/${encodeURIComponent(apply)}/apply` : `/api/pm/template-applications/${undo}/undo`, { method: "POST" });
+        toast(apply ? "Applied" : "Undone");
+      } catch (ex) { toast(ex.message, 8000); }
+      load();
+    });
+    load();
+    return { dispose() { disposed = true; } };
+  }
+
   window.sidus.registerRoute(/^#\/team\/?$/, () => teamView());
+  window.sidus.registerRoute(/^#\/team\/tools$/, () => toolsView());
+  window.sidus.registerRoute(/^#\/team\/changes$/, () => changesView());
+  window.sidus.registerRoute(/^#\/team\/templates$/, () => templatesView());
   window.sidus.registerRoute(/^#\/team\/([a-z0-9-]+)$/, (m) => agentView(m[1]));
   window.sidus.registerRoute(/^#\/tasks\/?$/, () => tasksView());
   window.sidus.registerRoute(/^#\/tasks\/(\d+)$/, (m) => tasksView(Number(m[1])));

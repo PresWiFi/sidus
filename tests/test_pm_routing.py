@@ -1,12 +1,15 @@
+import shutil
 import time
 from pathlib import Path
 
 import pytest
 
 from conftest import WORKSPACE
-from sidus.pm import adapters, api as pmapi, db as pmdb, routing
+from sidus.config import settings
+from sidus.pm import adapters, api as pmapi, automation, costs, db as pmdb, routing, goals, teams
 from sidus.pm.mcp import Server
 from test_pm_mcp import HARD, TASK, call, value
+from test_operator_js import page
 from test_pm_runner import env  # noqa: F401
 from test_pm_worktrees import repo  # noqa: F401
 
@@ -233,9 +236,37 @@ def coded(d, r, fake, repo, **kw):
     return d.task(t["id"])
 
 
+@pytest.mark.parametrize("kw, roles", [({}, ["reviewer"]), ({"risk": "data loss"}, ["reviewer", "builder"]),
+                                       ({"tester": True}, ["reviewer", "builder"])])
+def test_tester_only_with_risk_or_when_asked(run, repo, kw, roles):
+    d, r, fake, notes, screens, mp = run
+    assert [x["agent"] for x in d.reviews(coded(d, r, fake, repo, **kw)["id"])] == roles
+
+
+def test_delegate_tester_implies_review(team, repo):
+    d, _ = team
+    pm = Server("manager", d)
+    t = d.task(value(call(pm, "delegate", **{**TASK, "kind": "code"}, folder=str(repo), tester=True))["task"])
+    assert t["review"] and t["tester"]
+
+
+def test_disabled_agents_are_never_candidates(team):
+    d, pm = team
+    for a in d.agents():
+        if not a["is_pm"] and a["id"] != "engineer":
+            d.update_agent(a["id"], {"enabled": False})
+    spec = {"cwd": W, "difficulty": "easy", "private": False, "homelab": False}
+    assert routing.pick(d, spec)[0]["id"] == "engineer"
+    t = d.create_task("T", "t", "engineer", W)
+    assert routing.successor(d, t, time.time()) is None
+    assert [k for k, _ in routing.reviewers(d, {**t, "risk": "x"}, time.time())] == []
+    [w] = value(call(pm, "workers"))["workers"]
+    assert w["id"] == "engineer" and w["falls_back_to"] == []
+
+
 def test_review_before_the_report(run, repo):
     d, r, fake, notes, screens, mp = run
-    t = coded(d, r, fake, repo)
+    t = coded(d, r, fake, repo, risk="x")
     rev, test = d.reviews(t["id"])
     assert (rev["agent"], test["agent"]) == ("reviewer", "builder")         # Deneb is free and this isn't marked not private
     assert t["collected"] and not t["reviewed"] and not fake.sent
@@ -263,11 +294,22 @@ def test_review_before_the_report(run, repo):
     assert r.merge(t["id"])["merge"] == "merged"
 
 
+def test_reviews_and_retries_copy_planning_fields(run, repo):
+    d, r, fake, notes, screens, mp = run
+    m = goals.create_milestone(d, goals.create_goal(d, "G")["id"], "M")["id"]
+    plan = {"milestone": m, "priority": 1, "due": "2027-01-05"}
+    t = coded(d, r, fake, repo, **plan)
+    [rev] = d.reviews(t["id"])
+    d.set_task(t["id"], status="failed")
+    for x in (rev, r.retry(t["id"])):
+        assert {k: x[k] for k in plan} == plan
+
+
 def test_author_never_reviews_itself(run, repo):
     d, r, fake, notes, screens, mp = run
     t = d.create_task("T", "t", "reviewer", str(repo), kind="code")
     assert [(k, a["id"]) for k, a in routing.reviewers(d, {**t, "attempts": [{"agent": "builder", "why": "x"}]}, time.time())] == \
-        [("review", "refactorer"), ("test", "refactorer")]
+        [("review", "refactorer")]
 
 
 def test_review_that_nobody_can_do_does_not_block(run, repo):
@@ -289,7 +331,7 @@ def test_owner_switches_review_on_afterwards(run, repo, client):
     mp.setattr(pmapi, "_db", d), mp.setattr(pmapi, "_runner", r)
     assert client.post(f"/api/pm/tasks/{t['id']}/review", json={"on": True}).json()["review"] == 1
     r.tick()
-    assert len(d.reviews(t["id"])) == 2
+    assert len(d.reviews(t["id"])) == 1
     r.stop_all()
     r.tick()
     assert d.task(t["id"])["reviewed"]                                      # cancelled reviews don't hold it up
@@ -307,3 +349,164 @@ def test_old_teams_get_fallbacks(tmp_path):
     d.x("ALTER TABLE agents DROP COLUMN fallback")
     d = pmdb.DB(tmp_path / "pm.db")
     assert d.agent("local-coder")["fallback"] == ["tester", "builder", "engineer"] and d.agent("principal-engineer")["fallback"] == []
+
+
+def test_full_homelab_worker_shares_no_tasks(team, monkeypatch):
+    """Only it has the full key, so a task gets to it by name and never changes hands."""
+    d, pm = team
+    monkeypatch.setattr(settings, "homelab_worker", "homelab")
+    d.add_agent("homelab", {"nick": "Canopus", "role": "Reviewer of the homelab", "homelab": True, "fallback": ["engineer"], "sort": -1})
+    d.update_agent("engineer", {"fallback": ["homelab", "principal-engineer"]})
+    d.update_agent("reviewer", {"fallback": ["homelab", "refactorer"]})
+    kind = {w["id"]: w["homelab"] for w in value(call(pm, "workers"))["workers"]}
+    assert (kind["homelab"], kind["engineer"], kind["reviewer"]) == ("full", "look up", False)
+
+    assert give(pm, homelab=True)["worker"] == "engineer"                        # not picked, though it is first in line
+    assert "No worker" in give(pm, homelab=True, role="homelab")
+    assert "only takes homelab tasks" in give(pm, worker="homelab")
+    mine = give(pm, homelab=True, worker="homelab")
+    assert mine["worker"] == "homelab"
+
+    now, task = time.time(), lambda a, **kw: d.create_task("T", "t", a, W, homelab=True, **kw)
+    assert routing.successor(d, d.task(mine["task"]), now) is None               # nobody takes over from it
+    assert routing.successor(d, task("engineer", difficulty="hard"), now)["id"] == "principal-engineer"   # and it takes over from nobody
+    d.update_agent("reviewer", {"homelab": True, "enabled": True})
+    d.set_meta("down", {routing._platform(d.agent("reviewer")): {"why": "down", "until": now + 600}})
+    assert "homelab" not in [a["id"] for _, a in routing.reviewers(d, task("engineer"), now)]
+
+    monkeypatch.setattr(pmapi, "db", lambda: d)
+    for old, new in (("homelab", "engineer"), ("engineer", "homelab")):          # not by hand either
+        t = d.set_task(task(old)["id"], status="needs_ok")
+        with pytest.raises(ValueError, match="to or from the homelab worker"):
+            pmapi.approve(t["id"], new)
+        assert d.task(t["id"])["agent"] == old
+
+
+def test_month_budget_counts_moved_attempts(run):
+    d, r, fake, notes, screens, mp = run
+    d.update_agent("engineer", {"month_tokens": 1000})
+    t = d.create_task("T", "t", "refactorer", W)
+    attempt = {"agent": "engineer", "why": "x", "started": time.time() - 60, "ended": time.time(), "tokens": 50_000}
+    d.set_task(t["id"], attempts=[attempt])
+    assert "budget" in routing.unavailable(d, d.agent("engineer"))[0]
+    d.set_task(t["id"], attempts=[{**attempt, "started": time.time() - 31 * 86400}])
+    assert routing.unavailable(d, d.agent("engineer")) is None
+
+
+def test_month_budget_counts_running_use(run):
+    d, r, fake, notes, screens, mp = run
+    d.update_agent("engineer", {"month_tokens": 1000})
+    d.create_task("T", "t", "engineer", W)
+    mp.setattr(r, "_used", lambda t: {"tokens": 5000, "cost_usd": None})
+    r.tick()
+    r.tick(now=time.time() + 60)
+    assert "budget" in routing.unavailable(d, d.agent("engineer"))[0]
+
+
+def test_a_retried_review_behaves_like_a_review(run, repo):
+    d, r, fake, notes, screens, mp = run
+    plan = {"priority": 1, "due": "2027-01-05"}
+    t = coded(d, r, fake, repo, **plan)
+    [rev] = d.reviews(t["id"])
+    d.update_agent(rev["agent"], {"role_note": "Be nice."})
+    d.set_task(rev["id"], status="failed", collected=1)
+    fake.live.pop(f"task-{rev['id']}", None)
+    d.set_task(t["id"], unreported=1)                                        # not news to a review: its brief covers it
+    again = r.retry(rev["id"])
+    assert again["review_of"] is None
+    assert routing.authors(d, again) == {t["agent"]}
+    with pytest.raises(ValueError, match="a review"):
+        teams._movable(d, again["id"], (again["status"],))
+    assert not [x for x in automation._dated(d) if x[0] == f"task:{again['id']}"]
+    r.tick()
+    again = d.task(again["id"])
+    assert again["status"] == "running"                                     # doesn't wait for the task it checks to settle
+    prompt = next(kw for _, kw in fake.started if kw["name"] == f"task-{again['id']}")["prompt"]
+    assert "Give your verdict" in prompt and "Be nice." not in prompt
+    assert "ended without reporting" not in prompt and prompt.count(f"git diff {t['base']} HEAD") == 1
+    w = Server("worker", d, again["id"])
+    assert "verdict" in w.tools()[0]["inputSchema"]["required"]
+    assert call(w, "finish", summary="ok")["isError"]
+    assert not call(w, "finish", summary="Fine.", verdict="approve")["isError"]
+    assert d.task(again["id"])["verdict"] == "approve"
+    assert value(call(Server("manager", d), "collect", id=again["id"]))["verdict"] == "approve"
+    assert {x["task"] for x in costs.runs(d) if x["own"] == again["id"]} == {t["id"]}
+
+
+def test_a_retried_review_is_reported_with_its_task(run, repo):
+    d, r, fake, notes, screens, mp = run
+    t = coded(d, r, fake, repo)
+    pm = Server("manager", d)
+
+    def end(x, status, **kw):
+        Server("worker", d, x["id"]).t_finish("Said.", status, **kw)
+        fake.live[f"task-{x['id']}"]["claude"]["status"] = "idle"
+        r.tick(), r.tick()
+
+    [rev] = d.reviews(t["id"])
+    end(rev, "failed")
+    assert len(fake.sent) == 1 and "gave no verdict" in fake.sent[0][1]
+    first = r.retry(rev["id"])
+    with pytest.raises(ValueError, match="review isn't finished"):
+        r.merge(t["id"])
+    r.tick(), r.tick()
+    assert len(fake.sent) == 1 and not value(call(pm, "collect", id=t["id"]))["ended"]
+    end(first, "failed")
+    assert len(fake.sent) == 2 and f"#{first['id']}) gave no verdict" in fake.sent[1][1]
+    second = r.retry(first["id"])
+    r.tick()
+    end(second, "done", verdict="approve")
+    assert len(fake.sent) == 3                                              # with its task, not by itself too
+    said = fake.sent[2][1]
+    assert f"Task #{t['id']} " in said and f"#{second['id']}) approves" in said and "no verdict" not in said
+    got = value(call(pm, "collect", id=t["id"]))
+    assert got["ended"] and [(x["task"], x["verdict"]) for x in got["review"]] == [(second["id"], "approve")]
+    assert any(e["text"] == f"#{t['id']} reviewed: 1 of 1 approve" for e in d.events())
+
+
+def test_a_retried_review_of_a_merged_task_is_reported_by_itself(run, repo):
+    d, r, fake, notes, screens, mp = run
+    t = coded(d, r, fake, repo)
+    [rev] = d.reviews(t["id"])
+    d.set_task(rev["id"], status="failed", collected=1, reported=1)
+    d.set_task(t["id"], reviewed=1, reported=1, merge="merged")
+    again = r.retry(rev["id"])
+    assert d.task(t["id"])["reviewed"]
+    d.set_task(again["id"], status="failed", collected=1, result="Gone.")
+    assert r._report(fake.live) and f"Task #{again['id']} " in fake.sent[-1][1]
+
+
+def test_a_retried_review_without_its_changes_or_report(run, repo):
+    d, r, fake, notes, screens, mp = run
+    t = coded(d, r, fake, repo)
+    [rev] = d.reviews(t["id"])
+    d.set_task(rev["id"], status="failed", collected=1)
+    again = r.retry(rev["id"])
+    assert r._unreported(d.set_task(again["id"], status="running"), "Quiet.", time.time(), "no_report")
+    assert d.task(again["id"])["unreported"]
+    d.set_task(t["id"], merge="discarded")
+    with pytest.raises(ValueError, match="changes it should check are gone"):
+        r._place(d.set_task(again["id"], worktree=None))
+
+
+@pytest.mark.skipif(not shutil.which("node"), reason="needs node")
+def test_the_tasks_page_shows_the_review_that_counts_after_a_retry(run, repo, client, monkeypatch):
+    d, r, fake, notes, screens, mp = run
+    monkeypatch.setattr(pmapi, "_db", d)
+    t = coded(d, r, fake, repo)
+    [rev] = d.reviews(t["id"])
+    head = {"commit": "a" * 40}
+    d.set_task(rev["id"], status="failed", collected=1, verdict="changes", damage={"answer": "yes", "reason": "Old worry.", **head})
+
+    def shown():
+        data = client.get("/api/pm/tasks").json()
+        return page(client, "#/tasks", **{"/api/pm/tasks": data})
+
+    again = r.retry(rev["id"])
+    assert f"(#{rev['id']}) <b>wants changes</b>" in shown()                     # stands until a later verdict
+    d.set_task(again["id"], status="done", verdict="approve", damage={"answer": "no", "reason": "All fine.", **head})
+    html = shown()
+    assert f"(#{again['id']}) approves" in html and f"(#{rev['id']})" not in html
+    assert "Old worry." in html and "All fine." in html
+    one = client.get(f"/api/pm/tasks/{t['id']}").json()
+    assert [x["id"] for x in one["reviews"]] == [again["id"]]

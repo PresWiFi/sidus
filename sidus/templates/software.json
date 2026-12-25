@@ -1,0 +1,23 @@
+{
+  "id": "software",
+  "version": 1,
+  "name": "Software project",
+  "summary": "Build a small app or tool and get a first version to its users.",
+  "workers": [
+    {"role": "Software developer", "nick": "Pollux", "strengths": "Features and bug fixes with a clear goal, with automated checks for what it changes."},
+    {"role": "Interface designer", "nick": "Electra", "strengths": "Screens, layout and wording of the user interface, including accessibility."},
+    {"role": "Documentation writer", "nick": "Maia", "strengths": "README, setup guide, user help and release notes."}
+  ],
+  "goals": [
+    {
+      "title": "Release the first version",
+      "note": "A small version that solves one problem well for its first users.",
+      "milestones": [
+        {"title": "Scope agreed", "note": "Who it is for, the one problem it solves, what is in the first version and what is left out."},
+        {"title": "Working prototype", "note": "The main path works from start to end, even if it is rough."},
+        {"title": "Ready to release", "note": "Known serious bugs are fixed, automated checks pass, and setup and usage are documented."},
+        {"title": "Released", "note": "The first users have it, and there is a place to collect their feedback."}
+      ]
+    }
+  ]
+}

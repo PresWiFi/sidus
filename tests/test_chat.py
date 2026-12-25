@@ -273,7 +273,7 @@ def test_trust_moves_to_yes_before_enter(client, tabs, monkeypatch):
 def test_long_messages_to_claude_are_typed(monkeypatch):
     calls, agent = [], "claude"
     monkeypatch.setattr(tmux, "run", lambda *a, **k: calls.append(a) or (agent if a[0] == "display-message" else ""))
-    kinds = lambda: [c[0] for c in calls if c[0] != "display-message"]  # noqa: E731
+    kinds = lambda: [c[0] for c in calls if c[0] not in ("display-message", "set-option")]  # noqa: E731
     tmux.send_message("x", "short")
     assert kinds() == ["load-buffer", "paste-buffer", "send-keys"]
     calls.clear()
@@ -281,7 +281,7 @@ def test_long_messages_to_claude_are_typed(monkeypatch):
     tmux.send_message("x", text)
     typed = "".join("\n" if c[-1] == "C-j" else c[-1] if "-l" in c else "" for c in calls)
     assert typed.replace("\\;", ";") == text and "-b\\;" in typed and set(kinds()) == {"send-keys"}
-    assert [c[-1] for c in calls[-2:]] == ["Space", "Enter"]
+    assert [c[-1] for c in calls if c[0] == "send-keys"][-2:] == ["Space", "Enter"]
     calls.clear()
     agent = "codex"
     tmux.send_message("x", text)

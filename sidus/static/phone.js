@@ -1,4 +1,4 @@
-/* Phone page: pair the Sidus phone app, see what Sidus sent it, answer from here too. Reads /api/notify. */
+/* Phone page: pair the Sidus phone app or a Telegram bot, see what Sidus sent it, answer from here too. Reads /api/notify. */
 (() => {
   const { api, esc, toast, topbar, setMain } = window.sidus;
   const $ = (sel, root = document) => root.querySelector(sel);
@@ -24,9 +24,9 @@
 
   function view() {
     setMain(`${topbar("Phone")}<div class="scroll"><div class="page ag-page ph-page" id="ph">
-      <div class="page-head"><div><h1>Phone</h1><p class="muted">Notifications and replies on your phone, through the Sidus app.</p></div></div>
+      <div class="page-head"><div><h1>Phone</h1><p class="muted">Notifications and replies on your phone, through the Sidus app or Telegram.</p></div></div>
       <div id="ph-body"><p class="muted">Loading…</p></div></div></div>`);
-    let disposed = false, data = null, pairing = null, timer = null;
+    let disposed = false, data = null, pairing = null, timer = null, token = "";
     const drafts = {};
 
     function pairCard() {
@@ -68,6 +68,47 @@
         </div></section>`;
     }
 
+    function telegramCard() {
+      const t = data.telegram, st = t.status || {};
+      const form = `<form class="ph-token"><input type="password" autocomplete="off" spellcheck="false" placeholder="Bot token"
+          aria-label="Telegram bot token" value="${esc(token)}"><button class="btn primary" type="submit">Save token</button></form>`;
+      if (!t.configured) {
+        return `<section class="ag-card"><h2>Telegram</h2>
+          <p>Get notifications from a Telegram bot and reply to them. Create a bot with <b>@BotFather</b> and paste its token.
+            Messages pass through Telegram's servers and are not end-to-end encrypted.</p>${form}</section>`;
+      }
+      const bot = t.bot ? `@${esc(t.bot)}` : "your bot";
+      const error = st.error ? `<p class="ag-bad">${esc(st.error)}</p>` : "";
+      const pair = t.paired ? `<dl class="ph-status">
+            <dt>Paired with</dt><dd>${esc(t.who)} · ${stamp(t.paired_at)}</dd>
+            <dt>Last sent</dt><dd>${ago(st.sent)}</dd></dl>`
+        : t.code ? `<p>Send this code to ${bot} in a private chat before ${stamp(t.code.expires)}:</p><p class="ph-code">${esc(t.code.code)}</p>`
+          : `<p>Not paired. Get a one-time code and send it to ${bot}.</p>`;
+      const b = t.buttons || {};
+      const buttons = t.paired ? `<label class="ph-toggle"><input type="checkbox" data-ph="tg-buttons"${b.on ? " checked" : ""}${b.problem && !b.on ? " disabled" : ""}>
+          Decide from Telegram: approve or deny tasks and hires, merge (with a second tap) and answer questions. Whoever holds your unlocked phone can do this too.</label>
+          ${b.problem ? `<p class="${b.on ? "ag-bad" : "muted"}">${b.on ? "Buttons don't work now. " : ""}${esc(b.problem)}</p>` : ""}` : "";
+      return `<section class="ag-card"><h2>Telegram</h2>${pair}${error}${buttons}
+        <label class="ph-toggle"><input type="checkbox" data-ph="telegram-approvals-waiting"${data.settings.telegram_approvals_waiting ? " checked" : ""}>
+          Telegram: approvals and waiting only</label>
+        <div class="form-actions">
+          ${t.paired ? `<button class="btn" data-ph="test">Send a test</button><button class="btn ghost" data-ph="tg-unpair">Unpair</button>`
+            : `<button class="btn primary" data-ph="tg-code">${t.code ? "New code" : "Get pairing code"}</button>`}
+          <button class="btn ghost" data-ph="tg-remove">Remove bot</button>
+        </div></section>`;
+    }
+
+    function exposedCard() {
+      const kinds = { operator: "Operator turned on", prompt: "Scheduled prompts", script: "Script jobs", tab: "Tabs" };
+      const rows = Object.entries(kinds).map(([kind, title]) => {
+        const names = data.exposed.filter((x) => x.kind === kind).map((x) => esc(x.name));
+        return names.length ? `<dt>${title}</dt><dd>${names.join(", ")}</dd>` : "";
+      }).join("");
+      return rows ? `<section class="ag-card"><h2>Outside the sandbox</h2>
+        <p>These run without a sandbox, so they could read the Telegram bot token. This is a warning only; nothing is blocked.</p>
+        <dl class="ph-status">${rows}</dl></section>` : "";
+    }
+
     function noteRow(n) {
       const state = STATE_TEXT[n.state];
       const reply = n.state === "open" && n.target ? `<form class="ag-replybox" data-note="${n.id}">
@@ -89,18 +130,19 @@
       if (disposed || !data) return;
       const notes = data.notes.length ? `<ul class="ph-notes">${data.notes.map(noteRow).join("")}</ul>`
         : `<p class="muted">Nothing yet. Scripts on this machine can send one with <code>sidus-notify "Title" "Text"</code>.</p>`;
-      $("#ph-body").innerHTML = `${pairCard()}<section class="ag-card"><h2>Sent</h2>${notes}</section>`;
+      $("#ph-body").innerHTML = `${pairCard()}${telegramCard()}${exposedCard()}<section class="ag-card"><h2>Sent</h2>${notes}</section>`;
     }
 
     async function load() {
       try {
         data = await api("/api/notify");
-        if (!document.activeElement?.closest?.(".ag-replybox")) render();
+        if (!document.activeElement?.closest?.(".ag-replybox, .ph-token")) render();
       } catch (ex) { if (!disposed) $("#ph-body").innerHTML = `<p class="error">${esc(ex.message)}</p>`; }
       if (!disposed) timer = setTimeout(load, document.hidden ? 30000 : 8000);
     }
 
     $("#ph").addEventListener("input", (e) => {
+      if (e.target.closest(".ph-token")) token = e.target.value;
       const f = e.target.closest(".ag-replybox");
       if (f) drafts[f.dataset.note] = e.target.value;
     });
@@ -108,6 +150,18 @@
       if (e.key === "Enter" && (e.ctrlKey || e.metaKey) && e.target.closest(".ag-replybox")) e.target.closest("form").requestSubmit();
     });
     $("#ph").addEventListener("submit", async (e) => {
+      if (e.target.closest(".ph-token")) {
+        e.preventDefault();
+        if (!token.trim()) return;
+        try {
+          await api("/api/notify/telegram/token", { method: "PUT", body: { token } });
+          token = "";
+          document.activeElement?.blur();
+          toast("Bot saved");
+        } catch (ex) { toast(ex.message, 6000); return; }
+        clearTimeout(timer); load();
+        return;
+      }
       const f = e.target.closest(".ag-replybox");
       if (!f) return;
       e.preventDefault();
@@ -121,8 +175,16 @@
       clearTimeout(timer); load();
     });
     $("#ph").addEventListener("change", async (e) => {
-      if (e.target.dataset.ph !== "sessions") return;
-      try { await api("/api/notify/settings", { method: "PUT", body: { sessions: e.target.checked } }); }
+      if (e.target.dataset.ph === "tg-buttons") {
+        try { await api("/api/notify/telegram/buttons", { method: "PUT", body: { on: e.target.checked } }); }
+        catch (ex) { toast(ex.message, 8000); }
+        clearTimeout(timer); load();
+        return;
+      }
+      const setting = e.target.dataset.ph;
+      if (setting !== "sessions" && setting !== "telegram-approvals-waiting") return;
+      const body = setting === "sessions" ? { sessions: e.target.checked } : { telegram_approvals_waiting: e.target.checked };
+      try { await api("/api/notify/settings", { method: "PUT", body }); }
       catch (ex) { toast(ex.message, 6000); }
     });
     $("#ph").addEventListener("click", async (e) => {
@@ -130,13 +192,18 @@
       if (!b) return;
       const act = b.dataset.ph;
       if ((act === "repair" && !confirm("Pair a different phone? The phone paired now stops getting notifications.")) ||
-          (act === "unpair" && !confirm("Unpair? The phone stops getting notifications."))) return;
+          (act === "unpair" && !confirm("Unpair? The phone stops getting notifications.")) ||
+          (act === "tg-unpair" && !confirm("Unpair Telegram? It stops getting notifications.")) ||
+          (act === "tg-remove" && !confirm("Remove the bot? Sidus deletes its token and stops using Telegram."))) return;
       b.disabled = true;
       try {
         if (act === "pair" || act === "repair") pairing = await api("/api/notify/pair", { method: "POST" });
         else if (act === "show") pairing = await api("/api/notify/pairing");
         else if (act === "hide") pairing = null;
         else if (act === "unpair") { await api("/api/notify/unpair", { method: "POST" }); pairing = null; }
+        else if (act === "tg-code") await api("/api/notify/telegram/code", { method: "POST" });
+        else if (act === "tg-unpair") await api("/api/notify/telegram/unpair", { method: "POST" });
+        else if (act === "tg-remove") await api("/api/notify/telegram/token", { method: "DELETE" });
         else if (act === "test") { await api("/api/notify/test", { method: "POST" }); toast("Test sent"); }
         else if (act === "dismiss") await api(`/api/notify/notes/${b.closest("[data-id]").dataset.id}/dismiss`, { method: "POST" });
       } catch (ex) { toast(ex.message, 6000); }

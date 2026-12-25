@@ -33,6 +33,9 @@ class Local(OpenCode):
         if kind == "ollama" and agent["model"] not in names and f"{agent['model']}:latest" not in names:
             raise ValueError(f"{s['name']} doesn't have the model {agent['model']}.")
 
+    def servers(self, agent: dict) -> list[str]:
+        return [self.server(agent)["url"]]
+
     def model(self, agent: dict) -> str:
         return f"local/{agent['model']}"
 

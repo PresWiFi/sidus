@@ -19,6 +19,7 @@ import time
 
 from . import tmux
 from .files import inside_workspace
+from .notify.telegram import scrub
 from .providers import ollama as local_servers
 from .store import kv_get, kv_set
 
@@ -207,7 +208,7 @@ def _log(task_id: str, result: str, detail: str = "") -> dict:
 
 def clean(body: dict) -> dict:
     """Validates a task from the browser. Returns the stored fields (no id, state, or timestamps)."""
-    name = " ".join(str(body.get("name", "")).split())[:60]
+    name = scrub(" ".join(str(body.get("name", "")).split()))[:60]
     if not name:
         raise ValueError("Give the task a name.")
     cwd = os.path.realpath(os.path.expanduser(str(body.get("cwd", "")).strip()))

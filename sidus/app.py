@@ -10,18 +10,24 @@ from urllib.parse import urlencode, urlparse
 
 from fastapi import FastAPI, HTTPException, Request, WebSocket
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse
+from starlette.middleware.gzip import GZipMiddleware
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
+from starlette._utils import get_route_path
 
-from . import __version__, auth, files, oidc, store, tmux
+from . import __version__, auth, files, integrations, oidc, proxies, store, studio, tmux
 from .providers.api import router as providers_router
 from .schedule_api import router as schedules_router
 from .agents import api as agents
 from .notify.api import router as notify_router
 from .pm.adapters import codex as codex_adapter
 from .pm.api import router as pm_router
+from .pm.policy import router as policy_router
 from .chat import MAX_TEXT, router as chat_router
+from .context import router as context_router
+from .projects import router as projects_router, suggest as suggest_project
 from .notify.service import notifier
+from .notify.telegram import scrub
 from . import schedules
 from .config import settings
 from .codex_sessions import codex_index
@@ -40,6 +46,7 @@ PUBLIC_API = {"/api/login", "/api/me", "/api/auth/state", "/api/setup", "/api/au
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     await asyncio.to_thread(agents.startup)
+    await asyncio.to_thread(_repair_deploy)
     poller.start()
     codex_poller.start()
     await asyncio.to_thread(index.refresh, 0)
@@ -53,6 +60,8 @@ async def lifespan(app: FastAPI):
     tracker = asyncio.create_task(_track_open_sessions())  # keep a reference so it is not garbage-collected
     scheduler = asyncio.create_task(_run_schedules())
     pm_loop = asyncio.create_task(_run_pm())
+    call_log = asyncio.create_task(_record_calls())
+    hooks = asyncio.create_task(_send_hooks())
     print(f"Sidus {__version__} on http://{settings.host}:{settings.port}", flush=True)
     for line in auth.startup_lines():
         print(line, flush=True)
@@ -60,7 +69,17 @@ async def lifespan(app: FastAPI):
     tracker.cancel()
     scheduler.cancel()
     pm_loop.cancel()
+    call_log.cancel()
+    hooks.cancel()
     notifier.shutdown()
+
+
+def _repair_deploy() -> None:
+    from .pm import api as pm_api, policy
+    try:
+        policy.repair_startup(pm_api.runner())
+    except Exception as e:  # noqa: BLE001 - never keep Sidus from starting
+        print(f"Couldn't check for an unfinished deploy: {e}", flush=True)
 
 
 async def _track_open_sessions() -> None:
@@ -84,6 +103,25 @@ async def _run_pm() -> None:
             await asyncio.to_thread(pm_api.runner().tick)
         except Exception as e:  # noqa: BLE001 - keep the loop alive
             print(f"PM tasks: {e}", flush=True)
+
+
+async def _record_calls() -> None:
+    """Copies workers' tool calls often, apart from the task loop: what a worker removes first is lost."""
+    from .pm import api as pm_api
+    while True:
+        await asyncio.sleep(0.5)
+        await asyncio.to_thread(lambda: pm_api.runner().record_calls())
+
+
+async def _send_hooks() -> None:
+    """Outgoing webhooks, apart from the task loop: a slow target only delays other webhooks."""
+    from .pm import api as pm_api, outbox
+    while True:
+        await asyncio.sleep(5)
+        try:
+            await asyncio.to_thread(lambda: outbox.tick(pm_api.db(), pm_api._notify))
+        except Exception as e:  # noqa: BLE001 - keep the loop alive. Its text could hold the URL
+            print(f"Webhooks: {type(e).__name__}", flush=True)
 
 
 async def _run_schedules() -> None:
@@ -113,17 +151,30 @@ app.include_router(agents.router)
 app.include_router(notify_router)
 app.include_router(pm_router)
 app.include_router(chat_router)
+app.include_router(projects_router)
+app.include_router(context_router)
+app.include_router(policy_router)
+app.include_router(integrations.admin)
+app.include_router(integrations.router)
+app.include_router(studio.router)
 
 
 def _authed(request_or_ws) -> bool:
     return auth.cookie_ok(request_or_ws.cookies)
 
 
+def _route_path(request: Request) -> str:
+    """The path the router matches. Never use request.url.path for this: Starlette builds it from the Host header,
+    so `Host: x?` changes it. app_root_path is the root path from before a mount (/static) added its own."""
+    scope = request.scope
+    return get_route_path({**scope, "root_path": scope.get("app_root_path", scope.get("root_path", ""))})
+
+
 @app.middleware("http")
 async def guard(request: Request, call_next):
-    path = request.url.path
+    path = _route_path(request)
     if path.startswith("/api/") and path not in PUBLIC_API and path != "/api/pm/mcp":   # that one checks a token itself
-        if not _authed(request):
+        if integrations.STATE not in request.scope and not _authed(request):
             return JSONResponse({"detail": "Sign in required"}, status_code=401)
         # Custom header blocks cross-site form posts (browsers can't add it without a CORS preflight).
         if request.method not in ("GET", "HEAD") and "1" not in (request.headers.get("x-sidus"), request.headers.get("x-hangar")):
@@ -135,6 +186,22 @@ async def guard(request: Request, call_next):
         response.headers["X-Frame-Options"] = "DENY"
     response.headers["Referrer-Policy"] = "no-referrer"
     return response
+
+
+class _Compress(GZipMiddleware):
+    """Compresses what the pages poll: chats and the session list, which a phone otherwise downloads in full. Not
+    files, whose byte ranges it would break."""
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] == "http" and get_route_path(scope).startswith(("/api/chat", "/api/pm/chat", "/api/sessions")):
+            await super().__call__(scope, receive, send)
+        else:
+            await self.app(scope, receive, send)
+
+
+app.add_middleware(_Compress, minimum_size=1000, compresslevel=6)
+app.add_middleware(integrations.Gate)   # added after `guard`, so it runs before it and also covers WebSockets
+app.add_middleware(proxies.ProxyHeaders)   # added last, so everything else sees the client's real address and scheme
 
 
 def _err(e: Exception, code: int = 400):
@@ -299,8 +366,8 @@ async def oidc_get(request: Request):
 
 
 def _origin(request: Request) -> str:
-    """Sidus's address as the browser sees it: SIDUS_PUBLIC_URL, else what a reverse proxy forwarded
-    (Tailscale serve, Caddy, nginx), else the Host header."""
+    """Sidus's address as the browser sees it: SIDUS_PUBLIC_URL, else what a trusted reverse proxy
+    forwarded (see proxies.py), else the Host header."""
     if settings.public_url:
         return settings.public_url
     first = lambda v: (v or "").split(",")[0].strip()  # noqa: E731
@@ -430,7 +497,8 @@ async def me(request: Request):
 
 # ---------- sessions ----------
 
-def _merge(summary: dict | None, meta: dict | None, live: dict | None) -> dict:
+def _merge(summary: dict | None, meta: dict | None, live: dict | None, projects: list[dict] = (),
+           placed: dict[str, int] | None = None) -> dict:
     out = dict(summary or {})
     m = meta or {}
     out["meta"] = {"name": m.get("name"), "pinned": bool(m.get("pinned")), "archived": bool(m.get("archived")),
@@ -449,6 +517,9 @@ def _merge(summary: dict | None, meta: dict | None, live: dict | None) -> dict:
         out["cost"] = None  # Claude Code prices local models as if they were Claude; that number means nothing
     out["codex_mode"] = launch.get("codex_mode") if out["agent"] == "codex" else None
     out["task"] = launch.get("task")  # the scheduled task this session belongs to
+    # "project" is the cwd's folder name; "project_id" is the Sidus project the chat was put in.
+    out["project_id"] = (placed or {}).get(out["id"]) if out.get("id") else (live or {}).get("project_id")
+    out["suggest_project"] = None if out["project_id"] else suggest_project(projects, out.get("cwd"), out.get("title"))
     return out
 
 
@@ -458,6 +529,7 @@ async def sessions(q: str = ""):
         asyncio.to_thread(index.list), asyncio.to_thread(codex_index.list), asyncio.to_thread(tmux.list_sessions))
     summaries = sorted(claude_list + codex_list, key=lambda s: -(s["updated"] or 0))
     meta = all_meta()
+    projects, placed = store.projects(), store.session_projects()
     by_claude = {t["claude_id"]: t for t in live if t["claude_id"]}
     matches = None
     if q:
@@ -469,7 +541,7 @@ async def sessions(q: str = ""):
         known.add(s["id"])
         if matches is not None and s["id"] not in matches and q.lower() not in (meta.get(s["id"], {}).get("name") or "").lower():
             continue
-        items.append(_merge(s, meta.get(s["id"]), by_claude.get(s["id"])))
+        items.append(_merge(s, meta.get(s["id"]), by_claude.get(s["id"]), projects, placed))
     # Running tmux sessions without a log yet (new sessions before the first prompt, or plain shells).
     for t in live:
         if t["claude_id"] in known:
@@ -478,9 +550,10 @@ async def sessions(q: str = ""):
             continue
         items.insert(0, _merge({"id": t["claude_id"], "title": t["label"] or t["name"], "cwd": t["cwd"],
                                 "project": Path(t["cwd"] or "").name, "updated": t["activity"],
-                                "started": t["created"], "pending": True}, meta.get(t["claude_id"] or ""), t))
+                                "started": t["created"], "pending": True}, meta.get(t["claude_id"] or ""), t,
+                               projects, placed))
     restorable = [c for c in await asyncio.to_thread(tmux.restore_candidates) if _resumable(c["claude_id"])]
-    return {"sessions": items, "restorable": len(restorable)}
+    return {"sessions": items, "restorable": len(restorable), "projects": projects}
 
 
 @app.get("/api/sessions/{sid}")
@@ -490,7 +563,8 @@ async def session(sid: str):
     if not s and not live:
         raise HTTPException(404, "Session not found")
     return _merge(s.summary() if s else {"id": sid, "title": live["label"] or live["name"], "cwd": live["cwd"],
-                                         "pending": True}, all_meta().get(sid), live)
+                                         "pending": True}, all_meta().get(sid), live,
+                  store.projects(), store.session_projects())
 
 
 @app.get("/api/sessions/{sid}/transcript")
@@ -527,9 +601,16 @@ async def session_resume(sid: str, body: ResumeIn):
     if not s or not s.cwd:
         raise HTTPException(404, "No log for this session, so it can't be resumed")
     label = (all_meta().get(sid) or {}).get("name") or s.custom_title or s.ai_title or Path(s.cwd).name
+    from .pm import api as pm_api
+    try:
+        own = await asyncio.to_thread(pm_api.resume_options, sid, body.fork)
+        if own:   # one of the project manager's chats, which has a sandbox
+            return await asyncio.to_thread(tmux.new_session, settings.workspaces[0], **own)
+    except (ValueError, OSError, tmux.TmuxError) as e:
+        _err(e)
     opts = tmux.resume_options(sid, s.agent)
     try:
-        return await asyncio.to_thread(tmux.new_session, s.cwd, label=label[:60], resume=sid, fork=body.fork, **opts)
+        return await asyncio.to_thread(tmux.new_session, s.cwd, label=scrub(label)[:60], resume=sid, fork=body.fork, **opts)
     except tmux.TmuxError as e:
         _err(e)
 
@@ -537,7 +618,8 @@ async def session_resume(sid: str, body: ResumeIn):
 # ---------- tmux ----------
 
 class NewIn(BaseModel):
-    cwd: str
+    cwd: str = ""               # empty: the project's folder
+    project_id: int | None = None
     label: str = ""
     model: str = ""
     permission_mode: str = ""
@@ -558,7 +640,11 @@ async def tmux_new(body: NewIn):
         raise HTTPException(400, "Unknown agent")
     if body.codex_mode not in codex_adapter.MODES:
         raise HTTPException(400, "Unknown Codex mode")
-    if not _inside_workspace(body.cwd):
+    project = store.project(body.project_id)
+    if body.project_id is not None and not project:
+        raise HTTPException(400, "That project doesn't exist any more")
+    cwd = body.cwd or (project or {}).get("folder") or ""
+    if not cwd or not _inside_workspace(cwd):
         raise HTTPException(403, "Outside the configured workspaces (SIDUS_WORKSPACES)")
     ollama = None
     if body.ollama_server:
@@ -569,7 +655,7 @@ async def tmux_new(body: NewIn):
             raise HTTPException(400, "Pick a model on the server")
         ollama = ollama_servers.launch_info(server, body.ollama_model.strip())
     try:
-        return await asyncio.to_thread(tmux.new_session, body.cwd, label=body.label.strip()[:60],
+        return await asyncio.to_thread(tmux.new_session, cwd, project_id=body.project_id, label=scrub(body.label.strip())[:60],
                                        model=body.model.strip(), permission_mode=body.permission_mode,
                                        shell_only=body.shell, agent=body.agent, codex_mode=body.codex_mode,
                                        ollama=ollama, prompt=body.prompt.strip()[:MAX_TEXT])
@@ -672,7 +758,10 @@ async def files_download(path: str, inline: bool = False):
         real = await asyncio.to_thread(files.download_path, path)
     except files.FileError as e:
         _err(e, e.code)
-    resp = FileResponse(real, filename=Path(real).name, content_disposition_type="inline" if inline else "attachment")
+    try:
+        resp = files.response(real, content_disposition_type="inline" if inline else "attachment")
+    except files.FileError as e:
+        _err(e, e.code)
     resp.headers["Content-Security-Policy"] = "sandbox"  # never run uploaded HTML/JS in Sidus's origin
     resp.headers["X-Content-Type-Options"] = "nosniff"
     return resp
@@ -685,7 +774,10 @@ async def files_view(path: str, scripts: bool = False, download: bool = False):
         real = await asyncio.to_thread(files.download_path, os.path.expanduser(path.strip()))
     except files.FileError as e:
         _err(e, e.code)
-    return files.inline_response(real, scripts=scripts, download=download)
+    try:
+        return files.inline_response(real, scripts=scripts, download=download)
+    except files.FileError as e:
+        _err(e, e.code)
 
 
 @app.post("/api/files/upload")
@@ -786,7 +878,7 @@ _FILE_PATH = re.compile(r"^/(?!api/|static/)[^?#]*[^/]\.[A-Za-z0-9]{1,8}$")
 async def not_found(request: Request, exc):
     """A link an agent wrote as a bare path (https://sidus/root/x/report.md) lands here: send it to the file
     viewer instead of a JSON 404."""
-    path = request.url.path
+    path = _route_path(request)
     if request.method == "GET" and _FILE_PATH.match(path):
         return RedirectResponse("/#/view?" + urlencode({"path": path}), status_code=302)
     detail = getattr(exc, "detail", None) or "Not Found"

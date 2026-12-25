@@ -19,6 +19,8 @@ services:
 
   sidus:
     environment:
+      # The sidecar above, by its service name. If you set this in .env, keep `tailscale` in the list.
+      SIDUS_TRUSTED_PROXIES: ${SIDUS_TRUSTED_PROXIES:-tailscale}
       SIDUS_SECURE_COOKIES: ${SIDUS_SECURE_COOKIES:-${HANGAR_SECURE_COOKIES:-false}}
 
 volumes:
