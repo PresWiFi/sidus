@@ -10,6 +10,9 @@ const state = {
   restorable: 0,
   projects: [],
   overview: null,
+  phoneNotes: [],
+  attention: null,      // what waits on the owner; null until loaded
+  attentionError: "",
   q: "",
   project: "",
   showArchived: false,
@@ -37,20 +40,8 @@ async function api(path, opts = {}) {
   return data;
 }
 
-function toast(msg, ms = 2600, action = null) {
-  const t = $("#toast");
-  t.textContent = msg;
-  if (action) {
-    const b = document.createElement("button");
-    b.className = "btn small";
-    b.textContent = action.label;
-    b.addEventListener("click", () => { t.hidden = true; action.run(); });
-    t.append(" ", b);
-  }
-  t.hidden = false;
-  clearTimeout(toast._t);
-  toast._t = setTimeout(() => (t.hidden = true), ms);
-}
+const ui = window.sidusUI;
+function toast(msg, ms = 2600, action = null) { ui.toast(msg, ms, action); }
 
 async function refreshUsage() {
   await api("/api/usage/refresh", { method: "POST" }).catch(() => {});
@@ -285,9 +276,23 @@ async function loadSessions() {
 
 async function loadOverview() {
   state.overview = await api("/api/overview");
+  api("/api/notify?limit=200").then((d) => {
+    state.phoneNotes = d.notes || [];
+    renderSideNav();
+    state.view?.onAttention?.();
+  }).catch(() => {});
+  loadAttention();
   renderSideFoot();
   renderSideNav();
   state.view?.onOverview?.();
+}
+
+const phoneNeeds = () => window.sidusNavigation.phoneOnly(state.phoneNotes, state.attention).length;
+
+function loadAttention() {
+  return api("/api/integrations/attention").then((d) => { state.attention = d.items; state.attentionError = ""; })
+    .catch((e) => { state.attentionError = e.message; })
+    .finally(() => { renderSideNav(); state.view?.onAttention?.(); });
 }
 
 /* ---------------- sidebar ---------------- */
@@ -303,13 +308,14 @@ const STATUS_TEXT = { busy: "Working", waiting: "Needs you", idle: "Ready", shel
 const windowShort = (m) => ({ 300: "5h", 10080: "7d", 43200: "30d" }[m] || (m ? (m % 1440 ? `${Math.round(m / 60)}h` : `${m / 1440}d`) : ""));
 const windowLong = (m) => ({ 300: "5-hour limit", 10080: "Weekly limit", 43200: "30-day limit" }[m] || (m ? `${windowShort(m)} limit` : "Limit"));
 const isoFromUnix = (t) => (t ? new Date(t * 1000).toISOString() : null);
-const agentName = (s) => ({ codex: "Codex", opencode: "OpenCode" }[s.agent] || "Claude");
+const agentName = (s) => ({ codex: "Codex", opencode: "OpenCode", gemini: "Gemini" }[s.agent] || "Claude");
 /* Short tag for the sidebar: which agent, and whether it runs on a local model (Ollama or llama.cpp). */
 function agentTag(s) {
   const parts = [];
   if (s.task) parts.push("Scheduled");
   if (s.agent === "codex") parts.push("Codex");
   if (s.agent === "opencode") parts.push("OpenCode");
+  if (s.agent === "gemini") parts.push("Gemini");
   if (s.ollama) parts.push(s.local_kind || "Ollama");
   return parts.join(" + ");
 }
@@ -377,7 +383,7 @@ function renderSidebar() {
   }
   if (pinned.length) html += `<div class="group-label">Pinned</div>` + pinned.map(row).join("");
   buckets.forEach((b, i) => { if (b.length) html += `<div class="group-label">${groups[i][0]}</div>` + b.map(row).join(""); });
-  if (!items.length) html = folders.html + `<div class="empty">${state.q ? "No chats match." : state.showArchived ? "No archived chats." : "No chats yet."}</div>`;
+  if (!items.length) html = folders.html + ui.emptyState({ title: state.q ? "No chats match." : state.showArchived ? "No archived chats." : "No chats yet." });
   list.innerHTML = html;
 }
 
@@ -404,9 +410,8 @@ function renderSideFoot() {
         `ChatGPT ${windowLong(w.window_minutes).toLowerCase()}: resets in ${fmt.until(isoFromUnix(w.resets_at))}`)),
         o.codex_usage_error) : ""}
     <div class="foot-row"><span title="Host">${esc(state.me?.hostname || "")}</span>
-      <span><a class="icon-btn" href="#/settings" title="Settings" aria-label="Settings">⚙</a>
-      <button class="icon-btn" data-act="theme" title="Theme: ${theme}" aria-label="Change theme">${theme === "dark" ? "☾" : theme === "light" ? "☀" : "◐"}</button>
-      <button class="icon-btn" data-act="logout" title="Sign out" aria-label="Sign out">⎋</button></span></div>`;
+      <span>${ui.iconButton({ icon: theme === "dark" ? "moon" : theme === "light" ? "sun" : "theme", ariaLabel: "Change theme", title: `Theme: ${theme}`, attrs: 'data-act="theme"' })}
+      ${ui.iconButton({ icon: "logout", ariaLabel: "Sign out", title: "Sign out", attrs: 'data-act="logout"' })}</span></div>`;
 }
 
 $("#search").addEventListener("input", (e) => {
@@ -417,6 +422,9 @@ $("#search").addEventListener("input", (e) => {
 $("#project-filter").addEventListener("change", (e) => { state.project = e.target.value; renderSidebar(); });
 $("#show-archived").addEventListener("change", (e) => { state.showArchived = e.target.checked; renderSidebar(); });
 $("#new-session").addEventListener("click", () => { toggleSide(false); location.hash = "#/pm"; });
+// A link to #main would be read as an address by the router, so move the focus by hand.
+$(".skip-link").addEventListener("click", (e) => { e.preventDefault(); $("#main").focus(); });
+$("#side-settings").addEventListener("click", () => toggleSide(false));
 $("#close-side").addEventListener("click", () => toggleSide(false));
 $("#scrim").addEventListener("click", () => toggleSide(false));
 $("#session-list").addEventListener("click", (e) => {
@@ -521,6 +529,9 @@ function route() {
   state.view = null;
   hideTip();
   const h = location.hash || "#/";
+  const redirect = window.sidusNavigation.redirect(h);
+  if (redirect) { location.replace(redirect); return; }
+  document.body.classList.toggle("chat-route", /^#\/(?:pm(?:\/|$)|new(?:\/|$)|s\/|t\/)/.test(h));
   let m;
   const page = pageRoutes.find((r) => r.pattern.test(h));
   if (page) state.view = page.view(h.match(page.pattern));
@@ -528,10 +539,11 @@ function route() {
   else if ((m = h.match(/^#\/t\/([\w-]+)/))) state.view = sessionView({ tmuxName: m[1] });
   else if (h.startsWith("#/view?")) state.view = viewerView(new URLSearchParams(h.slice(7)));
   else if (h === "#/settings") state.view = settingsView();
+  else if (h === "#/" || h === "#") state.view = window.sidus.inboxView();
   else if (h === "#/scheduled") state.view = schedulesView();
   else if (h === "#/welcome") state.view = welcomeView();
   else if (/^#\/dashboard(\?demo)?$/.test(h)) state.view = dashboardView();
-  else { location.replace("#/pm"); return; }   // home is the project manager
+  else { location.replace("#/"); return; }
   renderSidebar();
   renderSideNav();
 }
@@ -542,13 +554,13 @@ window.addEventListener("hashchange", (e) => {
 });
 
 function topbar(title) {
-  return `<div class="topbar"><button class="icon-btn" data-act="menu" aria-label="Open menu">☰</button>
-    <span class="t">${esc(title)}</span><button class="icon-btn" data-act="new" aria-label="Message the project manager" title="Message the project manager">+</button></div>`;
+  return `<div class="topbar">${document.body.classList.contains("chat-route") ? `<a class="icon-btn" href="#/pm" aria-label="Back to chats" title="Back to chats">←</a>${ui.iconButton({ icon: "menu", ariaLabel: "Open session list", title: "Open session list", attrs: 'data-act="menu"' })}` : ui.iconButton({ icon: "menu", ariaLabel: "Open menu", title: "Open menu", attrs: 'data-act="menu"' })}
+    <span class="t">${esc(title)}</span>${ui.iconButton({ icon: "plus", ariaLabel: "Message the project manager", title: "Message the project manager", attrs: 'data-act="new"' })}</div>`;
 }
 
 /* ---------------- AI providers (welcome page + settings) ---------------- */
 
-/* Renders the Claude, ChatGPT, Ollama, and GitHub cards into `root`. Returns { dispose }. */
+/* Renders the Claude, ChatGPT, Gemini (if agy is installed), Ollama, and GitHub cards into `root`. Returns { dispose }. */
 function providerCards(root) {
   let disposed = false;
   let poll = null;
@@ -631,6 +643,15 @@ function providerCards(root) {
       ${body}${errLine("codex-error")}</section>`;
   }
 
+  function geminiCard(m) {
+    const body = m.linked ? `${linkedLine()}<p class="muted">For workers with the platform Gemini on the Team page.</p>`
+      : `<p class="error">${esc(m.error)}</p>
+        <div class="form-actions"><button class="btn" data-pa="gemini-check">Check again</button></div>`;
+    return `<section class="card provider" aria-labelledby="pv-gemini"><h3 id="pv-gemini">Gemini <small>Antigravity CLI</small></h3>
+      ${body}${errLine("gemini-error")}
+      <p class="hint">Login folder: <code>${esc(m.folder)}</code></p></section>`;
+  }
+
   /* Local model servers: Ollama and llama.cpp. */
   const KIND = { ollama: { label: "Ollama", port: 11434 }, llamacpp: { label: "llama.cpp", port: 9931 } };
   const kindLabel = (k) => (KIND[k] || KIND.ollama).label;
@@ -705,7 +726,7 @@ function providerCards(root) {
   function render() {
     if (disposed || !data) return;
     const focus = document.activeElement?.id;
-    root.innerHTML = `<div class="providers">${claudeCard(data.claude)}${codexCard(data.codex)}${ollamaCard(data.ollama)}${data.github ? githubCard(data.github) : ""}</div>`;
+    root.innerHTML = `<div class="providers">${claudeCard(data.claude)}${codexCard(data.codex)}${data.gemini?.installed ? geminiCard(data.gemini) : ""}${ollamaCard(data.ollama)}${data.github ? githubCard(data.github) : ""}</div>`;
     if (focus && $(`#${focus}`, root)) $(`#${focus}`, root).focus();
     schedule();
   }
@@ -767,6 +788,7 @@ function providerCards(root) {
       else if (what === "codex-cancel") { await api("/api/providers/codex/cancel", { method: "POST" }); data.codex.login = null; ui.codexUrl = ""; }
       else if (what === "codex-logout") { data.codex = await api("/api/providers/codex/logout", { method: "POST" }); }
       else if (what === "codex-copy") { await copyWithToast($("#codex-code", root).textContent, "Code copied"); return; }
+      else if (what === "gemini-check") { data.gemini = await api("/api/providers/gemini"); }
       else if (what === "github-login") { ui.githubTokenMode = false; data.github.login_flow = await api("/api/providers/github/login", { method: "POST" }); }
       else if (what === "github-cancel") { await api("/api/providers/github/cancel", { method: "POST" }); data.github.login_flow = null; }
       else if (what === "github-logout") { data.github = await api("/api/providers/github/logout", { method: "POST" }); }
@@ -874,7 +896,7 @@ async function ssoCard(root) {
         <label class="field"><span>Client secret ${c.has_secret ? "<small>(saved; leave empty to keep)</small>" : ""}</span>
           <input type="password" id="sso-secret" autocomplete="new-password" spellcheck="false"></label>
       </div>
-      <div class="field"><span>Redirect URI <small>(add exactly this at the provider)</small></span>
+      <div class="field"><label for="sso-redirect">Redirect URI <small>(add exactly this at the provider)</small></label>
         <div class="inline-form"><input type="text" id="sso-redirect" spellcheck="false" value="${esc(redirect)}"${c.public_url ? " readonly" : ""}>
           <button class="btn" type="button" id="sso-copy">Copy</button></div>
         <p class="hint">${c.public_url ? "Set by SIDUS_PUBLIC_URL."
@@ -919,12 +941,12 @@ async function ssoCard(root) {
     } catch (ex) { $("#sso-error", root).textContent = ex.message; }
   });
   $("#sso-remove", root)?.addEventListener("click", async () => {
-    if (!confirm("Remove the sign-in provider? Password sign-in will be the only way in.")) return;
+    if (!(await ui.confirm("Remove the sign-in provider? Password sign-in will be the only way in.", { title: "Remove sign-in provider", confirmLabel: "Remove", danger: true }))) return;
     await api("/api/oidc", { method: "DELETE" }).catch((ex) => toast(ex.message));
     ssoCard(root);
   });
   $("#sso-pw", root)?.addEventListener("click", async () => {
-    if (c.password_login && !confirm(`Turn off password sign-in? You'll only be able to sign in with ${c.label}.`)) return;
+    if (c.password_login && !(await ui.confirm(`Turn off password sign-in? You'll only be able to sign in with ${c.label}.`, { title: "Turn off password sign-in", confirmLabel: "Turn off", danger: true }))) return;
     try { await api("/api/oidc/password-login", { method: "POST", body: { enabled: !c.password_login } }); ssoCard(root); }
     catch (ex) { toast(ex.message); }
   });
@@ -1100,11 +1122,11 @@ function dashboardView() {
         <div class="stat"><div class="k">Today in / out</div><div class="v">${fmt.tokens(t.input + t.output)}</div><div class="s">${fmt.tokens(t.input)} in · ${fmt.tokens(t.output)} out</div></div>
         <div class="stat"><div class="k">Cache today</div><div class="v">${fmt.tokens(t.cache_read + t.cache_write)}</div><div class="s">${fmt.tokens(t.cache_read)} read</div></div>
         <div class="stat"><div class="k">Replies today</div><div class="v">${t.messages}</div><div class="s">${t.sessions} session${t.sessions === 1 ? "" : "s"}</div></div>
-        <div class="stat"><div class="k">Last activity</div><div class="v" style="font-size:16px;padding-top:5px">${st.last_activity ? fmt.ago(st.last_activity) : "–"}</div></div>
+        <div class="stat"><div class="k">Last activity</div><div class="v" style="font-size:var(--fs-16);padding-top:var(--space-4)">${st.last_activity ? fmt.ago(st.last_activity) : "–"}</div></div>
       </div>
-      <div style="margin-top:14px" class="dim">Input + output tokens per day, last 14 days</div>
+      <div style="margin-top:var(--space-16)" class="dim">Input + output tokens per day, last 14 days</div>
       ${barChart(days.map((d) => d.io), { labels, tips, height: 120, highlightLast: true })}
-      <details style="margin-top:6px"><summary class="dim" style="cursor:pointer;font-size:12px">Table view</summary>
+      <details style="margin-top:var(--space-8)"><summary class="dim" style="cursor:pointer;font-size:var(--fs-12)">Table view</summary>
         <table class="data"><tr><th>Day</th><th>In + out</th><th>Cache</th><th>Replies</th></tr>
         ${days.slice().reverse().map((d) => `<tr><td>${esc(d.date)}</td><td>${fmt.tokens(d.io)}</td><td>${fmt.tokens(d.cache)}</td><td>${d.messages}</td></tr>`).join("")}</table></details>
     </div>`;
@@ -1112,7 +1134,7 @@ function dashboardView() {
 
   function projectsCard(st, wide = false) {
     const max = Math.max(1, ...st.projects.map((p) => p.tokens));
-    const models = st.today_models.length ? `<div class="dim" style="margin:14px 0 6px">Models today</div><div class="chips">${st.today_models.map(([m, n]) => `<span class="badge">${esc(m)} · ${fmt.tokens(n)}</span>`).join("")}</div>` : "";
+    const models = st.today_models.length ? `<div class="dim" style="margin:var(--space-16) 0 var(--space-8)">Models today</div><div class="chips">${st.today_models.map(([m, n]) => `<span class="badge">${esc(m)} · ${fmt.tokens(n)}</span>`).join("")}</div>` : "";
     return `<div class="card ${wide ? "span-7" : "span-5"}"><h2>Projects, last 14 days</h2>
       <div class="list">${st.projects.map((p) => `<div class="list-row"><span class="name">${esc(p.name)}</span><span class="num">${fmt.tokens(p.tokens)}</span>
         <div class="hbar"><i style="width:${(p.tokens / max) * 100}%"></i></div></div>`).join("") || `<span class="dim">No activity yet.</span>`}</div>${models}</div>`;
@@ -1181,9 +1203,9 @@ function sessionView({ id, tmuxName }) {
       .catch(() => { if (!disposed) { setMain(`${topbar("Not found")}<div class="page"><h1>Session not found</h1><p class="muted">It may have been deleted. <a href="#/">Back to dashboard</a></p></div>`); } });
   }
 
-  /* Plain shells and OpenCode have no transcript to show as a chat. */
+  /* Plain shells, OpenCode and Gemini have no transcript to show as a chat. */
   function hasChat() {
-    if (s.agent === "opencode" || s.tmux?.agent === "opencode") return false;
+    if (["opencode", "gemini"].includes(s.agent) || ["opencode", "gemini"].includes(s.tmux?.agent)) return false;
     return !!s.id || ["claude", "codex"].includes(s.tmux?.agent);
   }
 
@@ -1216,10 +1238,10 @@ function sessionView({ id, tmuxName }) {
     }
     if (live) actions.push(`<button class="btn small danger" id="kill" title="Close the tmux session (the conversation stays resumable)">Stop</button>`);
     const tabs = [hasChat() && "chat", live && "terminal", folder() && "files", s.id && "notes"].filter(Boolean);
-    const st2 = live ? `<span class="badge"><span class="dot ${st}"></span>${STATUS_TEXT[st] || "Running"}</span>` : "";
+    const st2 = live ? ui.statusBadge(st === "busy" ? "working" : st === "waiting" ? "needs" : "idle", STATUS_TEXT[st] || "Running") : "";
     const html = `<h1>${s.id ? `<button id="rename" title="Rename">${esc(s.title)}</button>` : esc(s.title)}</h1>${st2}
       <div class="tabs" role="tablist">${tabs.map((t) => `<button class="tab" role="tab" data-tab="${t}" aria-selected="${t === tab}">${t[0].toUpperCase() + t.slice(1)}</button>`).join("")}</div>
-      <details class="s-more"><summary class="icon-btn" title="Details and actions" aria-label="Details and actions">⋯</summary>
+      <details class="s-more"><summary class="icon-btn" title="Details and actions" aria-label="Details and actions">${ui.icon("more", 18)}</summary>
         <div class="s-menu"><div class="s-meta">${meta}</div>${s.id && state.projects.length
         ? `<label class="field"><span>Project</span><select id="s-project">${projectOptions(s.project_id)}</select></label>` : ""}<div class="s-actions">${actions.join("")}</div></div></details>`;
     if (html === headHtml || (el.querySelector(".s-more")?.open && !force)) return;   // don't close an open menu under the pointer
@@ -1245,7 +1267,7 @@ function sessionView({ id, tmuxName }) {
       if (!(await copyText(cmd))) prompt("Copy this command:", cmd); else toast("Copied");
     });
     $("#kill")?.addEventListener("click", async () => {
-      if (!confirm(`Stop this tmux session? ${agentName(s)} will exit, but you can resume the conversation later.`)) return;
+      if (!(await ui.confirm(`Stop this tmux session? ${agentName(s)} will exit, but you can resume the conversation later.`, { title: "Stop session", confirmLabel: "Stop", danger: true }))) return;
       await api(`/api/tmux/${live.name}/kill`, { method: "POST" }).catch((e) => toast(e.message));
       term?.dispose(); term = null;
       $(".s-more")?.removeAttribute("open");
@@ -1601,7 +1623,7 @@ async function openNewSession() {
     <p class="hint" id="nf-project-note" hidden>Project instructions only apply to Claude Code.</p>` : ""}
     <div class="field"><span>Folder</span>
       ${recent.length ? `<div class="chips">${recent.map((p) => `<button type="button" class="chip" data-cwd="${esc(p)}" title="${esc(p)}">${esc(p.split("/").pop() || p)}</button>`).join("")}</div>` : ""}
-      <div class="picker"><div class="picker-path"><button type="button" class="btn small ghost" id="pk-up" aria-label="Up one folder">↑</button><span id="pk-path"></span></div>
+      <div class="picker"><div class="picker-path"><button type="button" class="btn small ghost" id="pk-up" aria-label="Up one folder" title="Up one folder">${ui.icon("arrow-up", 16)}</button><span id="pk-path"></span></div>
       <div class="picker-list" id="pk-list"></div></div>
       <details class="clone" id="cl"><summary>Clone from GitHub</summary>
         <input type="text" id="cl-q" placeholder="Search your repos, or paste owner/name" autocomplete="off" spellcheck="false" aria-label="Repo">
@@ -1809,7 +1831,7 @@ function schedulesView() {
   function render() {
     if (disposed) return;
     $("#sched-list").innerHTML = tasks.length ? `<div class="task-grid">${tasks.map(card).join("")}</div>`
-      : `<div class="empty">No scheduled tasks yet. <a href="#" id="sched-first">Create one</a>.</div>`;
+      : ui.emptyState({ title: "No scheduled tasks yet.", body: "A scheduled task sends its own chat a prompt on a timer, like a nightly test run.", action: ui.button({ label: "Create one", variant: "primary", id: "sched-first" }) });
   }
 
   async function load() {
@@ -1833,7 +1855,7 @@ function schedulesView() {
         loadSessions();
       } else if (b.dataset.ta === "edit") openTaskDialog(t, load);
       else if (b.dataset.ta === "delete") {
-        if (!confirm(`Delete "${t.name}"? Its session and conversation stay.`)) return;
+        if (!(await ui.confirm(`Delete "${t.name}"? Its session and conversation stay.`, { title: "Delete scheduled task", confirmLabel: "Delete", danger: true }))) return;
         await api(`/api/schedules/${t.id}`, { method: "DELETE" });
         tasks = tasks.filter((x) => x.id !== t.id);
         render();
@@ -2033,7 +2055,7 @@ function viewerView(params) {
   };
   let disposed = false, source = false, text = null;
 
-  setMain(`${topbar(name)}<div class="viewer">
+  setMain(`${topbar(name)}<h1 class="sr-only">${esc(name)}</h1><div class="viewer">
     <div class="viewer-bar">
       <button class="btn small ghost" data-v="back" title="Back">←</button>
       <div class="viewer-title"><b>${esc(name)}</b><span class="muted" title="${esc(path)}">${esc(dir)}</span></div>
@@ -2118,6 +2140,13 @@ function viewerView(params) {
           const p = localPath(img.getAttribute("src"), dir);
           if (p) img.setAttribute("src", `/api/files/view?path=${encodeURIComponent(p)}`);
         }
+        // The page already has its h1 (the file name), so the document's own become h2.
+        for (const h of tpl.content.querySelectorAll("h1")) {
+          const h2 = document.createElement("h2");
+          h2.className = "doc-title";
+          h2.append(...h.childNodes);
+          h.replaceWith(h2);
+        }
         body().innerHTML = `<article class="viewer-doc">${tpl.innerHTML}</article>`;
       } else if (kind === "table") {
         body().innerHTML = renderTable(text);
@@ -2160,7 +2189,7 @@ const pageRoutes = [];
 window.sidus = {
   api, esc, toast, fmt, level, state, topbar, setMain, toggleSide, loadSessions, loadOverview, copyWithToast,
   localPath, viewHref, fileLinks, uploadFile, openNewSession, liveStatus, sessionHref, STATUS_TEXT, renderSideNav: () => renderSideNav(),
-  renderSidebar, projectOptions, moveChat,
+  renderSidebar, projectOptions, moveChat, ui, loadAttention, phoneNeeds,
   registerRoute(pattern, view) { pageRoutes.push({ pattern, view }); },
 };
 
@@ -2170,18 +2199,41 @@ function renderSideNav() {
   const alert = a ? a.attention + a.failing : 0;
   const pm = state.pm;
   $("#new-session").textContent = `Message ${pm?.agent?.nick || "project manager"}`;
-  const board = pm?.planning ? [{ href: "#/board", label: "Board" }] : [];
-  const links = [{ href: "#/dashboard", label: "Dashboard" }, { href: "#/pm", label: pm?.agent?.nick || "Project manager" },
-    { href: "#/tasks", label: "Tasks", badge: pm?.needs_ok || 0, badgeTip: pm?.needs_ok ? `${pm.needs_ok} waiting for your OK` : "" },
-    ...board, { href: "#/projects", label: "Projects" }, { href: "#/context", label: "Context" }, { href: "#/memory", label: "Memory" }, { href: "#/activity", label: "Activity" }, { href: "#/costs", label: "Costs" }, { href: "#/insights", label: "Insights" }, { href: "#/conversations", label: "Conversations" },
+  const current = window.sidusNavigation.destination(location.hash || "#/");
+  const needs = window.sidusNavigation.waiting(state.attention).length + phoneNeeds();
+  const links = [
+    { href: "#/", label: "Inbox", badge: needs, badgeTip: `${needs} waiting for you` },
+    { href: "#/pm", label: "Chats" }, { href: "#/projects", label: "Work" },
     { href: "#/team", label: "Team", badge: alert, badgeTip: a ? agentsBadgeTip(a) : "" },
-    { href: "#/scheduled", label: "Scheduled tasks" }, { href: "#/phone", label: "Phone" }];
+    { href: "#/dashboard", label: "Insights" },
+  ];
+  const settings = $("#side-settings");
+  settings.classList.toggle("active", current === "Settings");
+  if (current === "Settings") settings.setAttribute("aria-current", "page"); else settings.removeAttribute("aria-current");
   nav.hidden = false;
   nav.innerHTML = links.map((l) => {
-    const active = location.hash === l.href || location.hash.startsWith(l.href + "/") || location.hash.startsWith(l.href + "?");
-    return `<a class="side-link${active ? " active" : ""}" href="${esc(l.href)}">${esc(l.label)}${l.badge
+    const active = current === l.label;
+    return `<a class="side-link${active ? " active" : ""}" href="${esc(l.href)}"${active ? ' aria-current="page"' : ""}>${esc(l.label)}${l.badge
       ? `<span class="side-badge" title="${esc(l.badgeTip)}">${l.badge}</span>` : ""}</a>`;
   }).join("");
+  const tabs = {
+    Chats: [{ href: "#/pm", label: pm?.agent?.nick || "Project manager" }, { href: "#/new", label: "Direct chat" }, { href: "#/pm/history", label: "History" }],
+    Work: [{ href: "#/projects", label: "Projects" }, { href: "#/tasks", label: "All tasks" }, { href: "#/scheduled", label: "Scheduled" }],
+    Team: [{ href: "#/team", label: "Team" }, { href: "#/conversations", label: "Conversations" }, { href: "#/context", label: "Context" }, { href: "#/memory", label: "Memory" }],
+    Insights: [{ href: "#/dashboard", label: "Overview" }, { href: "#/activity", label: "Activity" }, { href: "#/costs", label: "Costs" }, { href: "#/insights", label: "Insights" }],
+    Settings: [{ href: "#/settings", label: "Settings" }, { href: "#/phone", label: "Phone" }],
+  }[current] || [];
+  const tabNav = $("#dest-tabs");
+  tabNav.hidden = !tabs.length;
+  tabNav.setAttribute("aria-label", `${current} pages`);
+  // The longest match, so #/pm/history marks History and not the project manager as well.
+  const here = tabs.filter((l) => location.hash === l.href || location.hash.startsWith(l.href + "/") || location.hash.startsWith(l.href + "?"))
+    .sort((x, y) => y.href.length - x.href.length)[0];
+  const tabHtml = tabs.map((l) => `<a href="${l.href}"${l === here ? ' aria-current="page"' : ""}>${esc(l.label)}</a>`).join("");
+  if (tabNav.innerHTML !== tabHtml) tabNav.innerHTML = tabHtml;
+  const phone = $("#phone-tabs");
+  phone.hidden = document.body.classList.contains("chat-route");
+  phone.innerHTML = links.map((l) => `<a href="${l.href}"${current === l.label ? ' aria-current="page"' : ""}>${l.label}${l.badge ? ` <b>${l.badge}</b>` : ""}</a>`).join("");
 }
 function agentsBadgeTip(a) {
   const parts = [];
@@ -2198,6 +2250,8 @@ async function boot() {
   try {
     state.me = await api("/api/me");
   } catch { return; }
+  // The Inbox and other pages are in scripts after this one.
+  if (document.readyState === "loading") await new Promise((r) => document.addEventListener("DOMContentLoaded", r, { once: true }));
   $("#login").hidden = true;
   $("#app").hidden = false;
   if (takeQuery("oidc") === "linked") toast("Sign-in provider linked");

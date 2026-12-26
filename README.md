@@ -2,6 +2,8 @@
 
 Sidus (formerly Hangar) is a self-hosted web UI for [Claude Code](https://docs.claude.com/en/docs/claude-code/overview) and OpenAI's [Codex CLI](https://github.com/openai/codex). Every session runs in tmux, so it keeps going when you close the browser, and you can reopen it from your laptop, phone, or tablet. It works with your Claude or ChatGPT plan (no API keys) or local models through Ollama or llama.cpp.
 
+> **The new interface is still under development.** Some pages are not finished.
+
 ![Studio dashboard in demo mode](docs/studio.png)
 
 **Start here:** [Install with Docker](#docker) · [Use it from your phone](#reach-it-from-other-devices) · [How it works](docs/how-it-works.md)
@@ -13,7 +15,8 @@ If Sidus is useful to you, [star the repository](https://github.com/PresWiFi/sid
 - **Chats.** Message the project manager, who answers or hands work to other agents, or start a direct chat with Claude. Questions, permission requests and plans show up as cards you answer in the chat. Underneath, each chat is the real `claude` CLI in tmux, and its live terminal is one tab away.
 - **Every session in a sidebar**, titled automatically and searchable. Send a message to a stopped one to continue it.
 - **Resume or fork** any past Claude Code or Codex conversation. Running sessions come back after a restart.
-- **Studio dashboard**: a live 3D office showing who is working, blocked or waiting on you (a status list on phones), with your Claude and ChatGPT plan limits, when they reset, and daily token activity. `#/dashboard?demo` shows it with made-up data.
+- **Inbox**: what waits on you (approvals, merges, questions, blocked tasks) and what is running, in one list. The other pages are **Chats**, **Work** (projects, tasks, scheduled), **Team**, **Insights** and **Settings**.
+- **Studio dashboard** (Insights > Overview): a live 3D office showing who is working, blocked or waiting on you (a status list on phones), with your Claude and ChatGPT plan limits, when they reset, and daily token activity. `#/dashboard?demo` shows it with made-up data.
 - **Works on phones**, with a key bar (Esc, Shift+Tab, arrows, Ctrl+C) and a compose box.
 - **Scheduled work**: give cron jobs and recurring briefs to Team members: each run's result and output, what was reported, and what needs you. Script runs use no tokens. See [docs/agents.md](docs/agents.md).
 - **Phone**: notifications on your phone when a session is waiting for you, an agent needs you, or a script says so. Reply from the phone. Through the phone app (end-to-end encrypted over a relay) or a Telegram bot; Sidus stays off the internet. See [docs/phone.md](docs/phone.md).
@@ -23,7 +26,11 @@ If Sidus is useful to you, [star the repository](https://github.com/PresWiFi/sid
 - **File viewer**: file paths the agents mention in transcripts open in Sidus. Markdown is formatted, HTML pages run in a sandbox, and images, PDFs, CSV tables and code are shown as they are.
 - **One owner account**, with optional SSO (Authentik, Microsoft, Google, Keycloak, Duo, or any OpenID Connect provider).
 
-| Session terminal | Transcript | Phone |
+| Inbox | Project board (planning on) | Team |
+|---|---|---|
+| ![Inbox](docs/inbox.png) | ![Board](docs/work.png) | ![Team](docs/team.png) |
+
+| Session terminal | Chat | Phone |
 |---|---|---|
 | ![Terminal](docs/terminal.png) | ![Transcript](docs/transcript.png) | ![Phone](docs/phone.png) |
 
@@ -85,8 +92,9 @@ Sidus asks after setup; you can also do it later in **Settings**.
 
 - **Claude**: click **Sign in with Claude** and paste back the code claude.ai shows. Uses your Pro or Max plan.
 - **ChatGPT**: Sidus downloads Codex for you, then shows a device code to enter. First turn on **device code sign-in** in ChatGPT under **Settings > Security**.
+- **Gemini** (workers only): install Google's Antigravity CLI and run `agy login --no-browser`. [Details](docs/how-it-works.md#gemini-workers).
 - **Local models**: Ollama and llama.cpp servers on this machine are found automatically. For another machine, pick the type and enter its address. Ollama must listen with `OLLAMA_HOST=0.0.0.0`; start `llama-server` with `--host 0.0.0.0` and at least 32k context (`-c 65536`).
-- **GitHub**: click **Sign in with GitHub** and enter the code on GitHub, or paste a token with the `repo`, `read:org`, and `workflow` scopes. Then use **New session > Clone from GitHub** to clone a repo.
+- **GitHub**: click **Sign in with GitHub** and enter the code on GitHub, or paste a token with the `repo`, `read:org`, and `workflow` scopes. To clone a repo, open **Direct chat with Claude**, then **More options > Clone from GitHub**.
 
 ## Reach it from other devices
 

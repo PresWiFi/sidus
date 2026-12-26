@@ -3,6 +3,8 @@
 Standard library only, like db.py."""
 from __future__ import annotations
 
+import os
+
 from . import goals
 from .db import DB, OPEN, reviewed_task
 
@@ -29,7 +31,27 @@ def column(t: dict, reviews: list[dict] = ()) -> str:
     return "done"
 
 
-def cards(d: DB) -> list[dict]:
+def resolver(d: DB, projects: list[dict]):
+    """A function giving the project id of a task or backlog item, or None. A backlog item's own project comes first,
+    then the project of its milestone's goal. For a task it is the other way round: the goal, then the project of the
+    backlog item it handed out. A task without either belongs to the deepest project folder holding its
+    cwd. A project that no longer exists counts as none."""
+    ids = {p["id"] for p in projects}
+    of_goal = {g["id"]: g["project_id"] for g in goals.goals(d)}
+    of_milestone = {m["id"]: of_goal.get(m["goal"]) for m in d.q("SELECT id, goal FROM milestones")}
+    folders = sorted(((p["folder"].rstrip("/"), p["id"]) for p in projects if p["folder"]), key=lambda x: -len(x[0]))
+
+    def project_of(item: dict) -> int | None:
+        own, goal = item.get("project_id"), of_milestone.get(item.get("milestone"))
+        for pid in (goal, own) if "cwd" in item else (own, goal):
+            if pid in ids:
+                return pid
+        cwd = os.path.normpath(item["cwd"]) if item.get("cwd") else ""
+        return next((pid for folder, pid in folders if cwd == folder or cwd.startswith(folder + "/")), None)
+    return project_of
+
+
+def cards(d: DB, projects: list[dict] = ()) -> list[dict]:
     """Backlog items and tasks. Reviews and tests are inside their task, and a retried task is left out unless it
     still has a branch to deal with. Script runs are left out, as in db.tasks()."""
     tasks = sorted(d.tasks(limit=100_000), key=lambda t: t["id"])
@@ -50,17 +72,25 @@ def cards(d: DB) -> list[dict]:
 
     nicks = {a["id"]: a["nick"] for a in d.agents()}
 
+    project_of = resolver(d, projects)
+
     def view(t: dict, reviews: list[dict] = ()) -> dict:
         return {k: t[k] for k in ("id", "title", "status", "milestone", "priority", "due", "verdict")} | {
-            "type": "task", "column": column(t, reviews), "agent": nicks.get(t["agent"], t["agent"])}
+            "type": "task", "project": project_of(t), "column": column(t, reviews), "agent": nicks.get(t["agent"], t["agent"])}
 
-    out = [{"type": "backlog", "id": x["id"], "title": x["text"], "column": "planned",
+    out = [{"type": "backlog", "id": x["id"], "title": x["text"], "column": "planned", "project": project_of(x),
             "milestone": x["milestone"], "priority": x["priority"], "due": x["due"]} for x in d.backlog()]
     out += [view(t, under.get(t["id"], [])) | {"reviews": [view(r) for r in under.get(t["id"], [])]}
             for t in reversed(top)]
     return sorted(out, key=lambda c: c["priority"])   # stable: newest tasks first within a priority
 
 
-def board(d: DB) -> dict:
-    return {"columns": [list(c) for c in COLUMNS], "cards": cards(d),
+def board(d: DB, projects: list[dict] = (), project: str = "") -> dict:
+    """project: a project id, "none" for work in no project, or empty for everything. Goals are not filtered: the
+    cards' milestone menus need them all."""
+    out = cards(d, projects)
+    if project:
+        want = None if project == "none" else int(project)
+        out = [c for c in out if c["project"] == want]
+    return {"columns": [list(c) for c in COLUMNS], "cards": out,
             "goals": [g | {"milestones": goals.milestones(d, g["id"])} for g in goals.goals(d)]}

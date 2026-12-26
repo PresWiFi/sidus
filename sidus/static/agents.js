@@ -1,7 +1,8 @@
 /* Scheduled tasks: the lists on the Team pages (team.js), the New/Edit dialog, and a task's own page with its runs.
    Reads /api/agents; polls only while a page is open and visible. */
 (() => {
-  const { api, esc, toast, fmt, topbar, setMain, viewHref } = window.sidus;
+  const { api, esc, toast, fmt, topbar, setMain, viewHref, ui } = window.sidus;
+  const confirmAsk = (msg, opts) => (ui ? ui.confirm(msg, opts) : Promise.resolve(confirm(msg)));
 
   const STATE_TEXT = { running: "Running", ok: "OK", failed: "Failing", paused: "Paused", blocked: "Blocked", new: "Not run yet" };
   const RUN_TEXT = { running: "Running", ok: "OK", failed: "Failed", lost: "Lost", blocked: "Blocked" };
@@ -38,8 +39,8 @@
     if (link.startsWith("/")) return `<a href="${esc(viewHref(link))}">Open</a>`;
     return "";
   };
-  const pill = (level) => `<span class="ag-pill ag-${esc(level)}">${esc(LEVEL_TEXT[level] || level)}</span>`;
-  const runPill = (status) => `<span class="ag-pill ag-run-${esc(status)}">${esc(RUN_TEXT[status] || status)}</span>`;
+  const pill = (level) => (ui ? ui.statusBadge(level, LEVEL_TEXT[level] || level) : `<span class="ag-pill ag-${esc(level)}">${esc(LEVEL_TEXT[level] || level)}</span>`);
+  const runPill = (status) => (ui ? ui.statusBadge(status, RUN_TEXT[status] || status) : `<span class="ag-pill ag-run-${esc(status)}">${esc(RUN_TEXT[status] || status)}</span>`);
 
   function lastRunText(a) {
     if (a.running) return `<span class="ag-ok">Running</span> <span class="muted">for ${esc(dur(a.running.started))}</span>`;
@@ -128,7 +129,7 @@
   const ownedBy = (data, owner) => data.agents.filter((a) => a.owner === owner);
   function jobList(data, owner) {
     const list = ownedBy(data, owner).sort((a, b) => a.group.localeCompare(b.group) || a.title.localeCompare(b.title));
-    return `<div class="sj-list"><div class="sj-title"><h3>Scheduled tasks</h3>
+    return `<div class="sj-list"><div class="sj-title"><h2>Scheduled tasks</h2>
         <button class="btn small ghost" data-aa="new" data-owner="${esc(owner)}">New</button></div>
       ${list.map((a) => jobRow(a, data.needs)).join("") || `<p class="dim">None</p>`}</div>`;
   }
@@ -426,7 +427,7 @@
         return true;
       }
       if (act === "forget") {
-        if (!confirm(`Delete ${name}? Its schedule, runs, output and events are deleted.`)) return true;
+        if (!(await confirmAsk(`Delete ${name}? Its schedule, runs, output and events are deleted.`, { title: "Delete scheduled task", confirmLabel: "Delete", danger: true }))) return true;
         await api(`/api/agents/a/${encodeURIComponent(name)}`, { method: "DELETE" });
         location.hash = ownerHref(data.agent?.owner);
         return true;

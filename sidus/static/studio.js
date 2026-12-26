@@ -82,7 +82,7 @@
     const panel = document.createElement("aside");
     panel.className = "st-panel";
     panel.hidden = true;
-    panel.innerHTML = `<button class="icon-btn st-close" aria-label="Close">✕</button><div class="st-info"></div><pre class="st-term" hidden></pre>`;
+    panel.innerHTML = `${window.sidus.ui.iconButton({ icon: "close", ariaLabel: "Close", title: "Close", className: "st-close" })}<div class="st-info"></div><pre class="st-term" hidden></pre>`;
     root.append(panel);
     const info = panel.querySelector(".st-info"), term = panel.querySelector(".st-term");
 

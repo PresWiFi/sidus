@@ -93,7 +93,7 @@
           const b = button(label, async () => {
             const why = state === "redacted" ? window.prompt("Reason for redacting this record?", "") : "";
             if (state === "redacted" && why === null) return;
-            if (state === "redacted" && !window.confirm("Permanently erase this record's text and search copies?")) return;
+            if (state === "redacted" && !(await window.sidus.ui.confirm("Permanently erase this record's text and search copies?", { title: "Redact record", confirmLabel: "Erase", danger: true }))) return;
             b.disabled = true;
             let message = `Record ${state}`, failed = false;
             try { await api(`/api/pm/memory/${r.id}/state`, { method: "PATCH", body: { state, why } }); }

@@ -48,7 +48,7 @@ def state() -> dict:
 
     live = {s["name"]: s for s in tmux.list_sessions()}
     status = {name: _status(s) for name, s in live.items()
-              if s["agent"] != "opencode" and (s["claude"] or s["agent"] in ("claude", "codex"))}
+              if s["agent"] not in ("opencode", "gemini") and (s["claude"] or s["agent"] in ("claude", "codex"))}
 
     def task(t: dict) -> dict:
         tab = t["session"] if t["session"] in live else None

@@ -18,7 +18,7 @@ SERVER = {"id": "z", "name": "ZOMBIE", "url": "http://zombie:11434", "kind": "ol
 
 def test_registry():
     ids = list(adapters.adapters())
-    assert ids == ["claude", "codex", "local", "openrouter", "opencode", "gemini"]
+    assert ids == ["claude", "codex", "gemini", "local", "openrouter", "opencode"]
     for a in adapters.adapters().values():
         assert a.label and adapters.for_cli(a.cli).id == a.cli      # its CLI has an adapter of its own
     with pytest.raises(ValueError):
@@ -70,7 +70,8 @@ def test_new_platform_is_one_module(env, monkeypatch):
     assert out["claude_id"] == "conv-1" and "NOVA=1" in new and new[-1].startswith("nova --go 'hi there';")
 
 
-def test_stub_stays_off(tmp_path):
+def test_stub_stays_off(tmp_path, monkeypatch):
+    monkeypatch.setattr(adapters.get("gemini"), "stub", True)
     d = pmdb.DB(tmp_path / "pm.db")
     d.add_agent("gem", {"adapter": "gemini", "enabled": False})
     with pytest.raises(ValueError, match="isn't available yet"):
@@ -234,7 +235,7 @@ def pm(tmp_path, monkeypatch):
 
 def test_api_worker_config(client, pm):
     r = client.get("/api/pm/agents").json()
-    assert {a["id"]: a["stub"] for a in r["adapters"]}["gemini"] is True
+    assert {a["id"]: a["stub"] for a in r["adapters"]}["gemini"] is False
     a = client.post("/api/pm/agents", json={"id": "nova", "nick": "Nova", "adapter": "local", "enabled": False}).json()
     assert a["adapter"] == a["tier"] == "local" and not a["enabled"]
     ok = client.patch("/api/pm/agents/nova", json={"folders": [str(WORKSPACE), " "], "max_tasks": 3})

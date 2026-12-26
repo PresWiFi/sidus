@@ -60,14 +60,15 @@
   </div>
 
   <div id="app" class="app" hidden>
+    <a class="skip-link" href="#main">Skip to main content</a>
     <aside id="sidebar" class="sidebar" aria-label="Chats">
       <div class="side-head">
         <a href="#/" class="brand"><span class="logo" aria-hidden="true"></span><span>Sidus</span></a>
-        <button class="icon-btn only-mobile" id="close-side" aria-label="Close menu">✕</button>
+        <button class="icon-btn only-mobile" id="close-side" aria-label="Close menu" title="Close menu"><svg class="ui-ic" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg></button>
       </div>
       <button class="btn primary wide" id="new-session">Message project manager</button>
       <a class="side-direct" href="#/new" title="A separate chat with Claude, without the project manager">Direct chat with Claude</a>
-      <nav id="side-nav" class="side-nav" aria-label="Pages" hidden></nav>
+      <nav id="side-nav" class="side-nav" aria-label="Destinations" hidden></nav>
       <div class="search">
         <input id="search" type="search" placeholder="Search chats" aria-label="Search chats" autocomplete="off">
       </div>
@@ -77,22 +78,28 @@
       </div>
       <nav id="session-list" class="session-list"></nav>
       <div id="side-foot" class="side-foot"></div>
+      <a id="side-settings" class="side-link" href="#/settings">Settings</a>
     </aside>
     <div id="scrim" class="scrim" hidden></div>
-    <main id="main" class="main"></main>
+    <nav id="dest-tabs" class="dest-tabs" aria-label="Inbox pages" hidden></nav>
+    <main id="main" class="main" tabindex="-1"></main>
+    <nav id="phone-tabs" class="phone-tabs" aria-label="Destinations" hidden></nav>
   </div>
 
   <div id="tooltip" class="tooltip" role="tooltip" hidden></div>
   <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
   <dialog id="dialog" class="dialog"></dialog>
+  <dialog id="confirm-dialog" class="dialog"></dialog>
 
   <script src="/static/vendor/xterm.js"></script>
   <script src="/static/vendor/addon-fit.js"></script>
   <script src="/static/vendor/addon-web-links.js"></script>
   <script src="/static/vendor/marked.min.js"></script>
   <script src="/static/vendor/purify.min.js"></script>
+  <script src="/static/ui.js"></script>
+  <script src="/static/navigation.js"></script>
   <script src="/static/studio.js"></script>
-  <script src="/static/app.js?v=17"></script>
+  <script src="/static/app.js?v=18"></script>
   <script src="/static/projects.js"></script>
   <script src="/static/context.js"></script>
   <script src="/static/agents.js"></script>
@@ -108,6 +115,7 @@
   <script src="/static/conversations.js"></script>
   <script src="/static/memory.js"></script>
   <script src="/static/chat.js"></script>
+  <script src="/static/inbox.js"></script>
   <script src="/static/pmchat.js"></script>
 </body>
 </html>

@@ -353,7 +353,8 @@ async def list_tasks(status: str = "", limit: int = 200):
             policy.void_damage(db(), t)
             policy.void_check(db(), t)
         tasks = pick()
-        return {"tasks": [_shown(t) | _reviews(t) | {"threads": talk.get(t["id"], []),
+        project_of = board.resolver(db(), store.projects())
+        return {"tasks": [_shown(t) | _reviews(t) | {"project": project_of(t),"threads": talk.get(t["id"], []),
                                         "merge_refusal": _merge_refusal(t)} for t in tasks], **db().limits()}
     return await _run(read)
 
@@ -385,7 +386,8 @@ async def get_task(task_id: int):
             policy.void_damage(db(), t)
             policy.void_check(db(), t)
             t = db().task(task_id)
-        return t and _shown(t) | _reviews(t) | {"merge_refusal": _merge_refusal(t)}
+        return t and _shown(t) | _reviews(t) | {"merge_refusal": _merge_refusal(t),
+                                               "project": board.resolver(db(), store.projects())(t)}
     t = await _run(read)
     if not t:
         raise HTTPException(404, "No such task")
@@ -465,16 +467,26 @@ async def retry_task(task_id: int):
 
 class BacklogIn(BaseModel):
     text: str
+    project_id: int | None = None
+
+
+def _check_project(project_id: int | None) -> None:
+    if project_id is not None and not store.project(project_id):
+        raise HTTPException(400, f"Project {project_id} doesn't exist.")
 
 
 @router.get("/backlog")
 async def list_backlog():
-    return {"backlog": [_shown(x) for x in await _run(db().backlog)]}
+    def read() -> list[dict]:
+        project_of = board.resolver(db(), store.projects())
+        return [_shown(x) | {"project": project_of(x)} for x in db().backlog()]
+    return {"backlog": await _run(read)}
 
 
 @router.post("/backlog")
 async def add_backlog(body: BacklogIn):
-    return _shown(await _run(db().add_backlog, body.text))
+    _check_project(body.project_id)
+    return _shown(await _run(lambda: db().add_backlog(body.text, project_id=body.project_id)))
 
 
 @router.delete("/backlog/{item_id}")
@@ -613,6 +625,7 @@ class MilestoneIn(BaseModel):
 
 
 class PlanIn(BaseModel):
+    project_id: int | None = None   # backlog items only
     milestone: int | None = None
     priority: int | None = None
     due: str | None = None
@@ -687,8 +700,10 @@ async def undo_template(application_id: int):
 
 
 @router.get("/board")
-async def get_board():
-    return await _plan(lambda: board.board(db()) | {"inbox": hooks.inbox(db())})
+async def get_board(project: str = ""):
+    if project and project != "none" and not (project.isascii() and project.isdigit()):
+        raise HTTPException(400, "project is a project id or \"none\".")
+    return await _plan(lambda: board.board(db(), store.projects(), project) | {"inbox": hooks.inbox(db())})
 
 
 class InboxIn(BaseModel):
@@ -749,6 +764,7 @@ async def plan_task(task_id: int, body: PlanIn):
 
 @router.patch("/backlog/{item_id}")
 async def plan_backlog(item_id: int, body: PlanIn):
+    _check_project(body.project_id)
     return await _plan(lambda: db().set_plan("backlog", item_id, body.model_dump(exclude_unset=True)))
 
 

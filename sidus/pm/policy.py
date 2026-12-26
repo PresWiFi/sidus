@@ -514,7 +514,7 @@ def _sandboxed(r, t: dict, command: str, base: Path, checkout, what: str = "test
                 sandbox.configure_limits(box, limits["task_memory_mb"], limits["task_cpu_percent"], r.d)
         if limits["network_limits"]:   # no exceptions: tests need neither Sidus nor a model
             sandbox.limit_network(box, log=Path(r.data_dir).resolve() / "pm" / "tasks" / f"task-{t['id']}" / "net.log")
-        for p in (Path(r.data_dir).resolve(), settings.claude_dir, settings.codex_home, Path.home() / ".ssh",
+        for p in (Path(r.data_dir).resolve(), settings.claude_dir, settings.codex_home, settings.gemini_home, Path.home() / ".ssh",
                   Path.home() / ".config", settings.homelab_ssh, settings.homelab_full_ssh):
             box.hide(p)
         box.ro(worktrees.common_dir(t))

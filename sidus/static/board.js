@@ -19,8 +19,14 @@
     return `<span class="bd-progress"><progress max="${counted.length || 1}" value="${done}" aria-label="Progress"></progress> ${done} of ${counted.length} done</span>`;
   };
 
-  function boardView() {
-    setMain(`${topbar("Board")}<div class="scroll"><div class="page tm-page bd-page" id="bd"><p class="muted">Loading…</p></div></div>`);
+  /* Draws into #bd, which the project page provides. project: a project id, "none", or nothing for all work. */
+  function boardView(project) {
+    if (!project) setMain(`${topbar("Board")}<div class="scroll"><div class="page tm-page bd-page" id="bd"><p class="muted">Loading…</p></div></div>`);
+    const url = `/api/pm/board${project ? `?project=${project}` : ""}`;
+    const title = project ? "" : `<div class="page-head"><h1>Board</h1></div>`;
+    const projects = () => state.projects || [];
+    const inProject = (g) => !project || (project === "none" ? !projects().some((p) => p.id === g.project_id) : g.project_id === Number(project));
+    const scoped = () => data.goals.filter(inProject);
     let disposed = false, data = null, drawn = "", allDone = false, sprint = "";
     try { sprint = localStorage.getItem(KEY) || ""; } catch {}
     const root = () => document.getElementById("bd");
@@ -36,9 +42,11 @@
       // don't redraw under someone's hands
       if (data && document.querySelector("#dialog[open]")) return;
       let next;
-      try { next = await api("/api/pm/board"); }
+      try { next = await api(url); }
       catch (e) {
-        if (!disposed) { drawn = ""; root().innerHTML = `<p>${e.message === "Not found" ? `Planning is off. Turn it on in <a href="#/settings">Settings</a> under Automation.` : esc(e.message)}</p>`; }
+        if (!disposed) { drawn = ""; root().innerHTML = title + (e.message === "Not found"
+          ? `<div class="ui-empty"><p class="ui-empty-title">Planning is off</p><p class="ui-empty-body">The board shows this project's work in columns. Turn planning on in <a href="#/settings">Settings</a> under Automation.</p></div>`
+          : `<p>${esc(e.message)}</p>`); }
         return;
       }
       if (disposed) return;
@@ -56,6 +64,7 @@
         <span class="muted">${esc(meta.join(" · "))}</span>
         ${reviews ? `<ul class="bd-reviews">${reviews}</ul>` : ""}
         <div class="bd-picks">
+          ${c.type === "backlog" ? `<select data-field="project_id" aria-label="Project of ${name}">${options([["", "No project"], ...projects().map((p) => [p.id, p.name])], c.project)}</select>` : ""}
           <select data-field="milestone" aria-label="Milestone of ${name}">${options(picks, c.milestone)}</select>
           <select data-field="priority" aria-label="Priority of ${name}">${options(Object.entries(PRIORITY), c.priority)}</select>
         </div></li>`;
@@ -98,9 +107,9 @@
     }
 
     function draw(force = false) {
-      const all = milestones();
-      if (sprint && sprint !== "none" && !all.some((m) => String(m.id) === sprint)) sprint = "";
-      const json = JSON.stringify([data, sprint, allDone]);
+      const all = milestones(), goals = scoped(), mine = all.filter((m) => goals.some((g) => g.id === m.goal));
+      if (sprint && sprint !== "none" && !mine.some((m) => String(m.id) === sprint)) sprint = "";
+      const json = JSON.stringify([data, sprint, allDone, projects()]);
       if (!force && (json === drawn || isOpen(document.activeElement))) return;   // an open menu would close
       drawn = json;
       const held = document.activeElement?.closest?.("#bd");
@@ -113,19 +122,20 @@
       const picks = [["", "No milestone"], ...all.map((m) => [m.id, `${m.goalTitle} / ${m.title}${m.status === "open" ? "" : ` (${PLAN[m.status]})`}`])];
       const shown = data.cards.filter((c) => inSprint(c, sprint));
       const edit = (kind, id, label) => `<button class="btn small ghost" type="button" data-edit="${kind}" data-item="${id}" aria-label="Edit ${esc(label)}">Edit</button>`;
-      const goalList = data.goals.map((g) => `<li><div class="bd-row"><b>${esc(g.title)}</b><span class="muted">${esc(PLAN[g.status])}${g.due ? ` · due ${esc(g.due)}` : ""}</span>${edit("goal", g.id, `goal ${g.title}`)}</div>
+      const goalList = goals.map((g) => `<li><div class="bd-row"><b>${esc(g.title)}</b><span class="muted">${esc(PLAN[g.status])}${g.due ? ` · due ${esc(g.due)}` : ""}</span>${edit("goal", g.id, `goal ${g.title}`)}</div>
         <ul>${g.milestones.map((m) => `<li class="bd-row"><span>${esc(m.title)}</span><span class="muted">${esc(PLAN[m.status] + dates(m))}</span>${progress(data.cards.filter((c) => inSprint(c, String(m.id))))}${edit("milestone", m.id, `milestone ${m.title}`)}</li>`).join("")}</ul></li>`).join("");
       drawing = true;   // replacing a focused menu isn't leaving it
-      root().innerHTML = `<div class="page-head"><h1>Board</h1></div>
+      root().innerHTML = `${title}
         <div class="bd-bar">
-          <label>Sprint <select id="bd-sprint">${options([["", "All work"], ["none", "No milestone"], ...all.map((m) => [m.id, `${m.goalTitle} / ${m.title}${dates(m)}`])], sprint)}</select></label>
+          <label>Sprint <select id="bd-sprint">${options([["", "All work"], ["none", "No milestone"], ...mine.map((m) => [m.id, `${m.goalTitle} / ${m.title}${dates(m)}`])], sprint)}</select></label>
           ${progress(shown)}
           <button class="btn small" type="button" id="bd-new-goal" data-edit="goal">New goal</button>
-          <button class="btn small" type="button" id="bd-new-milestone" data-edit="milestone"${data.goals.length ? "" : " disabled"}>New milestone</button>
+          <button class="btn small" type="button" id="bd-new-milestone" data-edit="milestone"${goals.length ? "" : " disabled"}>New milestone</button>
         </div>
-        <details class="ag-card bd-goals"${goalsOpen ? " open" : ""}><summary>Goals and milestones <span class="muted">${data.goals.length}</span></summary>
-          <ul class="bd-goal-list">${goalList || `<li class="muted">No goals yet.</li>`}</ul></details>
+        <details class="ag-card bd-goals"${goalsOpen ? " open" : ""}><summary>Goals and milestones <span class="muted">${goals.length}</span></summary>
+          <ul class="bd-goal-list">${goalList || `<li class="muted">No goals yet. A goal with milestones groups tasks into sprints: add one with New goal.</li>`}</ul></details>
         ${inbox(data.inbox)}
+        ${data.cards.length ? "" : `<div class="ui-empty"><p class="ui-empty-title">Nothing on this board</p><p class="ui-empty-body">Backlog items and tasks of this project appear here.</p><div class="ui-empty-act"><a class="btn small" href="#/${project ? `projects/${project}/` : ""}tasks">Add to the backlog</a></div></div>`}
         <div class="bd-cols">${data.columns.map(([id, label]) => {
           const list = shown.filter((c) => c.column === id);
           const cut = id === "done" && !allDone ? list.slice(0, SHOWN) : list;
@@ -145,10 +155,11 @@
       const item = (goal ? data.goals : milestones()).find((x) => x.id === id) || { status: "open", priority: 2 };
       const dlg = document.querySelector("#dialog");
       const date = (name, label) => `<label>${label}<input type="date" name="${name}" value="${esc(item[name] || "")}"></label>`;
-      const open = data.goals.find((g) => g.status === "open") || data.goals[0];
+      const open = scoped().find((g) => g.status === "open") || scoped()[0];
       dlg.innerHTML = `<form class="tm-form" method="dialog"><h2>${id ? "Edit" : "New"} ${kind}</h2>
-        ${goal ? "" : `<label>Goal<select name="goal">${options(data.goals.map((g) => [g.id, g.title]), item.goal ?? open?.id)}</select></label>`}
+        ${goal ? "" : `<label>Goal<select name="goal">${options((id ? data.goals : scoped()).map((g) => [g.id, g.title]), item.goal ?? open?.id)}</select></label>`}
         <label>Title<input name="title" maxlength="200" required value="${esc(item.title || "")}"></label>
+        ${goal ? `<label>Project<select name="project_id">${options([["", "No project"], ...projects().map((p) => [p.id, p.name])], id ? item.project_id : project === "none" ? "" : project)}</select></label>` : ""}
         <label>Note<textarea name="note" rows="3" maxlength="10000">${esc(item.note || "")}</textarea></label>
         ${goal ? "" : date("starts", "Starts")}${date("due", "Due")}
         <label>Priority<select name="priority">${options(Object.entries(PRIORITY), item.priority)}</select></label>
@@ -162,7 +173,7 @@
         const body = Object.fromEntries(new FormData(f));
         body.priority = Number(body.priority);
         for (const k of ["starts", "due"]) if (k in body) body[k] = body[k] || null;
-        if (!goal) body.goal = Number(body.goal);
+        if (goal) body.project_id = Number(body.project_id) || null; else body.goal = Number(body.goal);
         try {
           await api(`/api/pm/${kind}s${id ? `/${id}` : ""}`, { method: id ? "PATCH" : "POST", body });
           dlg.close(); toast("Saved"); load();
@@ -191,7 +202,7 @@
         await api(`/api/pm/${path}`, { method: "PATCH", body: { [el.dataset.field]: el.value ? Number(el.value) : null } });
         toast("Saved");
       } catch (ex) { toast(ex.message, 6000); }
-      try { data = await api("/api/pm/board"); } catch { return; }
+      try { data = await api(url); } catch { return; }
       if (!disposed) draw(true);
     }
     function onKey(e) {
@@ -222,8 +233,8 @@
     root().addEventListener("focusout", onLeave);
     const timer = setInterval(() => { if (!document.hidden) load(); }, 10000);
     load();
-    return { dispose() { disposed = true; clearInterval(timer); } };
+    return { onSessions() { if (data && !disposed) draw(); }, dispose() { disposed = true; clearInterval(timer); } };
   }
 
-  window.sidus.registerRoute(/^#\/board$/, boardView);
+  window.sidus.boardView = boardView;   // #/board itself redirects to the projects
 })();

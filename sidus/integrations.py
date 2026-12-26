@@ -20,12 +20,12 @@ from starlette.datastructures import Headers
 from starlette.requests import ClientDisconnect
 from starlette.responses import JSONResponse
 
-from . import __version__, chat, store, tmux
+from . import __version__, chat, projects as projects_mod, store, tmux
 from .agents import api as jobs
 from .codex_sessions import codex_index
 from .config import settings
 from .notify.telegram import scrub
-from .pm import api as pm_api, db as pmdb, hires, hooks, threads
+from .pm import api as pm_api, db as pmdb, deploy_request, hires, hooks, threads
 from .sessions import index
 
 PREFIX = "sidus_int_"
@@ -210,20 +210,23 @@ def _session(log: dict, live: dict | None, meta: dict, answer: list[dict]) -> di
             "archived": bool(meta.get("archived"))}
 
 
-def sessions_view(limit: int = 200) -> list[dict]:
-    """Open sessions first, then the latest closed ones."""
+def sessions_view(limit: int = 200, tmux_names: bool = False) -> list[dict]:
+    """Open sessions first, then the latest closed ones. `tmux_names` is for the web sign-in only."""
     logs = {s["id"]: s for s in index.list() + codex_index.list()}
     meta, live = store.all_meta(), tmux.list_sessions()
     answer = _answer_tasks()
     out = [_session(logs.get(t["claude_id"], {}), t, meta.get(t["claude_id"], {}), answer) for t in live]
+    if tmux_names:
+        out = [{**s, "tmux": t["name"]} for s, t in zip(out, live)]
     shown = {t["claude_id"] for t in live}
     closed = sorted((s for s in logs.values() if s["id"] not in shown), key=lambda s: -(s["updated"] or 0))
     out.sort(key=lambda s: -(s["updated"] or 0))
     return (out + [_session(s, None, meta.get(s["id"], {}), answer) for s in closed[:max(0, limit - len(out))]])[:limit]
 
 
-def attention_view() -> list[dict]:
-    """What waits on the owner, newest first. Says what and where, not the question's text."""
+def attention_view(owner: bool = False) -> list[dict]:
+    """What waits on the owner, newest first. Says what and where, not the question's text.
+    `owner` (the web Inbox, never a token) adds the tmux name of a waiting session, and links one without an id."""
     d = pm_api.db()
     out = []
 
@@ -234,9 +237,13 @@ def attention_view() -> list[dict]:
             title = ANSWER_TITLE
         out.append({"kind": kind, "id": id_, "title": _clean(title), "since": since, "link": link})
 
-    for s in sessions_view(1000):
+    for s in sessions_view(1000, tmux_names=owner):
         if s["state"] == "waiting":
-            add("session", s["id"], s["title"], s["updated"], f"#/s/{s['id']}" if s["id"] else "#/")
+            name = s.get("tmux")
+            link = f"#/s/{s['id']}" if s["id"] else f"#/t/{name}" if name else "#/"
+            add("session", s["id"], s["title"], s["updated"], link)
+            if name:
+                out[-1]["tmux"] = name
     for t in d.tasks("needs_ok", 1000):
         add("task_approval", t["id"], t["title"], t["created"], f"#/tasks/{t['id']}")
     for t in d.tasks("needs_you", 1000):
@@ -247,7 +254,7 @@ def attention_view() -> list[dict]:
             add("merge", t["id"], t["title"], t["finished"], f"#/tasks/{t['id']}")
     for h in hires.listing(d):
         if h["status"] == "owner":
-            add("hire", h["id"], h["role"], h["reviewed"] or h["created"], "#/team")
+            add("hire", h["id"], h["role"], h["reviewed"] or h["created"], "#/tasks")
     for t in threads.listing(d):
         if t["needs_you"]:
             add("question", t["id"], "A question for you", t["updated"], f"#/conversations/{t['id']}")
@@ -257,6 +264,90 @@ def attention_view() -> list[dict]:
         for r in jobs.failing():
             add("job_failing", r["id"], r["agent"], r["ended"] or r["started"], f"#/job/{r['agent']}")
     return sorted(out, key=lambda i: -(i["since"] or 0))
+
+
+def inbox_view() -> list[dict]:
+    """The web Inbox: attention_view, plus failed tasks nobody has retried and a deploy waiting for a click."""
+    d = pm_api.db()
+    out = attention_view(owner=True)
+    tasks = d.tasks(None, 1000)
+    retried = {t["retry_of"] for t in tasks}
+    out += [{"kind": "task_failed", "id": t["id"], "title": _clean(t["title"]), "since": t["finished"] or t["started"],
+             "link": f"#/tasks/{t['id']}"} for t in tasks
+            if t["status"] == "failed" and t["id"] not in retried and not t["scheduled"] and not t["thread"]]
+    if d.get_meta(deploy_request.KEY):
+        out.append({"kind": "deploy", "id": 0, "title": "A deploy is waiting", "since": None, "link": "#/tasks"})
+    dismissed = set(d.get_meta(DISMISSED) or [])
+    out = [i for i in out if not (i["kind"] == "task_failed" and i["id"] in dismissed)]
+    out += [{"kind": "working", "id": t["id"], "title": ANSWER_TITLE if t["thread"] else _clean(t["title"]),
+             "since": t["started"], "link": f"#/tasks/{t['id']}"} for t in tasks
+            if t["status"] == "running" and t["mode"] != "script"]
+    _describe(d, out, {t["id"]: t for t in tasks})
+    return out
+
+
+DISMISSED = "inbox_dismissed"   # failed tasks the owner took off the Inbox; the tasks themselves stay
+PRIORITY = {1: "High", 2: "Normal", 3: "Low"}
+
+
+def _describe(d, items: list[dict], tasks: dict[int, dict]) -> None:
+    """What the web Inbox shows on a row and in its side panel. Never part of /api/v1."""
+    team = {a["id"]: a for a in d.agents()}
+    projects = store.projects()
+    names = {p["id"]: p["name"] for p in projects}
+    planned = {r["id"]: r["project_id"] for r in d.q(
+        "SELECT m.id, g.project_id FROM milestones m JOIN goals g ON g.id = m.goal")}
+    tabs = {t["name"] for t in tmux.list_sessions(with_live=False)}
+    asked = {r["thread"]: r for r in d.q("SELECT thread, sender, text FROM thread_messages WHERE recipient='owner' "
+                                         "AND kind='question' AND state='pending' ORDER BY id DESC")}
+    events = {e["id"]: e for e in jobs.needs_view()} if any(i["kind"] == "job" for i in items) else {}
+
+    def who(agent_id: str) -> dict | None:
+        a = team.get(agent_id)
+        return a and {"nick": _clean(a["nick"]), "role": _clean(a["role"]), "color": a["color"]}
+
+    for i in items:
+        kind = i["kind"]
+        if kind in ("task_approval", "task_blocked", "task_failed", "merge", "working") and (t := tasks.get(i["id"])):
+            a = team.get(t["agent"]) or {}
+            pid = planned.get(t["milestone"]) or (t["project_id"] if t["project_id"] in names else None) or projects_mod.suggest(projects, t["cwd"], None)
+            access_text = ("This machine, as root" if t["operator"] else
+                           "Project code, on its own branch" if t["kind"] == "code" else "Nothing, it only reads")
+            i.update(agent=who(t["agent"]), project=_clean(names.get(pid) or Path(t["cwd"]).name),
+                     priority=PRIORITY.get(t["priority"], "Normal"), model=(t["ran_as"] or {}).get("model") or a.get("model"),
+                     tier=a.get("tier"), access=access_text + (", and the homelab" if t["homelab"] else ""))
+            if kind in ("task_blocked", "task_failed"):
+                i["note"] = _clean(" ".join((t["result"] or "").split())[:200])
+            if kind == "task_blocked" and t["session"] in tabs:
+                i["tab"] = t["session"]
+            if kind == "merge":
+                i["check"] = (t["sidus_check"] or {}).get("state")
+        elif kind == "question" and (q := asked.get(i["id"])):
+            i.update(agent=who(q["sender"]), note=_clean(" ".join(q["text"].split())[:200]))
+        elif kind == "job" and (e := events.get(i["id"])):
+            i.update(note=_clean(" ".join((e["text"] or "").split())[:500]), reply=bool(e["reply"]), job=e["agent"])
+        elif kind == "job_failing":
+            i["job"] = i["title"]
+
+
+@admin.post("/attention/failed/{task_id}/dismiss")
+async def dismiss_failed(task_id: int):
+    def run() -> None:
+        d = pm_api.db()
+        with d.lock:
+            t = d.task(task_id)
+            if not t:
+                raise KeyError(task_id)
+            if t["status"] != "failed":
+                raise ValueError("Only a failed task can be dismissed.")
+            d.set_meta(DISMISSED, sorted({*(d.get_meta(DISMISSED) or []), task_id}))
+    await pm_api._run(run)
+    return {"ok": True}
+
+
+@admin.get("/attention")
+async def inbox_attention():
+    return {"items": await pm_api._run(inbox_view)}
 
 
 def machines_view() -> list[dict]:

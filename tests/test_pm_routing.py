@@ -500,7 +500,7 @@ def test_the_tasks_page_shows_the_review_that_counts_after_a_retry(run, repo, cl
 
     def shown():
         data = client.get("/api/pm/tasks").json()
-        return page(client, "#/tasks", **{"/api/pm/tasks": data})
+        return page(client, f"#/tasks/{t['id']}", **{"/api/pm/tasks": data})
 
     again = r.retry(rev["id"])
     assert f"(#{rev['id']}) <b>wants changes</b>" in shown()                     # stands until a later verdict

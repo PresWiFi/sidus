@@ -149,7 +149,7 @@ Workers run without permission prompts, inside [bubblewrap](https://github.com/c
 - One worker can have the full key instead: the one whose id is in `SIDUS_HOMELAB_WORKER` (empty: nobody) gets `SIDUS_HOMELAB_FULL_SSH` (default `~/.ssh-homelab-full`). It gets only homelab tasks that name it. Its tasks never move to another worker, and other workers' tasks never move to it. Both settings are read when Sidus starts and can't be changed on the Team page.
 - Free models only get tasks the project manager marked as not private, because their providers may keep what they read.
 - The network is **not** restricted unless you turn on [network limits](#network-limits). A worker can reach the internet and your LAN.
-- Claude workers get the current access token, not the refresh token. Codex workers can read and write Codex's `auth.json`, because Codex renews it there. OpenCode workers get their provider's key.
+- Claude workers get the current access token, not the refresh token. Codex workers can read and write Codex's `auth.json`, because Codex renews it there. Gemini workers can read and write the Antigravity CLI's sign-in file and see nothing else of your `~/.gemini`; other workers don't see that folder. OpenCode workers get their provider's key.
 - Anything that has `SIDUS_DATA_DIR/manager-token` can hand out tasks (not to an operator, see below), ask for a deploy and read `host_status`. It can't approve a deploy: that takes the web sign-in. With "Deploy without a click" on, the project manager's own chat (`pm-token`) can start one; this token still can't. Only the user Sidus runs as can read it.
 
 ## Project manager sandbox
@@ -161,7 +161,7 @@ Workers run without permission prompts, inside [bubblewrap](https://github.com/c
 | Read | All workspaces with their `.git`, `CLAUDE.md`, `AGENTS.md`, every `SOUL.md`, the workers' worktrees, its own token (`pm-token`, that one file), Playwright's browsers, the SSH folder in `SIDUS_HOMELAB_SSH` as `~/.ssh` (if it has a `config`; never the full key or your own) |
 | Write | The context folder, `memory/` in the first workspace, its Claude folder for that workspace (`~/.claude/projects/<slug>`: transcripts and memory), its handoff notes, `asks/pm`, its own home folder (`manager-home`). A `.git` in any of these stays read-only |
 | Hidden | Secrets in the workspaces, by name: `.env`, `.env.*`, `*.env`, `.envrc`, keystores, `*.pem`, `*.key`, SSH keys, `.netrc`, `.npmrc`, `.pypirc`, `.git-credentials`, `credentials.json`, `service-account*.json`, `.ssh`, `.aws`, `.gnupg`, `.secrets`. Names ending in `.example`, `.sample` or `.template` stay visible. Add names or paths with `SIDUS_MANAGER_HIDE` |
-| Not there | The rest of Sidus's data, `manager-token`, other chats' requests, your `~/.ssh`, both homelab key folders, Codex and GitHub logins, systemd, the tmux socket, `/mnt`, `SIDUS_SANDBOX_READ` |
+| Not there | The rest of Sidus's data, `manager-token`, other chats' requests, your `~/.ssh`, both homelab key folders, Codex, Gemini and GitHub logins, systemd, the tmux socket, `/mnt`, `SIDUS_SANDBOX_READ` |
 
 - It gets the short-lived Claude access token, not the sign-in. Sidus restarts the chat with a new one when it is idle.
 - It can't edit projects. Workers do, on branches. It can't merge or deploy by hand: you click **Merge**, once [Sidus has tested the merge result](automation.md#test-runs), and **Deploy**, unless you turned on [auto-merge](automation.md#auto-merge), [auto-deploy](automation.md#auto-deploy) or [deploy without a click](automation.md#deploy-without-a-click).
@@ -214,7 +214,7 @@ What Sidus enforces:
 What Sidus can't enforce, because root can undo it. The operator is only told not to:
 
 - **Leave the namespace** (`nsenter`, `/proc/1/root`, unmounting) and read the SSH keys, the GitHub login or Sidus's data. From there it could reach the homelab, push to GitHub, change the databases, approve or hand out tasks, or make itself a sign-in cookie.
-- **Read other logins on the machine.** The Claude and Codex sign-ins, project `.env` files, other programs' keys and the environment of running processes, Sidus's own included, aren't covered.
+- **Read other logins on the machine.** The Claude, Codex and Gemini sign-ins, project `.env` files, other programs' keys and the environment of running processes, Sidus's own included, aren't covered.
 - **Merge and deploy** with git, or by changing Sidus's code or service, and type into any Sidus terminal, the project manager's included.
 - **Reach the network.** LAN and internet are open, also to services that need no login.
 - **Outlive a stop.** Processes it detached, services, timers and cron jobs go on, and changes already made stay. Nothing is rolled back.

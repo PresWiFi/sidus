@@ -1,4 +1,4 @@
-"""/api/providers: link and unlink Claude, ChatGPT (Codex), local model servers (Ollama, llama.cpp), and GitHub. Owner only (normal cookie + header)."""
+"""/api/providers: link and unlink Claude, ChatGPT (Codex), Gemini, local model servers (Ollama, llama.cpp), and GitHub. Owner only (normal cookie + header)."""
 from __future__ import annotations
 
 import asyncio
@@ -7,7 +7,7 @@ from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel
 
 from .. import files
-from . import claude, codex, github, ollama
+from . import claude, codex, gemini, github, ollama
 
 router = APIRouter(prefix="/api/providers")
 
@@ -23,9 +23,8 @@ async def _run(fn, *args):
 
 @router.get("")
 async def all_status():
-    c, x, o, g = await asyncio.gather(asyncio.to_thread(claude.status), asyncio.to_thread(codex.status),
-                                      asyncio.to_thread(ollama.status), asyncio.to_thread(github.status))
-    return {"claude": c, "codex": x, "ollama": o, "github": g}
+    c, x, m, o, g = await asyncio.gather(*(asyncio.to_thread(p.status) for p in (claude, codex, gemini, ollama, github)))
+    return {"claude": c, "codex": x, "gemini": m, "ollama": o, "github": g}
 
 
 # ---------- Claude ----------
@@ -94,6 +93,13 @@ async def codex_cancel():
 @router.post("/codex/logout")
 async def codex_logout():
     return await _run(codex.logout)
+
+
+# ---------- Gemini (Antigravity CLI) ----------
+
+@router.get("/gemini")
+async def gemini_status():
+    return await _run(gemini.status)
 
 
 # ---------- Ollama ----------

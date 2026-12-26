@@ -174,8 +174,8 @@ MANAGER_TOOLS = [
                   "repository. read: research, review or commands elsewhere; the folder is read-only."},
          "difficulty": {**_str, "enum": ["easy", "normal", "hard"], "description": "easy: small and exactly specified. "
                         "normal: a clear goal. hard: unclear design, or a mistake would be hard to undo."},
-         "risk": {**_str, "description": "For hard: what makes it hard or risky. Opus needs this. With "
-                  "review, it also adds a tester."},
+         "risk": {**_str, "description": "Any task: a short summary of what could go wrong, shown to the owner as "
+                  "'Before you approve'. Required for hard (Opus needs it). With review, it also adds a tester."},
          "private": {"type": "boolean", "description": "false if a free model's provider may keep what it reads. "
                      "Anything else keeps the task off free models."},
          "homelab": {"type": "boolean", "description": "true if it needs the homelab (`ssh cc`). Changes there: also name the worker with full access."},
@@ -222,7 +222,8 @@ MANAGER_TOOLS = [
     {"name": "backlog", "description": "Work noted for later that isn't handed out yet.",
      "inputSchema": {"type": "object", "properties": {}}},
     {"name": "backlog_add", "description": "Note something for later.",
-     "inputSchema": {"type": "object", "required": ["text"], "properties": {"text": _str}}},
+     "inputSchema": {"type": "object", "required": ["text"], "properties": {
+         "text": _str, "project": {**_str, "description": "Name of the project it belongs to. Optional."}}}},
     {"name": "backlog_remove", "description": "Take an item off the backlog, once it is handed out or dropped.",
      "inputSchema": {"type": "object", "required": ["id"], "properties": {"id": _int}}},
 ]
@@ -253,7 +254,8 @@ _due = {**_str, "description": "YYYY-MM-DD. Only notifies the owner; it starts n
 _status = {**_str, "enum": ["open", "done", "dropped"]}
 PLAN_PROPS = {"milestone": {**_int, "description": "Milestone id from goals()."}, "priority": _prio, "due": _due,
               "backlog": {**_int, "description": "The backlog item this hands out. Its milestone, priority and due are "
-                                                "used unless given here, and it leaves the backlog."}}
+                                                "used unless given here, the task keeps its project, and it "
+                                                "leaves the backlog."}}
 GOAL_TOOLS = [
     {"name": "goals", "description": "The goals, their milestones and each milestone's unfinished task ids.",
      "inputSchema": {"type": "object", "properties": {}}},
@@ -642,11 +644,13 @@ class Server:
         plan = {k: v for k, v in (("milestone", milestone), ("priority", priority), ("due", due)) if v is not None}
         if (plan or backlog is not None) and not self.planning:
             raise ValueError("milestone, priority, due and backlog are for the project manager's chat, with planning on.")
+        project_id = None
         if backlog is not None:
             item = next((x for x in self.d.backlog() if x["id"] == backlog), None)
             if not item:
                 raise ValueError(f"No backlog item {backlog}")
             plan = {k: item[k] for k in ("milestone", "priority", "due")} | plan
+            project_id = item["project_id"]
         if operator and not self.pm_chat:
             raise ValueError("Only the project manager's own chat or the owner can give an operator tasks. A chat from "
                              "before Sidus was updated has to be started anew.")
@@ -677,7 +681,8 @@ class Server:
             need_repo(cwd)
         t = self.d.create_task(title, goal, worker, cwd, after or [], kind=kind, criteria=criteria, minutes=minutes,
                                token_budget=tokens, manager=self.manager, why=why, difficulty=difficulty, risk=risk,
-                               private=private, homelab=homelab, review=review or tester, tester=tester, operator=operator, **plan)
+                               private=private, homelab=homelab, review=review or tester, tester=tester, operator=operator,
+                               project_id=project_id, **plan)
         if plan:
             self.d.log("plan", f"project manager: task #{t['id']}: " + ", ".join(f"{k}={t[k]!r}" for k in plan)
                        + (f" (from backlog item {backlog})" if backlog is not None else ""), task=t["id"], agent=worker)
@@ -733,10 +738,23 @@ class Server:
 
     def t_backlog(self):
         keys = ("id", "text", "by") + (("milestone", "priority", "due") if self.planning else ())
-        return {"backlog": [{k: x[k] for k in keys} for x in self.d.backlog()]}
+        from .. import store
+        from . import board
+        projects = store.projects()
+        names = {p["id"]: p["name"] for p in projects}
+        project_of = board.resolver(self.d, projects)
+        return {"backlog": [{k: x[k] for k in keys} | {"project": names.get(project_of(x))} for x in self.d.backlog()]}
 
-    def t_backlog_add(self, text: str):
-        item = self.d.add_backlog(text, self.manager)
+    def t_backlog_add(self, text: str, project: str = ""):
+        project_id = None
+        if project:
+            from .. import store
+            projects = store.projects()
+            project_id = next((p["id"] for p in projects if p["name"].casefold() == project.strip().casefold()), None)
+            if project_id is None:
+                names = ", ".join(p["name"] for p in projects) or "none yet"
+                raise ValueError(f"No project called {project}. Projects: {names}.")
+        item = self.d.add_backlog(text, self.manager, project_id=project_id)
         return f"Added backlog item {item['id']}."
 
     def t_backlog_remove(self, id: int):

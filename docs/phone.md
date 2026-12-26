@@ -7,7 +7,7 @@ Sidus can send notifications to the Sidus phone app (Android) and take your repl
 - **Scripts.** Anything on the Sidus machine can send one with `sidus-notify`.
 - **Feeds.** Commands that Sidus runs every minute to pick up notifications from other machines (see below).
 
-Open **Phone** in the sidebar to pair a phone, send a test, see everything that was sent, and answer from the browser.
+Open **Settings > Phone** to pair a phone, send a test, see everything that was sent, and answer from the browser.
 
 ## How it works
 

@@ -44,7 +44,6 @@ POLL_WAIT = 45
 FEED_EVERY = 60
 WAIT_AFTER_IDLE = 15             # a session must stay waiting this long before the phone hears about it
 MIN_BUSY = 20                    # and must have worked at least this long (skips quick answers)
-APPROVAL_WORDS = ("approval needed", "needs blake", "needs you", "approve")   # the note's title on the web and phone
 # What pings Telegram when it is limited to approvals and questions.
 APPROVAL_LINES = ("approval needed", "needs blake", "i need your approval")
 APPROVAL_REQUESTS = ("please approve ", "can you approve ", "could you approve ", "would you approve ", "approve this ")
@@ -383,9 +382,8 @@ class Notifier:
             if old and json.loads(old[0] or "{}").get("mark") == mark:
                 return 0
             self.q(ndb.close_open, key)
-        approval = any(w in text.lower() for w in APPROVAL_WORDS)
-        title = f"{label} needs your approval" if approval else f"{label} is waiting for you"
         ping = session_ping(label, text, (s.get("claude") or {}).get("status") == "waiting", ask)
+        title = ping["title"] if ping else f"{label} is waiting for you"   # the same title Telegram shows
         return self.q(ndb.add, title, text[-3000:], source="session", level="needs",
                       target={"kind": "tmux", "name": s["name"], "sid": sid, "mark": mark, "ping": ping},
                       target_key=key)

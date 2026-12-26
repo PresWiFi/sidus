@@ -2,7 +2,8 @@
    link that opens the PM's chat. Reads /api/pm; polls only while a page is open, plus a small state check for
    the sidebar badge. */
 (() => {
-  const { api, esc, toast, topbar, setMain, state } = window.sidus;
+  const { api, esc, toast, topbar, setMain, state, ui } = window.sidus;
+  const confirmAsk = (msg, opts) => (ui ? ui.confirm(msg, opts) : Promise.resolve(confirm(msg)));
 
   const TIER = { local: "Local, free", free: "Free", paid: "Paid", plan: "Uses a plan" };
   const STATUS = { waiting: "Waiting", needs_ok: "Needs your OK", queued: "Starting", running: "Running",
@@ -13,7 +14,7 @@
 
   const avatar = (a, size = 34) => `<span class="tm-av" style="--c:${esc(a.color)};--s:${size}px">${esc((a.nick || "?").trim().charAt(0).toUpperCase())}</span>`;
   const when = (ts) => (ts ? new Date(ts * 1000).toLocaleString(undefined, { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" }) : "");
-  const chip = (s) => `<span class="tm-chip tm-${esc(s)}">${esc(STATUS[s] || s)}</span>`;
+  const chip = (s) => (ui ? ui.statusBadge(s, STATUS[s] || s) : `<span class="tm-chip tm-${esc(s)}">${esc(STATUS[s] || s)}</span>`);
   const opts = (map, cur) => Object.entries(map).map(([k, v]) => `<option value="${esc(k)}"${k === cur ? " selected" : ""}>${esc(v)}</option>`).join("");
 
   const platforms = (list, cur) => list.map((p) => `<option value="${esc(p.id)}"${p.id === cur ? " selected" : ""}>${esc(p.label)}${p.stub ? " (not available yet)" : ""}</option>`).join("");
@@ -52,9 +53,13 @@
       const card = (a) => {
         const open = busy[a.id] || [];
         const running = open.some((t) => t.status === "running");
+        const needs = open.some((t) => t.status === "needs_ok" || t.status === "needs_you");
+        const stKey = !a.enabled ? "off" : running ? "working" : needs ? "needs" : "idle";
+        const stLabel = !a.enabled ? "Off" : running ? "Working" : needs ? "Needs you" : "Idle";
+        const badge = ui ? ui.statusBadge(stKey, stLabel) : `<span class="tm-chip">${stLabel}</span>`;
         return `<div class="tm-card${a.enabled ? "" : " off"}"><a class="tm-card-link" href="#/team/${esc(a.id)}">
           <span class="tm-head">${avatar(a)}<span class="tm-name"><b>${esc(a.nick)}</b><span>${esc(a.role)}</span></span>
-            <span class="tm-dot${running ? " busy" : ""}" title="${running ? "Working" : "Idle"}"></span></span>
+            ${badge}</span>
           <span class="tm-meta">${esc(data.adapters.find((p) => p.id === a.adapter)?.label || a.adapter)} · ${esc(a.model || "default model")}</span>
           <span class="tm-meta"><span class="tm-tier tm-t-${esc(a.tier)}">${esc(TIER[a.tier])}</span>${a.enabled ? (a.needs_approval ? " · asks first" : " · starts on its own") : " · turned off"}${open.length ? ` · ${open.length} open` : ""}</span>
           ${a.operator && a.enabled ? `<span class="tm-meta tm-down">${data.sandbox.on ? `Runs as root on this machine${a.needs_approval ? ", asks first" : " without asking"}` : "Won't start: the sandbox is off"}</span>` : ""}
@@ -189,7 +194,7 @@
       };
       platform();
       f.querySelector("[data-remove]")?.addEventListener("click", async () => {
-        if (!confirm(`Remove ${a.nick}? Finished tasks and the soul file stay.`)) return;
+        if (!(await confirmAsk(`Remove ${a.nick}? Finished tasks and the soul file stay.`, { title: "Remove worker", confirmLabel: "Remove", danger: true }))) return;
         try { await api(`/api/pm/agents/${encodeURIComponent(id)}`, { method: "DELETE" }); location.hash = "#/team"; }
         catch (ex) { toast(ex.message, 6000); }
       });
@@ -216,7 +221,7 @@
         if (f.elements.homelab) body.homelab = f.elements.homelab.checked;
         if (f.elements.operator) body.operator = f.elements.operator.checked;
         if (!a.is_pm) body.enabled = !!f.elements.enabled.checked;
-        if (body.operator && body.enabled && !(a.operator && a.enabled) && !confirm(`Turn ${a.nick} on as operator? ${OPERATOR_RISK}`)) return;
+        if (body.operator && body.enabled && !(a.operator && a.enabled) && !(await confirmAsk(`Turn ${a.nick} on as operator? ${OPERATOR_RISK}`, { title: "Turn on operator", confirmLabel: "Turn on", danger: true }))) return;
         try { await api(`/api/pm/agents/${encodeURIComponent(id)}`, { method: "PATCH", body }); toast("Saved"); load(); }
         catch (ex) { toast(ex.message, 6000); }
       });
@@ -236,18 +241,103 @@
     return { dispose() { disposed = true; clearInterval(timer); } };
   }
 
+  /* Also used by the Inbox's side panel (inbox.js). */
+  const hireConfig = (c, options) => [options[c.option] || c.model, `${c.max_tasks} task at a time`, `${c.task_tokens.toLocaleString()} tokens and ${c.task_minutes} min a task`,
+    `folders: ${c.folders.join(", ") || "its own"}`, c.homelab ? "homelab access" : "no homelab", "sandboxed"].join(" · ");
+  const hasBranch = (t) => t.branch && t.collected && !["merged", "discarded"].includes(t.merge);
+  const pmNick = () => state.pm?.agent?.nick || "The project manager";
+  const facts = (t) => {
+    const out = [];
+    if (t.finished && t.started) out.push(`${Math.max(1, Math.round((t.finished - t.started) / 60))} min`);
+    if (t.tokens) out.push(`${t.tokens.toLocaleString()} tokens`);
+    if (t.cost_usd) out.push(`$${t.cost_usd.toFixed(t.cost_usd < 0.1 ? 4 : 2)}`);
+    if (t.merge === "merged" || t.merge === "discarded") out.push(t.merge);
+    if (t.mode === "script") out.push("script, no model");
+    if (t.operator) out.push("operator, as root");
+    if (t.manager !== "pm") out.push(`from ${t.manager}`);
+    return out.map((x) => ` · ${esc(x)}`).join("");
+  };
+  const OPEN = ["waiting", "needs_ok", "queued", "running", "needs_you"];
+  const reviewText = (t, by) => {
+    const made = t.reviews || [];
+    if (!made.length) return t.reviewed ? "Review: nobody could take it." : "Review: starts when the task is done.";
+    return "Review: " + made.map((r) => `${esc(by[r.agent]?.nick || r.agent)} (#${r.id}) ${r.verdict === "approve" ? "approves" : r.verdict === "changes" ? "<b>wants changes</b>" : OPEN.includes(r.status) ? (r.status === "needs_ok" ? "needs your OK" : "is working on it") : "gave no verdict"}`).join(", ");
+  };
+  // What damage a Sidus change could do, as the reviewers and the project manager answered.
+  const damageHtml = (t, by) => {
+    const made = t.damage_reviews || [];
+    const answered = made.some((r) => r.damage?.answer);
+    if (t.review_of || !(t.damage?.answer || answered)) return "";
+    const one = (who, x) => `<li class="${x?.answer === "no" && !x.void ? "ok" : x?.answer && !x.void ? "bad" : ""}">${who}: ${x?.answer ? `<b>${esc(x.answer)}</b>${x.reason ? ` ${esc(x.reason)}` : ""} <span class="muted">at <code>${esc(x.commit.slice(0, 8))}</code>${x.void ? ", void: the branch has changed since" : ""}</span>` : "no answer"}</li>`;
+    return `<p class="tm-note muted">Could it change access, reach or secrets, or delete stored data?</p><ul class="tm-tests">${made.length ? made.map((r) => one(`Reviewer ${esc(by[r.agent]?.nick || r.agent)}`, r.damage)).join("") : one("Reviewer")}${one("Project manager", t.damage)}</ul>`;
+  };
+  // Sidus's own run of the owner's test command on the merge result, next to what the worker reported.
+  // The API computes whether the current merge would be refused; void alone doesn't decide it.
+  const mergeButton = (t) => {
+    const refused = !!t.merge_refusal;
+    const label = refused ? "Merge unavailable" : `Merge into ${esc(t.base_branch || "?")}`;
+    const button = `<button class="btn small${refused ? " ghost" : ""}" data-act="merge"${refused ? " disabled" : ""}>${label}</button>`;
+    if (!refused) return button;
+    const again = t.kind === "code" && t.sidus_check?.state !== "pending" ? `<button class="btn small ghost" data-act="test-again">Test again</button>` : "";
+    return `${button}<span class="muted">${esc(t.merge_refusal)}</span>${again}`;
+  };
+  const checkHtml = (t) => {
+    if (t.kind !== "code") return "";
+    const c = t.sidus_check || {};
+    if (c.state === "pending") return `<p class="tm-note">Sidus's test of the merge result: waiting or running…</p>`;
+    const label = { passed: "Passed", failed: "Failed", timeout: "Timed out" }[c.state] || "Not checked";
+    const cls = c.void ? "" : c.state === "passed" ? "ok" : label === "Not checked" ? "" : "bad";
+    return `<ul class="tm-tests"><li class="${cls}">Sidus's test of the merge result: <b>${label}</b>${c.base ? ` <span class="muted"><code>${esc(c.commit.slice(0, 8))}</code> into <code>${esc(c.base.slice(0, 8))}</code>${c.void ? ", void: a branch has moved since" : ""}</span>` : ""}${c.command ? ` <code>${esc(c.command)}</code>` : ""}${c.details ? (c.state === "not_checked" ? ` ${esc(c.details)}` : `<details><summary>Output</summary><pre>${esc(c.details)}</pre></details>`) : ""}</li></ul>`;
+  };
+  const diffHtml = (text) => text.split("\n").map((l) => {
+    const c = /^(\+\+\+|---|diff |index )/.test(l) ? "h" : l[0] === "+" ? "a" : l[0] === "-" ? "r" : l.startsWith("@@") ? "h" : "";
+    return c ? `<span class="${c}">${esc(l)}</span>` : esc(l);
+  }).join("\n");
+  const callsHtml = (r) => {
+    const none = r.recorded ? "No tool calls recorded." : "Tool calls are only recorded for Claude Code workers.";
+    if (!r.calls.length) return `<p class="tm-note muted">${none}</p>`;
+    const rows = r.calls.map((c) => `<tr class="${c.ok === 0 ? "bad" : ""}"><td>${esc(new Date(c.ts * 1000).toLocaleTimeString())}</td><td>${esc(c.tool)}</td><td><code>${esc(c.summary)}</code></td><td>${c.ok === null ? "no result" : c.ok ? "ok" : "error"}</td></tr>`).join("");
+    return `${r.total > r.calls.length ? `<p class="tm-note">First ${r.calls.length} of ${r.total}.</p>` : ""}<table>${rows}</table>`;
+  };
+  const deployCard = (r) => {
+    const more = (shown, total) => (total > shown ? `<li class="muted">and ${total - shown} more</li>` : "");
+    const commits = r.live_commit ? `${r.commits_total} commit${r.commits_total === 1 ? "" : "s"}` : "Latest commits (the installed code matches no recent commit, so what is new can't be told)";
+    return `<section class="ag-card" id="tm-deploy"><h2>Deploy request</h2><ul class="tm-tasks"><li class="tm-task">
+      <div class="tm-task-main"><b>Sidus ${esc(r.live_version)} → ${esc(r.version)}</b><span class="muted">Asked by ${esc(r.requester || pmNick())} · ${esc(when(r.created))} · <code>${esc(r.commit.slice(0, 7))}</code> on ${esc(r.branch)}</span></div>
+      <p class="tm-note">${esc(r.note)}</p>
+      <details class="tm-brief"><summary>${commits}</summary><ul>${r.commits.map((c) => `<li><code>${esc(c.id)}</code> ${esc(c.subject)}</li>`).join("")}${more(r.commits.length, r.commits_total)}</ul></details>
+      <details class="tm-brief"><summary>${r.files_total} changed file${r.files_total === 1 ? "" : "s"}</summary><ul>${r.files.map((f) => `<li>${esc(f.status)} <code>${esc(f.path)}</code></li>`).join("")}${more(r.files.length, r.files_total)}</ul></details>
+      <div class="tm-task-actions"><button class="btn small" data-act="deploy-approve">Deploy</button><button class="btn small ghost" data-act="deploy-dismiss">Dismiss</button></div></li></ul></section>`;
+  };
+  window.sidus.taskBits = { hireConfig, deployCard, hasBranch, reviewText, damageHtml, mergeButton, checkHtml, diffHtml, callsHtml };
+
   /* ---------------- #/tasks, #/tasks/<id> to point at one ---------------- */
-  function tasksView(wanted) {
-    setMain(`${topbar("Tasks")}<div class="scroll"><div class="page tm-page" id="tm"><p class="muted">Loading…</p></div></div>`);
-    let disposed = false;
-    const openResult = new Set(), openDiff = new Set(), openGoal = new Set(), diffs = new Map();
+  /* All tasks, or with embed = {project} one project's Tasks tab, drawn into the page projects.js made.
+     Rows are one line with one action; the rest is in the side panel. */
+  function tasksView(wanted, embed) {
+    if (!embed) setMain(`${topbar("Tasks")}<div class="inbox work"><div class="scroll"><div class="page tm-page">
+      <div class="page-head"><h1>All tasks</h1><div class="tl-head">
+        <select id="tm-only" aria-label="Show tasks of project"></select>
+        <a class="btn primary" href="#/pm">New task</a>
+        <details class="tl-menu" id="tm-menu"><summary class="icon-btn" aria-label="More actions" title="More actions">${ui.icon("more")}</summary>
+          <div class="tl-menu-list"><button type="button" class="btn small danger" data-act="stop-all">Stop everything</button>
+            <label>Tasks at the same time <input type="number" id="tm-max" min="1" max="20"></label></div></details></div></div>
+      <div id="tm" class="tm-page"><p class="muted">Loading…</p></div></div></div></div>`);
+    let disposed = false, data = null, drawn = "", panelDrawn = "", openId = null, only = "";
+    const openDiff = new Set(), closedGoal = new Set(), diffs = new Map();
+    const page = () => document.querySelector(".work") || document.getElementById("tm");
+    const panel = ui.createSidePanel({ id: "tasks-panel", parent: document.querySelector(".work"), onClose: () => {
+      const id = openId;
+      openId = null; panelDrawn = "";
+      document.querySelector(`[data-open="${id}"]`)?.focus();
+    } });
     const openCalls = new Set(), calls = new Map();
+    let picked;   // project the owner chose for new backlog items; undefined: follow the page
     let found = false, hireData = { hires: [], options: {} }, deployReq = null;
     const enableNow = new Set();   // hire requests ticked "enable now", kept across redraws
     const hireRow = (h) => {
       const c = h.config, mine = h.status === "owner";
-      const config = [hireData.options[c.option] || c.model, `${c.max_tasks} task at a time`, `${c.task_tokens.toLocaleString()} tokens and ${c.task_minutes} min a task`,
-        `folders: ${c.folders.join(", ") || "its own"}`, c.homelab ? "homelab access" : "no homelab", "sandboxed"].join(" · ");
+      const config = hireConfig(c, hireData.options);
       return `<li class="tm-task" data-hire="${h.id}">
         <div class="tm-task-main"><b>${esc(h.role)}</b><span class="muted">Asked by ${esc(h.requester_nick)} on <a href="#/tasks/${h.task}">#${h.task}</a> · ${esc(when(h.created))} · ${mine ? "Needs your OK" : "Waiting for the project manager"}</span></div>
         <p class="tm-note"><b>Reason:</b> ${esc(h.why)}</p>
@@ -262,16 +352,6 @@
           <button class="btn small ghost" data-act="hire-decline">Decline</button>
           ${mine ? `<label class="check"><input type="checkbox" data-enable${enableNow.has(h.id) ? " checked" : ""}> Enable now</label>` : ""}
         </div></li>`;
-    };
-    const deployCard = (r) => {
-      const more = (shown, total) => (total > shown ? `<li class="muted">and ${total - shown} more</li>` : "");
-      const commits = r.live_commit ? `${r.commits_total} commit${r.commits_total === 1 ? "" : "s"}` : "Latest commits (the installed code matches no recent commit, so what is new can't be told)";
-      return `<section class="ag-card" id="tm-deploy"><h2>Deploy request</h2><ul class="tm-tasks"><li class="tm-task">
-        <div class="tm-task-main"><b>Sidus ${esc(r.live_version)} → ${esc(r.version)}</b><span class="muted">Asked by ${esc(r.requester || pmNick())} · ${esc(when(r.created))} · <code>${esc(r.commit.slice(0, 7))}</code> on ${esc(r.branch)}</span></div>
-        <p class="tm-note">${esc(r.note)}</p>
-        <details class="tm-brief"><summary>${commits}</summary><ul>${r.commits.map((c) => `<li><code>${esc(c.id)}</code> ${esc(c.subject)}</li>`).join("")}${more(r.commits.length, r.commits_total)}</ul></details>
-        <details class="tm-brief"><summary>${r.files_total} changed file${r.files_total === 1 ? "" : "s"}</summary><ul>${r.files.map((f) => `<li>${esc(f.status)} <code>${esc(f.path)}</code></li>`).join("")}${more(r.files.length, r.files_total)}</ul></details>
-        <div class="tm-task-actions"><button class="btn small" data-act="deploy-approve">Deploy</button><button class="btn small ghost" data-act="deploy-dismiss">Dismiss</button></div></li></ul></section>`;
     };
     function editHire(h) {
       const c = h.config, dlg = document.querySelector("#dialog");
@@ -301,84 +381,62 @@
       };
       dlg.showModal();
     }
-    const hasBranch = (t) => t.branch && t.collected && !["merged", "discarded"].includes(t.merge);
-    const pmNick = () => state.pm?.agent?.nick || "The project manager";
-    const facts = (t) => {
-      const out = [];
-      if (t.finished && t.started) out.push(`${Math.max(1, Math.round((t.finished - t.started) / 60))} min`);
-      if (t.tokens) out.push(`${t.tokens.toLocaleString()} tokens`);
-      if (t.cost_usd) out.push(`$${t.cost_usd.toFixed(t.cost_usd < 0.1 ? 4 : 2)}`);
-      if (t.merge === "merged" || t.merge === "discarded") out.push(t.merge);
-      if (t.mode === "script") out.push("script, no model");
-      if (t.operator) out.push("operator, as root");
-      if (t.manager !== "pm") out.push(`from ${t.manager}`);
-      return out.map((x) => ` · ${esc(x)}`).join("");
-    };
-    const OPEN = ["waiting", "needs_ok", "queued", "running", "needs_you"];
-    const reviewText = (t, by) => {
-      const made = t.reviews || [];
-      if (!made.length) return t.reviewed ? "Review: nobody could take it." : "Review: starts when the task is done.";
-      return "Review: " + made.map((r) => `${esc(by[r.agent]?.nick || r.agent)} (#${r.id}) ${r.verdict === "approve" ? "approves" : r.verdict === "changes" ? "<b>wants changes</b>" : OPEN.includes(r.status) ? (r.status === "needs_ok" ? "needs your OK" : "is working on it") : "gave no verdict"}`).join(", ");
-    };
-    // What damage a Sidus change could do, as the reviewers and the project manager answered.
-    const damageHtml = (t, by) => {
-      const made = t.damage_reviews || [];
-      const answered = made.some((r) => r.damage?.answer);
-      if (t.review_of || !(t.damage?.answer || answered)) return "";
-      const one = (who, x) => `<li class="${x?.answer === "no" && !x.void ? "ok" : x?.answer && !x.void ? "bad" : ""}">${who}: ${x?.answer ? `<b>${esc(x.answer)}</b>${x.reason ? ` ${esc(x.reason)}` : ""} <span class="muted">at <code>${esc(x.commit.slice(0, 8))}</code>${x.void ? ", void: the branch has changed since" : ""}</span>` : "no answer"}</li>`;
-      return `<p class="tm-note muted">Could it change access, reach or secrets, or delete stored data?</p><ul class="tm-tests">${made.length ? made.map((r) => one(`Reviewer ${esc(by[r.agent]?.nick || r.agent)}`, r.damage)).join("") : one("Reviewer")}${one("Project manager", t.damage)}</ul>`;
-    };
-    // Sidus's own run of the owner's test command on the merge result, next to what the worker reported.
-    // The API computes whether the current merge would be refused; void alone doesn't decide it.
-    const mergeButton = (t) => {
-      const refused = !!t.merge_refusal;
-      const label = refused ? "Merge unavailable" : `Merge into ${esc(t.base_branch || "?")}`;
-      const button = `<button class="btn small${refused ? " ghost" : ""}" data-act="merge"${refused ? " disabled" : ""}>${label}</button>`;
-      if (!refused) return button;
-      const again = t.kind === "code" && t.sidus_check?.state !== "pending" ? `<button class="btn small ghost" data-act="test-again">Test again</button>` : "";
-      return `${button}<span class="muted">${esc(t.merge_refusal)}</span>${again}`;
-    };
-    const checkHtml = (t) => {
-      if (t.kind !== "code") return "";
-      const c = t.sidus_check || {};
-      if (c.state === "pending") return `<p class="tm-note">Sidus's test of the merge result: waiting or running…</p>`;
-      const label = { passed: "Passed", failed: "Failed", timeout: "Timed out" }[c.state] || "Not checked";
-      const cls = c.void ? "" : c.state === "passed" ? "ok" : label === "Not checked" ? "" : "bad";
-      return `<ul class="tm-tests"><li class="${cls}">Sidus's test of the merge result: <b>${label}</b>${c.base ? ` <span class="muted"><code>${esc(c.commit.slice(0, 8))}</code> into <code>${esc(c.base.slice(0, 8))}</code>${c.void ? ", void: a branch has moved since" : ""}</span>` : ""}${c.command ? ` <code>${esc(c.command)}</code>` : ""}${c.details ? (c.state === "not_checked" ? ` ${esc(c.details)}` : `<details><summary>Output</summary><pre>${esc(c.details)}</pre></details>`) : ""}</li></ul>`;
-    };
-    const diffHtml = (text) => text.split("\n").map((l) => {
-      const c = /^(\+\+\+|---|diff |index )/.test(l) ? "h" : l[0] === "+" ? "a" : l[0] === "-" ? "r" : l.startsWith("@@") ? "h" : "";
-      return c ? `<span class="${c}">${esc(l)}</span>` : esc(l);
-    }).join("\n");
-    const callsHtml = (r) => {
-      const none = r.recorded ? "No tool calls recorded." : "Tool calls are only recorded for Claude Code workers.";
-      if (!r.calls.length) return `<p class="tm-note muted">${none}</p>`;
-      const rows = r.calls.map((c) => `<tr class="${c.ok === 0 ? "bad" : ""}"><td>${esc(new Date(c.ts * 1000).toLocaleTimeString())}</td><td>${esc(c.tool)}</td><td><code>${esc(c.summary)}</code></td><td>${c.ok === null ? "no result" : c.ok ? "ok" : "error"}</td></tr>`).join("");
-      return `${r.total > r.calls.length ? `<p class="tm-note">First ${r.calls.length} of ${r.total}.</p>` : ""}<table>${rows}</table>`;
-    };
     const loadCalls = async (id) => {
       try { calls.set(id, await api(`/api/pm/tasks/${id}/calls`)); }
       catch (ex) { toast(ex.message, 6000); return; }
       const box = document.querySelector(`[data-task="${id}"] .tm-calls`);
-      if (box) box.innerHTML = callsHtml(calls.get(id));
+      const next = callsHtml(calls.get(id));
+      if (!box || box.dataset.drawn === next) return;
+      box.innerHTML = next;
+      box.dataset.drawn = next;
+      const t = openId === id && data.tasks.tasks.find((x) => x.id === id);
+      if (t) panelDrawn = detail(t, Object.fromEntries(data.agents.agents.map((a) => [a.id, a])));   // already on screen: don't rebuild the panel for it
+    };
+    const projectName = (id) => (state.projects || []).find((p) => p.id === id)?.name || "";
+    const inView = (x) => {
+      const want = embed ? embed.project : only === "" ? undefined : only === "none" ? null : Number(only);
+      return want === undefined || (x.project ?? null) === want;
     };
     async function load() {
-      if (document.querySelector("#tm select:focus, #tm input:focus")) return;   // don't redraw under someone's hands
+      if (document.querySelector(".work select:focus, .work input:focus")) return;   // don't redraw under someone's hands
       let tasks, agents, backlog;
-      try { [tasks, agents, { backlog }, hireData, { request: deployReq }] = await Promise.all([api("/api/pm/tasks?limit=100"), api("/api/pm/agents"), api("/api/pm/backlog"), api("/api/pm/hires"), api("/api/pm/deploy-request")]); }
+      try { [tasks, agents, { backlog }, hireData, { request: deployReq }] = await Promise.all([api(`/api/pm/tasks?limit=${embed ? 1000 : 100}`), api("/api/pm/agents"), api("/api/pm/backlog"), api("/api/pm/hires"), api("/api/pm/deploy-request")]); }
       catch (e) { if (!disposed) document.getElementById("tm").innerHTML = `<p>${esc(e.message)}</p>`; return; }
       if (wanted && !tasks.tasks.some((t) => t.id === wanted)) {
         try { tasks.tasks.push(await api(`/api/pm/tasks/${wanted}`)); } catch { /* no such task */ }
       }
       if (disposed) return;
-      const by = Object.fromEntries(agents.agents.map((a) => [a.id, a]));
-      const others = agents.agents.filter((a) => !a.is_pm && a.enabled);
-      const row = (t) => {
-        const a = by[t.agent] || { nick: t.agent, role: "", color: "#6b6a65" };
-        return `<li class="tm-task" data-task="${t.id}">
-          <div class="tm-task-head">${avatar(a, 28)}<div class="tm-task-main"><b>#${t.id} ${esc(t.title)}</b>
-            <span class="muted">${esc(a.nick)}${a.role ? `, ${esc(a.role)}` : ""} · ${esc(when(t.started || t.created))}${t.after.length ? ` · after #${t.after.join(", #")}` : ""}${t.retry_of ? ` · retry of <a href="#/tasks/${t.retry_of}">#${t.retry_of}</a>` : ""}${facts(t)}</span></div>${chip(t.status)}</div>
-          ${t.result ? `<p class="tm-result${openResult.has(t.id) ? " open" : ""}" data-toggle>${esc(t.result)}</p>` : ""}
+      data = { tasks, agents, backlog };
+      draw();
+      if (wanted && !found && tasks.tasks.some((t) => t.id === wanted)) { found = true; show(wanted); }
+    }
+    const who = (by, t) => by[t.agent] || { nick: t.agent, role: "", color: "#6b6a65" };
+    const canRetry = (t) => t.mode !== "script" && (["failed", "needs_you", "cancelled"].includes(t.status) || (t.unreported && !["merged", "discarded"].includes(t.merge))) && !data.tasks.tasks.some((x) => x.retry_of === t.id && OPEN.includes(x.status));
+    const retryButton = (t, cls) => `<button type="button" class="btn small${cls}" data-act="retry">${t.status === "failed" ? "Retry" : "Resume"}</button>`;
+    const badge = (t) => {
+      if (t.status === "needs_ok") return ui.statusBadge("needs_ok");
+      if (hasBranch(t) && !OPEN.includes(t.status)) return ui.statusBadge("needs", t.merge === "proposed" ? "Merge proposed" : "Not merged");
+      const label = { running: "Working", queued: "Queued", waiting: t.after.length ? `After #${t.after.join(", #")}` : "Waiting",
+        needs_you: "Needs you", done: "Done", failed: "Failed", cancelled: "Cancelled" }[t.status] || t.status;
+      return ui.statusBadge(t.status, label);
+    };
+    const row = (t, by) => {
+      const a = who(by, t);
+      const primary = t.status === "needs_ok" ? `<button type="button" class="btn small" data-act="approve">Approve</button>`
+        : hasBranch(t) && !OPEN.includes(t.status) ? `<button type="button" class="btn small" data-open="${t.id}">Review</button>`
+        : canRetry(t) ? retryButton(t, "")
+        : t.session && t.status === "running" ? `<a class="btn small ghost" href="#/t/${esc(t.session)}">Open tab</a>` : "";
+      const sub = [a.nick, !embed && projectName(t.project), when(t.started || t.created)].filter(Boolean).join(" · ");
+      return `<li class="tl-row" data-task="${t.id}"><button type="button" class="tl-main" data-open="${t.id}">${avatar(a, 28)}
+          <span class="tl-text"><b>#${t.id} ${esc(t.title)}</b><span class="muted">${esc(sub)}${facts(t)}</span></span></button>
+        <span class="tl-act">${badge(t)}${primary}</span></li>`;
+    };
+    const detail = (t, by) => {
+      const a = who(by, t);
+      const others = data.agents.agents.filter((o) => !o.is_pm && o.enabled);
+      return `<div class="ib-panel" data-task="${t.id}">${badge(t)}
+          <span class="muted">${esc(a.nick)}${a.role ? `, ${esc(a.role)}` : ""} · ${esc(when(t.started || t.created))}${projectName(t.project) ? ` · ${esc(projectName(t.project))}` : ""}${t.after.length ? ` · after #${t.after.join(", #")}` : ""}${t.retry_of ? ` · retry of <a href="#/tasks/${t.retry_of}">#${t.retry_of}</a>` : ""}${facts(t)}</span>
+          ${t.result ? `<p class="tm-result open">${esc(t.result)}</p>` : ""}
           ${t.unreported ? `<p class="tm-note"><b>Ended without report: not verified</b></p>` : ""}
           ${t.attempts.map((x) => `<p class="tm-note">Moved on from ${esc(by[x.agent]?.nick || x.agent)}: ${esc(x.why)}</p>`).join("")}
           ${t.held ? `<p class="tm-note">Waiting: ${esc(t.held)}</p>` : ""}
@@ -398,39 +456,77 @@
             ${t.session ? `<a class="btn small ghost" href="#/t/${esc(t.session)}">Open tab</a>` : ""}
             ${t.status === "needs_ok" ? `<button class="btn small" data-act="approve">Approve</button>
               <select data-pick aria-label="Give it to someone else"><option value="">or give it to…</option>${others.filter((o) => o.id !== t.agent && !o.release && !!o.operator === !!t.operator).map((o) => `<option value="${esc(o.id)}">${esc(o.nick)} (${esc(o.role)})</option>`).join("")}</select>` : ""}
-            ${t.mode !== "script" && (["failed", "needs_you", "cancelled"].includes(t.status) || (t.unreported && !["merged", "discarded"].includes(t.merge))) && !tasks.tasks.some((x) => x.retry_of === t.id && OPEN.includes(x.status)) ? `<button class="btn small ghost" data-act="retry">${t.status === "failed" ? "Retry" : "Resume"}</button>` : ""}
+            ${canRetry(t) ? retryButton(t, " ghost") : ""}
             ${t.mode !== "script" && OPEN.includes(t.status) ? `<button class="btn small ghost" data-act="cancel">Cancel</button>` : ""}
           </div>
           ${t.started && t.mode !== "script" ? `<details class="tm-brief" data-calls${openCalls.has(t.id) ? " open" : ""}><summary>Tool calls</summary><div class="tm-calls">${calls.has(t.id) ? callsHtml(calls.get(t.id)) : "Loading…"}</div></details>` : ""}
-          <details class="tm-brief" data-goal${openGoal.has(t.id) ? " open" : ""}><summary>Goal</summary>${t.why ? `<p class="tm-note">Why ${esc(a.nick)}: ${esc(t.why)}</p>` : ""}${t.risk ? `<p class="tm-note">Why it's hard: ${esc(t.risk)}</p>` : ""}<pre>${esc(t.brief)}</pre>${t.criteria.length ? `<b>Done when</b><ul>${t.criteria.map((c) => `<li>${esc(c)}</li>`).join("")}</ul>` : ""}<span class="muted">${esc(t.cwd)}</span></details>
-        </li>`;
-      };
-      const groups = [["Needs your OK", (t) => t.status === "needs_ok" || (t.merge === "proposed" && hasBranch(t))], ["Blocked", (t) => t.status === "needs_you"],
-        ["Running", (t) => ["running", "queued"].includes(t.status)], ["Waiting", (t) => t.status === "waiting"],
-        ["Not merged yet", (t) => hasBranch(t) && t.merge !== "proposed"],
-        ["Finished", (t) => (!hasBranch(t)) && ["done", "failed", "cancelled"].includes(t.status)]];
+          <details class="tm-brief" data-goal${closedGoal.has(t.id) ? "" : " open"}><summary>Goal</summary>${t.why ? `<p class="tm-note">Why ${esc(a.nick)}: ${esc(t.why)}</p>` : ""}${t.risk ? `<p class="tm-note">Before you approve: ${esc(t.risk)}</p>` : ""}<pre>${esc(t.brief)}</pre>${t.criteria.length ? `<b>Done when</b><ul>${t.criteria.map((c) => `<li>${esc(c)}</li>`).join("")}</ul>` : ""}<span class="muted">${esc(t.cwd)}</span></details>
+        </div>`;
+    };
+    const backlogProject = () => picked !== undefined ? picked : embed ? embed.project : Number(only) || null;
+    function draw() {
+      const { tasks, agents, backlog } = data;
+      const by = Object.fromEntries(agents.agents.map((a) => [a.id, a]));
+      const all = tasks.tasks.filter(inView), items = backlog.filter(inView);
+      const groups = [["In progress", (t) => ["running", "queued", "needs_you"].includes(t.status)],
+        ["Waiting", (t) => ["needs_ok", "waiting"].includes(t.status)],
+        ["Not merged yet", (t) => !OPEN.includes(t.status) && hasBranch(t)],
+        ["Finished", (t) => !hasBranch(t) && ["done", "failed", "cancelled"].includes(t.status)]];
       const html = groups.map(([label, fn]) => {
-        const list = tasks.tasks.filter(fn);
-        return list.length ? `<section class="ag-card"><h2>${esc(label)} <span class="muted">${list.length}</span></h2><ul class="tm-tasks">${list.map(row).join("")}</ul></section>` : "";
+        const list = all.filter(fn);
+        return list.length ? `<section class="ag-card"><h2>${label} <span class="muted">${list.length}</span></h2><ul class="tl-list">${list.map((t) => row(t, by)).join("")}</ul></section>` : "";
       }).join("");
-      const pending = hireData.hires.filter((h) => h.status === "owner" || h.status === "review");
+      const pending = embed ? [] : hireData.hires.filter((h) => h.status === "owner" || h.status === "review");
       const hireCard = pending.length ? `<section class="ag-card" id="tm-hires"><h2>Hire requests <span class="muted">${pending.length}</span></h2><ul class="tm-tasks">${pending.map(hireRow).join("")}</ul></section>` : "";
       const draft = document.querySelector("#tm-backlog input")?.value || "";
-      document.getElementById("tm").innerHTML = `<div class="page-head"><h1>Tasks</h1><p class="muted ag-sub">Work the project manager handed out. <a href="#/pm">Open the chat</a></p></div>
-        <section class="ag-card tm-limits">${tasks.paused
-          ? `<b>Paused. New tasks wait.</b><button class="btn small" data-act="resume">Resume</button>`
-          : `<button class="btn small danger" data-act="stop-all">Stop everything</button>`}
-          ${tasks.tasks.filter((t) => t.merge === "proposed" && hasBranch(t)).length > 1 ? `<button class="btn small" data-act="merge-all">Merge all proposed</button>` : ""}
-          <label>Tasks at the same time <input type="number" id="tm-max" min="1" max="20" value="${tasks.max_running}"></label></section>
-        ${deployReq ? deployCard(deployReq) : ""}
+      const mergeable = tasks.tasks.filter((t) => t.merge === "proposed" && hasBranch(t)).length > 1;
+      const bar = embed ? "" : `${tasks.paused ? `<section class="ag-card tm-limits"><b>Paused. New tasks wait.</b><button class="btn small" data-act="resume">Resume</button></section>` : ""}
+        ${mergeable ? `<div><button class="btn small" data-act="merge-all">Merge all proposed</button></div>` : ""}`;
+      const into = backlogProject();
+      const next = `${bar}
+        ${!embed && deployReq ? deployCard(deployReq) : ""}
         ${hireCard}
-        ${html || `<section class="ag-card"><p>No tasks yet. Ask the project manager for something and it hands the work out from here.</p></section>`}`
-        + `<section class="ag-card"><h2>Backlog <span class="muted">${backlog.length}</span></h2>
-          <ul class="tm-backlog">${backlog.map((x) => `<li><span>${esc(x.text)}</span><button class="btn small ghost" data-act="unlist" data-item="${x.id}">Remove</button></li>`).join("")}</ul>
-          <form class="tm-form" id="tm-backlog"><input name="text" maxlength="2000" required placeholder="Something for later" aria-label="New backlog item" value="${esc(draft)}"><div class="tm-actions"><button class="btn small" type="submit">Add</button></div></form></section>`;
+        ${html || ui.emptyState({ title: "No tasks here yet", body: embed ? "Tasks appear here when they belong to this project: through a milestone of its goals, or by running in its folder."
+          : "Work the project manager hands to the team shows up here.", action: `<a class="btn small" href="#/pm">Message the project manager</a>` })}
+        <section class="ag-card"><h2>Backlog <span class="muted">${items.length}</span></h2>
+          ${items.length ? "" : `<p class="muted">Ideas not handed out yet. Add one below.</p>`}
+          <ul class="tm-backlog">${items.map((x) => `<li><span>${esc(x.text)}${!embed && projectName(x.project) ? ` <span class="muted">${esc(projectName(x.project))}</span>` : ""}</span><button class="btn small ghost" data-act="unlist" data-item="${x.id}">Remove</button></li>`).join("")}</ul>
+          <form class="tm-form" id="tm-backlog"><input name="text" maxlength="2000" required placeholder="Something for later" aria-label="New backlog item" value="${esc(draft)}">
+            <div class="tm-actions"><select name="project" aria-label="Project of the new item">${window.sidus.projectOptions?.(into) || ""}</select><button class="btn small" type="submit">Add</button></div></form></section>`;
+      const box = document.getElementById("tm");
+      if (next !== drawn) {
+        const at = document.activeElement?.closest?.("#tm [data-task] button");
+        const focus = at && `[data-task="${at.closest("[data-task]").dataset.task}"] ${at.dataset.act ? `[data-act="${at.dataset.act}"]` : ".tl-main"}`;
+        box.innerHTML = drawn = next;
+        if (focus) document.querySelector(focus)?.focus();
+      }
+      const filter = document.querySelector("#tm-only");
+      if (filter) {
+        filter.innerHTML = [["", "All projects"], ...(state.projects || []).map((p) => [String(p.id), p.name]), ["none", "No project"]]
+          .map(([v, label]) => `<option value="${v}"${v === only ? " selected" : ""}>${esc(label)}</option>`).join("");
+      }
+      const max = document.querySelector("#tm-max");
+      if (max) max.value = tasks.max_running;
+      const stop = document.querySelector('#tm-menu [data-act="stop-all"]');
+      if (stop) stop.hidden = !!tasks.paused;
+      drawPanel(by);
+    }
+    function drawPanel(by) {
+      if (openId === null) return;
+      const t = data.tasks.tasks.find((x) => x.id === openId);
+      if (!t) return panel.close();
+      const next = detail(t, by || Object.fromEntries(data.agents.agents.map((a) => [a.id, a])));
+      if (next === panelDrawn) { if (openCalls.has(openId)) loadCalls(openId); return; }
+      const inside = panel.el.contains(document.activeElement) && document.activeElement;
+      panel.open({ title: `#${t.id} ${t.title}`, body: panelDrawn = next });
+      if (inside?.dataset?.act) panel.el.querySelector(`[data-act="${inside.dataset.act}"]`)?.focus();
       openCalls.forEach(loadCalls);
-      const hit = wanted && document.querySelector(`[data-task="${wanted}"]`);
-      if (hit) { hit.classList.add("hit"); if (!found) { found = true; hit.scrollIntoView({ block: "center" }); } }
+    }
+    function show(id) {
+      openId = id;
+      panelDrawn = "";
+      drawPanel();
+      panel.el.querySelector(".ui-panel-close")?.focus();
     }
     async function mergeAll() {
       const { tasks: plan } = await api("/api/pm/merge-all");
@@ -461,15 +557,17 @@
       };
       dlg.showModal();
     }
-    const root = () => document.getElementById("tm");
     const onClick = async (e) => {
-      const tog = e.target.closest("[data-toggle]");
-      if (tog) { const id = Number(tog.closest("[data-task]").dataset.task); tog.classList.toggle("open"); tog.classList.contains("open") ? openResult.add(id) : openResult.delete(id); return; }
+      const menu = document.querySelector("#tm-menu");
+      if (menu?.open && !e.target.closest("#tm-menu")) menu.open = false;
+      const opener = e.target.closest("[data-open]");
+      if (opener) return show(Number(opener.dataset.open));
       const b = e.target.closest("button[data-act]");
       if (!b) return;
       const id = b.closest("[data-task]")?.dataset.task, act = b.dataset.act;
-      if (act === "stop-all" && !confirm("Cancel every open task and close the workers' tabs? Their changes so far stay on their branches. What an operator already changed on this machine stays changed.")) return;
-      if (act === "discard" && !confirm(`Delete the changes of task #${id}? This can't be undone.`)) return;
+      if (menu) menu.open = false;
+      if (act === "stop-all" && !(await confirmAsk("Cancel every open task and close the workers' tabs? Their changes so far stay on their branches. What an operator already changed on this machine stays changed.", { title: "Stop all tasks", confirmLabel: "Stop all", danger: true }))) return;
+      if (act === "discard" && !(await confirmAsk(`Delete the changes of task #${id}? This can't be undone.`, { title: "Discard changes", confirmLabel: "Delete", danger: true }))) return;
       if (act.startsWith("deploy-")) {
         b.disabled = true;
         const path = act.slice(7);
@@ -507,6 +605,7 @@
         if (act === "stop-all") { const r = await api("/api/pm/stop-all", { method: "POST" }); toast(`Stopped ${r.stopped} task${r.stopped === 1 ? "" : "s"}`); }
         if (act === "resume") await api("/api/pm/limits", { method: "PUT", body: { paused: false } });
         await load(); pollState();
+        b.disabled = false;   // the menu button is not redrawn
       } catch (ex) { toast(ex.message, 8000); b.disabled = false; if (act === "merge") load(); }
     };
     const onToggle = async (e) => {
@@ -517,16 +616,18 @@
         else if (!openCalls.has(id)) { openCalls.add(id); loadCalls(id); }   // a redraw reopens it: load() refreshes those
         return;
       }
-      const set = el.matches("[data-diff]") ? openDiff : el.matches("[data-goal]") ? openGoal : null;
-      if (!set) return;
-      el.open ? set.add(id) : set.delete(id);
-      if (set !== openDiff || !el.open || diffs.has(id)) return;
+      if (el.matches("[data-goal]")) { el.open ? closedGoal.delete(id) : closedGoal.add(id); return; }
+      if (!el.matches("[data-diff]")) return;
+      el.open ? openDiff.add(id) : openDiff.delete(id);
+      if (!el.open || diffs.has(id)) return;
       try { diffs.set(id, (await api(`/api/pm/tasks/${id}/diff`)).diff || "No changes."); }
       catch (ex) { toast(ex.message, 6000); return; }
       const pre = document.querySelector(`[data-task="${id}"] .tm-diff`);
       if (pre) pre.innerHTML = diffHtml(diffs.get(id));
     };
     const onChange = async (e) => {
+      if (e.target.id === "tm-only") { only = e.target.value; picked = undefined; drawn = ""; e.target.blur(); if (data) draw(); return; }
+      if (e.target.closest("#tm-backlog")) { if (e.target.name === "project") picked = Number(e.target.value) || null; return; }
       if (e.target.id === "tm-max") {
         const v = Number(e.target.value);
         e.target.blur();
@@ -552,19 +653,22 @@
       try { await api(`/api/pm/tasks/${id}/approve`, { method: "POST", body: { agent: sel.value } }); await load(); pollState(); }
       catch (ex) { toast(ex.message, 6000); }
     };
-    root().addEventListener("submit", async (e) => {
+    page().addEventListener("submit", async (e) => {
       if (e.target.id !== "tm-backlog") return;
       e.preventDefault();
       const input = e.target.elements.text;
-      try { await api("/api/pm/backlog", { method: "POST", body: { text: input.value } }); input.value = ""; input.blur(); await load(); }
+      try { await api("/api/pm/backlog", { method: "POST", body: { text: input.value, project_id: backlogProject() } }); input.value = ""; input.blur(); await load(); }
       catch (ex) { toast(ex.message, 6000); }
     });
-    root().addEventListener("click", onClick);
-    root().addEventListener("change", onChange);
-    root().addEventListener("toggle", onToggle, true);
+    page().addEventListener("click", onClick);
+    page().addEventListener("change", onChange);
+    page().addEventListener("toggle", onToggle, true);
+    page().addEventListener("keydown", (e) => { const m = document.querySelector("#tm-menu"); if (e.key === "Escape" && m?.open) { m.open = false; m.querySelector("summary").focus(); } });
     load();
     const timer = setInterval(() => !document.hidden && load(), 5000);
-    return { dispose() { disposed = true; clearInterval(timer); } };
+    // Projects can arrive after the first draw.
+    const onSessions = () => { if (data && !document.querySelector(".work select:focus, .work input:focus")) draw(); };
+    return { onSessions, dispose() { disposed = true; clearInterval(timer); } };
   }
 
   /* ---------------- #/team/tools ---------------- */
@@ -682,6 +786,7 @@
   window.sidus.registerRoute(/^#\/team\/changes$/, () => changesView());
   window.sidus.registerRoute(/^#\/team\/templates$/, () => templatesView());
   window.sidus.registerRoute(/^#\/team\/([a-z0-9-]+)$/, (m) => agentView(m[1]));
+  window.sidus.tasksView = tasksView;
   window.sidus.registerRoute(/^#\/tasks\/?$/, () => tasksView());
   window.sidus.registerRoute(/^#\/tasks\/(\d+)$/, (m) => tasksView(Number(m[1])));
 })();

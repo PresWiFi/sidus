@@ -112,7 +112,7 @@
     setMain(`${topbar("Roll back")}<div class="scroll"><div class="page settings" id="rb"><p class="muted">Loading…</p></div></div>`);
     const root = document.getElementById("rb");
     api("/api/pm/policy").then((p) => {
-      root.innerHTML = `<section class="card settings-card"><h2>Roll back Sidus</h2>
+      root.innerHTML = `<section class="card settings-card"><h1>Roll back Sidus</h1>
         ${p.backup ? `<p>Restore version <b>${esc(p.backup.version)}</b>, the backup made before the last deploy${p.backup.task ? ` (after task #${esc(p.backup.task)})` : ""}, and restart. Merges stay in git.</p>
           <div class="form-actions"><button class="btn primary" type="button">Roll back</button></div>` : `<p>There is no backup to roll back to.</p>`}
         <p class="hint">${esc(last(p))}</p><p class="error" role="alert"></p></section>`;

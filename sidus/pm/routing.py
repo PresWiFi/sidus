@@ -52,7 +52,7 @@ def strained(a: dict, plans: dict | None, now: float | None = None) -> bool:
 
 def _platform(a: dict) -> str:
     """What goes down together: everyone on a plan, but only one worker on OpenRouter or a model server."""
-    return a["adapter"] if a["adapter"] in ("claude", "codex") else a["id"]
+    return a["adapter"] if a["adapter"] in ("claude", "codex", "gemini") else a["id"]
 
 
 def mark_down(d, a: dict, why: str, now: float) -> None:

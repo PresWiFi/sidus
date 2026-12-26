@@ -23,6 +23,8 @@ global.window = { addEventListener() {}, sidus: { state: {}, toast: (m) => { thr
   esc: (s) => String(s ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/"/g, "&quot;"),
   registerRoute: (re, fn) => routes.push([re, fn]), api: async (p) => DATA[p.split("?")[0]] ?? {},
   scheduled: { keepOpen: (f) => f(), jobList: blank, allNeeds: blank, unassigned: blank, extras: blank, bind() {} } } };
+window.sidus.ui = (require(process.argv[1].replace("team.js", "ui.js")), window.sidusUI);
+window.sidus.projectOptions = blank;
 require(process.argv[1]);
 const [re, fn] = routes.find(([re]) => re.test(process.argv[3]));
 fn(process.argv[3].match(re));
@@ -64,7 +66,7 @@ def test_pages_say_what_an_operator_is(client, tmp_path, monkeypatch):
     assert "so an operator won't start" in page(client, "#/team/operator")
     t = d.create_task("Install jq", "apt install jq", "operator", "/usr", operator=True)
     d.set_task(t["id"], status="done", started=1, finished=60, result="Installed.")
-    html = page(client, "#/tasks", **{"/api/pm/tasks": client.get("/api/pm/tasks").json()})
+    html = page(client, f"#/tasks/{t['id']}", **{"/api/pm/tasks": client.get("/api/pm/tasks").json()})
     for text in ("operator, as root", "apt install jq", "Installed.", "Tool calls"):
         assert text in html
 

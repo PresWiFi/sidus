@@ -116,7 +116,7 @@
           <div class="ag-replybox-foot"><span class="muted">${n.target.kind === "tmux" ? "Typed into the session, then Enter" : "Sent to the agent"}</span>
           <button class="btn small" type="submit">Send</button></div></form>` : "";
       return `<li class="ph-note ph-${esc(n.state)}" data-id="${n.id}">
-        <div class="ph-note-head"><span class="ag-pill ph-l-${esc(n.level)}">${esc(LEVEL_TEXT[n.level] || n.level)}</span>
+        <div class="ph-note-head">${window.sidus.ui.statusBadge(n.level === "error" ? "failed" : n.level === "update" ? "working" : n.level === "info" ? "idle" : "needs", LEVEL_TEXT[n.level] || n.level)}
           <b>${esc(n.title)}</b><span class="ag-time">${stamp(n.ts)} · ${esc(n.source)}${n.quiet ? " · silent" : ""}</span></div>
         ${n.body ? `<details><summary>Details</summary><pre class="ph-body">${esc(n.body)}</pre></details>` : ""}
         ${state ? `<p class="muted ph-state">${esc(state)}${n.answer ? `: “${esc(n.answer)}”` : ""}</p>` : ""}
@@ -191,10 +191,10 @@
       const b = e.target.closest("button[data-ph]");
       if (!b) return;
       const act = b.dataset.ph;
-      if ((act === "repair" && !confirm("Pair a different phone? The phone paired now stops getting notifications.")) ||
-          (act === "unpair" && !confirm("Unpair? The phone stops getting notifications.")) ||
-          (act === "tg-unpair" && !confirm("Unpair Telegram? It stops getting notifications.")) ||
-          (act === "tg-remove" && !confirm("Remove the bot? Sidus deletes its token and stops using Telegram."))) return;
+      if ((act === "repair" && !(await window.sidus.ui.confirm("Pair a different phone? The phone paired now stops getting notifications.", { title: "Pair phone", confirmLabel: "Pair" }))) ||
+          (act === "unpair" && !(await window.sidus.ui.confirm("Unpair? The phone stops getting notifications.", { title: "Unpair phone", confirmLabel: "Unpair", danger: true }))) ||
+          (act === "tg-unpair" && !(await window.sidus.ui.confirm("Unpair Telegram? It stops getting notifications.", { title: "Unpair Telegram", confirmLabel: "Unpair", danger: true }))) ||
+          (act === "tg-remove" && !(await window.sidus.ui.confirm("Remove the bot? Sidus deletes its token and stops using Telegram.", { title: "Remove Telegram bot", confirmLabel: "Remove", danger: true })))) return;
       b.disabled = true;
       try {
         if (act === "pair" || act === "repair") pairing = await api("/api/notify/pair", { method: "POST" });

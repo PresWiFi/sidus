@@ -346,6 +346,24 @@ def holds(repo: str, ref: str, commit: str) -> bool:
         return False
 
 
+def contained(task: dict) -> str | None:
+    """Why there is nothing left to merge: "empty" if the branch has no commits of its own, "included" if the branch it
+    goes into has them all. None if it has unmerged commits or its worktree has uncommitted changes. Raises GitError
+    if either branch is missing."""
+    if not task["base_branch"]:
+        return None
+    commit, base = heads(task)
+    if not holds(task["repo"], base, commit):
+        return None
+    if task["worktree"] and os.path.isdir(task["worktree"]):
+        git_dir = _admin(task)
+        env = {"GIT_DIR": git_dir, "GIT_WORK_TREE": task["worktree"]}
+        if _merging(git_dir) or git("--no-optional-locks", "status", "--porcelain", "--untracked-files=normal",
+                                    cwd=task["worktree"], env=env):
+            return None
+    return "empty" if holds(task["repo"], task["base"], commit) else "included"
+
+
 class Conflict(GitError):
     """The branch doesn't merge."""
 

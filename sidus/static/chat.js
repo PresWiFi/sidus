@@ -39,7 +39,7 @@
         <div class="pc-att" hidden></div>
         <textarea rows="1" placeholder="${esc(placeholder)}" aria-label="${esc(placeholder)}" autocomplete="off"></textarea>
         <div class="pc-actions">
-          <button type="button" class="icon-btn pc-clip" title="Attach files (or paste, or drop them here)" aria-label="Attach files">📎</button>
+          ${window.sidus.ui.iconButton({ icon: "paperclip", ariaLabel: "Attach files", title: "Attach files (or paste, or drop them here)", className: "pc-clip" })}
           <input type="file" multiple hidden>${extra}
           <span class="pc-hint muted">Enter to send · Shift+Enter for a new line</span>
           <button type="button" class="btn small pc-stop" hidden title="Interrupt (Esc)">Stop</button>
@@ -58,7 +58,7 @@
           ${a.url ? `<img src="${esc(a.url)}" alt="">` : `<span class="pc-att-ic">📄</span>`}
           <span class="pc-att-name">${esc(a.name)}</span>
           ${a.state === "up" ? `<span class="pc-att-pct">${Math.round(a.pct * 100)}%</span>` : a.state === "err" ? `<span class="pc-att-pct">failed</span>` : ""}
-          <button type="button" class="pc-att-x" data-rm="${esc(a.id)}" aria-label="Remove ${esc(a.name)}">×</button></div>`).join("");
+          <button type="button" class="pc-att-x" data-rm="${esc(a.id)}" aria-label="Remove ${esc(a.name)}" title="Remove">${window.sidus.ui.icon("close", 14)}</button></div>`).join("");
     }
     async function addFiles(list) {
       const files = [...list].filter((f) => f && f.size !== undefined);
@@ -423,7 +423,7 @@
   }
 
   /* ---------------- a session's chat (the Chat tab) ---------------- */
-  const COLOR = { claude: "#c2613f", codex: "#0f8a6d", opencode: "#4b6bd6" };
+  const COLOR = { claude: "#c2613f", codex: "#0f8a6d", opencode: "#4b6bd6", gemini: "#8a5bd1" };
   const firstMessages = {};         // conversation ID or tab name -> message sent from the new-chat page
 
   function sessionChat(root, { sid, name, agent, nick, openTerminal, onData }) {

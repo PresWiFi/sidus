@@ -76,7 +76,7 @@ Prompts, transcripts, task briefs and results, question texts, commands, full pa
 
 Off by default (`hooks_in`). Under **Settings > Integrations > Incoming webhooks** you can let another system either
 
-- **record** a delivery, which you find in the Inbox on the Board (needs Planning), or
+- **record** a delivery, which you find in the Inbox on a project's Board (needs Planning), or
 - **run** one scheduled task you picked, which has to be a read-only agent task.
 
 That is all a webhook can do. It can't approve, merge, deploy, change a setting or read anything.

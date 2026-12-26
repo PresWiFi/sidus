@@ -271,3 +271,21 @@ def test_a_secret_cut_by_truncation_is_hidden(token, monkeypatch, cut):
     assert "sk-ant" not in bearer(token).get("/api/v1/sessions").text
     assert "sk-ant" not in label
     assert "sk-ant" not in pmdb.clean_agent({"nick": title})["nick"]
+
+
+def test_hire_and_idless_chat_links(busy, client, token):
+    web = client.get("/api/integrations/attention").json()["items"]
+    assert next(a for a in web if a["kind"] == "hire")["link"] == "#/tasks"
+    assert next(a for a in web if a["kind"] == "session")["tmux"] == "LEAK-tmux"
+
+
+def test_waiting_chat_without_an_id_opens_its_terminal_for_the_owner_only(client, token, monkeypatch):
+    monkeypatch.setattr(integrations.index, "list", lambda: [])
+    monkeypatch.setattr(integrations.codex_index, "list", lambda: [])
+    monkeypatch.setattr(integrations.tmux, "list_sessions", lambda *a, **k: [
+        {"name": "cc-new", "claude_id": None, "label": "Build", "cwd": "/w", "created": 0, "activity": 0,
+         "claude": {"status": "waiting"}}])
+    web = client.get("/api/integrations/attention").json()["items"]
+    assert [(a["link"], a["tmux"]) for a in web] == [("#/t/cc-new", "cc-new")]
+    r = bearer(token).get("/api/v1/attention")
+    assert r.json()["attention"][0]["link"] == "#/" and "cc-new" not in r.text

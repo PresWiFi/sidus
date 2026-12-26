@@ -135,7 +135,8 @@ def conflicts(r, now: float) -> None:
                 kind="code", criteria=[*t["criteria"], "No conflict markers are left", "What both sides meant still works"],
                 minutes=t["minutes"], manager=t["manager"], why=f"The merge of #{t['id']} conflicts", difficulty="hard",
                 risk=CONFLICT_RISK, private=None if t["private"] is None else bool(t["private"]), review=True,
-                retry_of=t["id"], conflict_of=first, milestone=t["milestone"], priority=t["priority"], due=t["due"])
+                retry_of=t["id"], conflict_of=first, milestone=t["milestone"], priority=t["priority"], due=t["due"],
+                project_id=t["project_id"])
         except (ValueError, OSError) as e:
             d.log("task", f"#{t['id']}: couldn't make a conflict task: {e}", task=t["id"], agent=t["agent"])
             continue

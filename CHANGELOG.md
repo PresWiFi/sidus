@@ -1,25 +1,15 @@
 # Changelog
 
-## Unreleased
+## 0.36.0
 
-- Security: `X-Forwarded-*` headers count only from the proxies in the new `SIDUS_TRUSTED_PROXIES` (default: this machine). Before, any client could forge its address and get past the sign-in rate limit. **If your reverse proxy or tunnel runs on another machine or in another container, set it** to the proxy's address. See [Behind a reverse proxy](docs/security.md#behind-a-reverse-proxy). The Tailscale sidecar needs no change with the updated `docker-compose.tailscale.yml`.
-- Links in messages use this machine's LAN address when `SIDUS_PUBLIC_URL` isn't set. Set it if you open Sidus through a proxy, or run it in Docker.
-- Off by default: business templates (`templates`): Software project, Content publishing and Small online shop, applied and undone from Team > Templates. See [Templates](docs/templates.md).
-- Off by default: team memory (`memory`, `memory_read`, `memory_write`): decisions and past work, searchable by agents within their own project, with a Memory page for the owner.
-- Insights page: results (first-pass, rework, tokens, waiting time), improvement proposals and a plan usage forecast.
-- Off by default: team changes by the project manager (`pm_team`), including adding workers within a token budget, with Team > Changes and Undo.
-- Off by default: the project manager may approve for the owner (`pm_approves`) and decide hires (`pm_hires`).
-- Off by default: release agent (`release_agent`), which also resolves merge conflicts for review. The Phone page lists what runs outside the sandbox. Every proposed merge is now tested on the merge result, and a merge waits for that test.
-- Telegram: Merge, Approve/Deny and question buttons (with the project manager sandbox). By default only approvals and questions waiting on you are sent.
-- A running task picks up a replaced Claude sign-in by itself. Retried reviews count.
-- Faster chat on phones: unchanged chats are no longer resent, responses are compressed, and session listing scans processes once. A finished task's tab closes 30 minutes later unless in use.
-- Off by default: incoming webhooks (`hooks_in`), under Settings > Integrations. `POST /api/v1/hook` records a delivery in the board's Inbox or starts one read-only scheduled task you picked. See [Incoming webhooks](docs/integrations.md#incoming-webhooks).
-- Off by default: outgoing webhooks, under Settings > Integrations. Signed POSTs to one URL when a task changes status or merge state, a milestone is done or overdue, or something new waits for you. See [Outgoing webhooks](docs/integrations.md#outgoing-webhooks).
-- Off by default: `planning`, under Settings > Automation. A Board page with sprint filter and progress; goals and milestones over the web API, goal tools for the project manager's chat, priority and due dates that order the queue, and due and overdue notices.
-- For changes to Sidus, reviewers and the project manager say whether the change could affect sign-in, approval, merge, deploy, reach or secrets, or delete stored data. Shown on the Tasks page.
-- Off by default: auto-merge Sidus's own code (`merge_sidus`) while the project manager's chat is sandboxed. See [Sidus code without a click](docs/automation.md#sidus-code-without-a-click).
-- Off by default: network limits for workers, test runs and the sandboxed project manager. They reach public addresses only, through a proxy per tab that logs host names. See [Network limits](docs/security.md#network-limits).
-- The guard tests fail if a worker's sandbox holds any path outside the known ones, such as `/root/.ssh` or `/etc/ssh`.
+Changes since 0.35.0.
+
+- New navigation: **Inbox**, **Chats**, **Work**, **Team**, **Insights** and **Settings**, with a bottom tab bar on phones. Sidus now opens on the Inbox; the dashboard is under Insights > Overview. Old addresses still work.
+- Inbox: approvals, merges, questions, blocked and failed tasks, waiting chats and running work in one list, answered from a side panel.
+- Work: Projects, All tasks and Scheduled, with a Board and task list for each project.
+- Redesigned Team page, new icons and confirmation dialogs, and keyboard and screen reader fixes.
+- Gemini workers, through Google's Antigravity CLI (`agy`). Off until you add a worker with the platform Gemini. See [Gemini workers](docs/how-it-works.md#gemini-workers).
+- Fixed: the board showed already merged work as needing you; an ordinary reply could be titled "needs your approval"; bare `ACCESS_KEY` values weren't scrubbed.
 
 ## 0.35.0
 

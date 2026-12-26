@@ -8,6 +8,8 @@ Details behind the [README](../README.md).
 |---|---|
 | ![Setup](setup.png) | ![Connect your AI](connect-ai.png) |
 
+After setup, Sidus opens on the **Inbox**. The other pages are **Chats**, **Work** (Projects, All tasks, Scheduled), **Team** (Conversations, Context, Memory), **Insights** (Overview, Activity, Costs, Insights) and **Settings** (with Phone). "Tasks page" below means **Work > All tasks**.
+
 Sidus has one account, and only someone who can read its log (where the setup code is printed) can create it.
 
 **Upgrading from a version before accounts:**
@@ -17,7 +19,7 @@ Sidus has one account, and only someone who can read its log (where the setup co
 
 ## Agents and models
 
-**New session** lets you pick the agent and model:
+**Direct chat with Claude** starts a chat with a project, folder, model and mode. **More options** adds Codex, local models, a plain shell and cloning:
 
 ![New session](new-session.png)
 
@@ -25,7 +27,7 @@ Sidus has one account, and only someone who can read its log (where the setup co
 - **Codex** with your ChatGPT plan, or with a local model on Ollama or llama.cpp (no ChatGPT sign-in needed for that).
 - **Plain shell.**
 
-Codex sessions get the same treatment as Claude's: they're listed in the sidebar (tagged *Codex*), have a transcript with tool calls, show working/waiting status, can be resumed, forked, and restored after a restart. The dashboard's token activity counts both, and a **ChatGPT usage** card shows your Codex plan limits (also in the sidebar, next to Claude's).
+Codex sessions get the same treatment as Claude's: they're listed in the sidebar (tagged *Codex*), have a transcript with tool calls, show working/waiting status, can be resumed, forked, and restored after a restart. The token activity under **Insights > Overview** counts both, and a **ChatGPT usage** card shows your Codex plan limits (also in the sidebar, next to Claude's).
 
 Sessions on local models are tagged *Ollama* or *llama.cpp*. Sidus remembers which server and model a session used, so **Resume** and restore start it the same way. Claude Code's cost estimate is hidden for them, since it prices local models as if they were Claude.
 
@@ -58,7 +60,7 @@ Sidus runs the [GitHub CLI](https://cli.github.com/) (`gh auth login`, then `gh 
 
 If you can't use the device code, choose **Use a token instead** and paste a classic personal access token with the `repo`, `read:org`, and `workflow` scopes. **Unlink** signs `gh` out and removes the git setting.
 
-To start on a repo, open **New session**, pick the parent folder, open **Clone from GitHub**, and pick a repo (or type `owner/name`). Sidus clones it into that folder and selects it for the session.
+To start on a repo, open **Direct chat with Claude > More options**, pick the parent folder, open **Clone from GitHub**, and pick a repo (or type `owner/name`). Sidus clones it into that folder and selects it for the session.
 
 ## Chats
 
@@ -82,7 +84,7 @@ The project manager hands tasks to the workers on the **Team** page. A worker is
 | Local model | OpenCode | An Ollama or llama.cpp server from Settings |
 | OpenRouter | OpenCode | `SIDUS_OPENROUTER_KEY` |
 | OpenCode | OpenCode | A provider set up with `opencode auth login` |
-| Gemini CLI | | Not available yet |
+| Gemini | `agy` | Google's Antigravity CLI, signed in with your Google plan |
 
 - A task has a goal, a folder, what has to be true when it's done, and optionally a time and a token budget. Its result has a status, a summary, the checks that were run, the changed files, tokens and cost.
 - A **code** task needs a git repository with at least one commit. It gets its own worktree and branch (`sidus/task-N-...`) from the last commit, so uncommitted changes and ignored files aren't in it. Sidus commits the worker's changes when the task ends, also when it failed or was cancelled.
@@ -111,6 +113,23 @@ The project manager hands tasks to the workers on the **Team** page. A worker is
 - **Costs** adds up tokens and money by worker, platform and task, including the project manager's own chats. Work on your Claude or ChatGPT plan is counted in tokens next to the plan's limits; only work paid per token has a price. OpenCode calculates that price, so your provider's bill is what counts.
 - To add a platform, add a module to `sidus/pm/adapters/`. `base.py` describes the interface and `codex.py` is a full example.
 
+### Gemini workers
+
+Gemini runs through Google's [Antigravity CLI](https://antigravity.google/docs/cli/) (`agy`). Sidus starts the unmodified program and never reads its sign-in. Nothing changes until you add a worker with the platform Gemini.
+
+1. Install `agy` for the user Sidus runs as. Sidus looks on `PATH` and in `~/.local/bin`; `SIDUS_AGY_CMD` names another place.
+2. Run `agy login --no-browser` in a terminal there. **Settings** then shows Gemini as linked. The sign-in has to be the file `~/.gemini/antigravity-cli/antigravity-oauth-token-unified`, which `agy` uses on a machine without a keyring.
+3. Add a worker on the Team page. Model is empty for the default, or a name from `agy models`.
+
+What Gemini workers can't do that Claude workers can:
+
+- Run with `SIDUS_SANDBOX=off`, or have the full homelab key.
+- Be prompted again. `agy` exits when the model stops, so there is no reminder to call `finish`, no pause for a teammate's answer, and no typing into the tab.
+- Carry on after a restart of the machine. The task ends and can be retried.
+- Show plan usage. "Starts on its own under a limit" therefore always asks, and Sidus only notices the limit when `agy` reports it; the task then moves to the next worker. AI credits are never spent.
+- Have their tool calls logged. The tab shows them.
+- Be the release agent, or run chats and scheduled sessions. Gemini is for workers only.
+
 ### Team > Changes
 
 What the project manager changed in its team, with its reason and old and new values: the last 100. With [Project manager changes its team](automation.md#team-changes) on (off by default), you can undo a change here if nothing it touched changed since.
@@ -127,6 +146,7 @@ A task on the Tasks page lists each tool call of its worker: time, tool, a short
 |---|---|
 | Claude Code | Yes, including its subagents |
 | Codex | No |
+| Gemini | No |
 | OpenCode, Local model, OpenRouter | No |
 
 Sidus reads the Claude Code transcript every half second, up to 8 MiB per file, and copies new calls into its database, outside the sandbox. It finds the transcript by conversation in any project folder, because Claude Code moves it when the working directory changes. Holes in a sparse file are skipped. In the subagents folder, links aren't followed, hard-linked files aren't read, and at most 2000 entries, 4 folders deep, are looked at. A finished task is read for another 24 hours. Deleting or editing the transcript doesn't remove or change stored calls. It is still a copy of a file the worker can write, so a worker that sets out to can:
@@ -177,7 +197,7 @@ Off by default. The Memory page has the settings, search, a decision timeline, t
 
 ## Scheduled tasks
 
-**Scheduled tasks** in the sidebar runs a prompt on a schedule: once, every hour, every day, on chosen weekdays, or a cron expression (`minute hour day-of-month month day-of-week`, for example `0 9 * * 1-5` for 09:00 on weekdays). Times are in the server's time zone (`TZ`).
+**Scheduled tasks** (**Work > Scheduled**) runs a prompt on a schedule: once, every hour, every day, on chosen weekdays, or a cron expression (`minute hour day-of-month month day-of-week`, for example `0 9 * * 1-5` for 09:00 on weekdays). Times are in the server's time zone (`TZ`).
 
 Each task has its own session, in the sidebar tagged *Scheduled*, and keeps one conversation going:
 
@@ -224,6 +244,7 @@ Each `SIDUS_*` variable can also be given under its old name, `HANGAR_*`. The `S
 | `CLAUDE_CONFIG_DIR` | `~/.claude` | Claude Code's folder. In Docker, set `CLAUDE_DIR` in `.env` instead to choose what's mounted there (default: Sidus's own `sidus-claude` volume). |
 | `CODEX_HOME` | `~/.codex` | Codex CLI's folder (login, config, session logs). |
 | `SIDUS_CODEX_DOWNLOAD_BASE` | GitHub releases | Mirror or local folder (`file:///...`) to install Codex from. The SHA-256 check still applies. |
+| `SIDUS_AGY_CMD` | `agy` | Google's Antigravity CLI, for Gemini workers. |
 | `SIDUS_AUTORESTORE` | `false` (`true` in compose) | Resume the sessions that were running when Sidus last stopped. |
 | `SIDUS_CLAUDE_ARGS` | | Extra arguments for every new or resumed session. |
 | `ALLOW_SUDO` (build) | `true` | Docker only: give Claude sudo, with a permission prompt for each sudo command. |

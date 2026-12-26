@@ -300,7 +300,7 @@ def make_box(t: dict, a: dict, cwd: str, data_dir: Path) -> sandbox.Box | None:
         box.ro(cwd)
     box.context(settings.context_dir)
     # A workspace can contain these, e.g. when it is the home folder.
-    for p in (data_dir, settings.claude_dir, settings.codex_home, Path.home() / ".ssh", Path.home() / ".config",
+    for p in (data_dir, settings.claude_dir, settings.codex_home, settings.gemini_home, Path.home() / ".ssh", Path.home() / ".config",
               settings.homelab_ssh, settings.homelab_full_ssh):
         box.hide(p)
     if t["repo"]:
@@ -500,6 +500,9 @@ class Runner:
         self._close_cancelled(live)
         self._collect(live, now)
         self._close_finished(live, now)
+        if not d.get_meta("contained_swept"):   # once: tasks that were already contained before this version
+            self._mark_contained()
+            d.set_meta("contained_swept", True)
         self.check()
         self._review(now)
         if self.schedules:
@@ -876,7 +879,7 @@ class Runner:
                     a["id"], t["cwd"], [t["id"]], kind="read", minutes=t["minutes"], manager=t["manager"],
                     why=f"{'Review' if kind == 'review' else 'Test'} asked for with #{t['id']}", difficulty=t["difficulty"],
                     private=None if t["private"] is None else bool(t["private"]), review_of=t["id"],
-                    milestone=t["milestone"], priority=t["priority"], due=t["due"]))
+                    milestone=t["milestone"], priority=t["priority"], due=t["due"], project_id=t["project_id"]))
             except ValueError as e:
                 d.log("task", f"#{t['id']}: couldn't have it checked by {a['nick']}: {e}", task=t["id"], agent=a["id"])
         if not made:
@@ -1011,7 +1014,28 @@ class Runner:
                 self._clear(t, drop_branch=True)
             except ValueError as e:
                 self.d.log("task", f"#{task_id}: merged, but couldn't clean up: {e}", task=task_id, agent=t["agent"])
+            self._mark_contained()
             return self.d.task(task_id)
+
+    def _mark_contained(self) -> None:
+        """Mark finished tasks that have nothing left to merge as merged, so they no longer wait on the owner. Their
+        branches and worktrees stay."""
+        d = self.d
+        for t in d.tasks(limit=100_000):
+            if not t["branch"] or t["merge"] in ("merged", "discarded") or t["status"] in pmdb.OPEN or not t["collected"] \
+                    or t["review"] and not t["reviewed"] or any(r["status"] in pmdb.OPEN for r in d.reviews(t["id"])):
+                continue
+            try:
+                why = worktrees.contained(t)
+            except (ValueError, OSError):
+                continue
+            if not why:
+                continue
+            note = (f"No changes: its branch had nothing to merge into {t['base_branch']}." if why == "empty" else
+                    f"Included in another merge: {t['base_branch']} has all its commits.")
+            check = {"sidus_check": {"state": "not_checked", "details": note}} if t["sidus_check"].get("state") == "pending" else {}
+            d.set_task(t["id"], merge="merged", merge_note=note, **check)
+            d.log("task", f"#{t['id']}: {note}", task=t["id"], agent=t["agent"])
 
     def _resolved(self, t: dict, held: list[dict]) -> None:
         """Task `t` was merged, and with it the conflict tasks `held` in its branch and the work that they, or `t` as one,
@@ -1066,7 +1090,9 @@ class Runner:
             for t in plan:
                 r = {"id": t["id"], "title": t["title"], "status": "not_merged",
                      "detail": f"Stopped after #{stopped} failed." if stopped else ""}
-                if not stopped:
+                if not stopped and (now := self.d.task(t["id"]))["merge"] == "merged":   # an earlier one brought it
+                    r.update(status="merged", detail=now["merge_note"])
+                elif not stopped:
                     try:
                         r.update(status="merged", detail=self.merge(t["id"], batch=done)["merge_note"])
                     except (KeyError, ValueError, OSError) as e:
@@ -1422,7 +1448,8 @@ class Runner:
                                 homelab=bool(t["homelab"]), review=bool(t["review"]), tester=bool(t["tester"]),
                                 operator=bool(t["operator"]),
                                 retry_of=t["id"], milestone=t["milestone"], priority=t["priority"], due=t["due"],
-                                allow_pm=bool(t["scheduled"] and a and a["is_pm"]), hook=t["hook"], conflict_of=t["conflict_of"])
+                                allow_pm=bool(t["scheduled"] and a and a["is_pm"]), hook=t["hook"], conflict_of=t["conflict_of"],
+                                project_id=t["project_id"])
             if t["scheduled"] and self.schedules:   # still a run of its schedule
                 new = d.set_task(new["id"], scheduled=t["scheduled"], mode=t["mode"],
                                  run_id=self.schedules.new_run(t["scheduled"], t["cwd"], True))

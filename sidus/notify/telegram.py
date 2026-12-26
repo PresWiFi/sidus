@@ -35,7 +35,7 @@ HELP = "Reply to a specific notification (swipe or long-press it) to answer it. 
 # Each pattern has to stay linear on hostile input: scrub() runs on whole files in the runner's tick. So a pattern that
 # can start at many places inside one run of characters only tries once per run: `(?<![...])` is the start of a run,
 # and what follows walks forward to the first place a match could start.
-_WORDS = r"password|passwd|secret|token|api[_-]?key"
+_WORDS = r"password|passwd|secret|token|api[_-]?key|access[_-]?key"
 _SECRETS = [re.compile(p, f) for p, f in [
     (r"-----BEGIN [A-Z ]*PRIVATE KEY-----.*?(-----END [A-Z ]*PRIVATE KEY-----|\Z)", re.S),
     (r"(?<!\d)\d{6,}:[A-Za-z0-9_-]{30,}", 0),                             # Telegram bot token

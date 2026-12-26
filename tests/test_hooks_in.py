@@ -574,18 +574,17 @@ const esc = eval(src.match(/const esc = (.*);\\n/)[1]);
 const el = () => new Proxy({ innerHTML: "", elements: new Proxy({}, { get: () => el() }), addEventListener() {}, querySelectorAll: () => [], dataset: {} },
   { get: (t, k) => (k in t ? t[k] : undefined), set: (t, k, v) => ((t[k] = v), true) });
 const page = {}, at = (s) => (page[s] ||= Object.assign(el(), { querySelector: s === "#dialog[open]" ? null : at }));
-let board;
 const data = JSON.parse(process.argv[2]);
 global.document = { querySelector: (s) => (s === "#dialog[open]" ? null : at(s)), getElementById: at, activeElement: null };
 global.localStorage = { getItem: () => "", setItem() {} };
 global.setInterval = () => 0;
 global.window = { sidus: { esc, fmt: { ago: String }, toast() {}, copyWithToast() {}, topbar: () => "", setMain() {}, state: {},
-  registerRoute: (_, view) => { board = view; }, api: async (path) => data[path] } };
+  api: async (path) => data[path] } };
 require(process.argv[1] + "/integrations.js");
 require(process.argv[1] + "/board.js");
 (async () => {
   window.sidus.integrationsCard(at("card"));
-  board();
+  window.sidus.boardView();
   await new Promise((r) => setTimeout(r, 50));
   console.log(JSON.stringify({ settings: at("#int-hooks-in").innerHTML, board: at("bd").innerHTML }));
 })();

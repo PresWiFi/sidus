@@ -63,7 +63,7 @@
   }
 
   function view() {
-    setMain(`${topbar("Insights")}<div class="scroll"><div class="page tm-page" id="iv"><p class="muted">Loading…</p></div></div>`);
+    setMain(`${topbar("Insights")}<div class="scroll" tabindex="0"><div class="page tm-page" id="iv"><p class="muted">Loading…</p></div></div>`);
     let disposed = false, loaded = false;
     async function load() {
       try {

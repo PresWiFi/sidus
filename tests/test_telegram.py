@@ -239,6 +239,8 @@ def test_secrets_are_hidden():
     ("--password hunter2secret", "hunter2secret"),
     ("Authorization: Basic dXNlcjpwYXNzd29yZA==", "dXNlcjpwYXNzd29yZA=="),
     ("password=hunter2secret", "hunter2secret"),
+    ("ACCESS_KEY=abcd1234efgh", "abcd1234efgh"),
+    ("access-key: abcd1234efgh", "abcd1234efgh"),
     ('"token": "abc123def456"', "abc123def456"),
     ("Authorization: Bearer abc.def/ghi+jkl=", "abc.def/ghi+jkl="),
 ])
@@ -247,7 +249,8 @@ def test_listed_secrets_are_redacted(text, secret):
     assert secret not in out and "[hidden]" in out and out.endswith(" now")
 
 
-@pytest.mark.parametrize("text", ["the token expired", "git log --format oneline", "run with --level error"])
+@pytest.mark.parametrize("text", ["the token expired", "git log --format oneline", "run with --level error",
+                                  "you need the access key before deploying", "the access_key setting is required"])
 def test_plain_text_is_unchanged(text):
     assert scrub(text) == text
 

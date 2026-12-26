@@ -1,12 +1,12 @@
 /* #/pm: the project manager's chat. The conversation itself is chat.js; this adds what only the PM has: handoff and
    report cards, the daily new chat with its handoff note, and the chat history. The terminal is at #/t/pm. */
 (() => {
-  const { api, esc, toast, setMain, fileLinks, state, mountChat, avatar } = window.sidus;
+  const { api, esc, toast, setMain, fileLinks, state, mountChat, avatar, ui } = window.sidus;
 
   const STATUS = { waiting: "Waiting", needs_ok: "Needs your OK", queued: "Starting", running: "Running",
     needs_you: "Blocked", done: "Done", failed: "Failed", cancelled: "Cancelled" };
   const md = (t) => fileLinks(DOMPurify.sanitize(marked.parse(t || "", { breaks: false, gfm: true })));
-  const chip = (s) => `<span class="tm-chip tm-${esc(s)}">${esc(STATUS[s] || s)}</span>`;
+  const chip = (s) => ui.statusBadge(s, STATUS[s] || s);
   const day = (ts) => new Date(ts * 1000).toLocaleDateString(undefined, { weekday: "short", month: "short", day: "numeric" });
   const clock = (ts) => new Date(ts * 1000).toLocaleTimeString(undefined, { hour: "numeric", minute: "2-digit" });
 
@@ -27,8 +27,8 @@
 
   /* pastId: show that earlier chat read-only, from /api/pm/chats/<id>. Otherwise the live chat. */
   function chatView(pastId = null) {
-    setMain(`<div class="topbar pc-top"><button class="icon-btn only-mobile" data-act="menu" aria-label="Open menu">☰</button>
-        <span class="pc-who" id="pc-who"></span>
+    setMain(`<div class="topbar pc-top"><a class="icon-btn" href="#/" aria-label="Back to Inbox" title="Back to Inbox">←</a>${ui.iconButton({ icon: "menu", ariaLabel: "Open session list", title: "Open session list", className: "only-mobile", attrs: 'data-act="menu"' })}
+        <h1 class="pc-who" id="pc-who">Project manager</h1>
         <select id="pc-project" aria-label="Project of this chat" title="Project of this chat" hidden></select>
         ${pastId ? `<a class="btn small ghost" href="#/pm/history">History</a><a class="btn small" href="#/pm">Current chat</a>`
           : `<button type="button" class="btn small ghost" id="pc-new-chat" title="Writes a handoff note, then starts fresh">New chat</button>
@@ -121,7 +121,7 @@
         try { await api("/api/pm/new-chat", { method: "POST", body: { project_id } }); toast(`${nick} is writing a handoff note`); } catch (err) { toast(err.message); }
         view.reload();
       };
-      if (!state.projects.length) { if (confirm(ask)) start(null); return; }
+      if (!state.projects.length) { if (await ui.confirm(ask, { title: "New chat", confirmLabel: "Start" })) start(null); return; }
       const dlg = document.querySelector("#dialog");
       dlg.innerHTML = `<form method="dialog"><h2>New chat</h2><p>${esc(ask)}</p>
         <label class="field"><span>Project</span><select id="pn-project">${window.sidus.projectOptions()}</select></label>
@@ -135,8 +135,8 @@
 
   /* ---------------- #/pm/history ---------------- */
   function historyView() {
-    setMain(`<div class="topbar pc-top"><button class="icon-btn only-mobile" data-act="menu" aria-label="Open menu">☰</button>
-        <span class="t" style="flex:1;font-weight:600">Chat history</span><a class="btn small" href="#/pm">Current chat</a></div>
+    setMain(`<div class="topbar pc-top"><a class="icon-btn" href="#/" aria-label="Back to Inbox" title="Back to Inbox">←</a>${ui.iconButton({ icon: "menu", ariaLabel: "Open session list", title: "Open session list", className: "only-mobile", attrs: 'data-act="menu"' })}
+        <h1 class="t pc-who">Chat history</h1><a class="btn small" href="#/pm">Current chat</a></div>
       <div class="scroll"><div class="pc-thread" id="pc-hist"><p class="muted">Loading…</p></div></div>`);
     let disposed = false;
     api("/api/pm/chats").then(({ chats }) => {

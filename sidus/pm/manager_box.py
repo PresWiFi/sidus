@@ -115,7 +115,7 @@ def secret_name(name: str) -> bool:
 def private_paths(d) -> list[str]:
     """Sidus's data, sign-ins and keys, as real paths."""
     home = Path.home()
-    paths = [Path(d.path).resolve().parent, settings.data_dir, settings.claude_dir, settings.codex_home, home / ".ssh",
+    paths = [Path(d.path).resolve().parent, settings.data_dir, settings.claude_dir, settings.codex_home, settings.gemini_home, home / ".ssh",
              home / ".config", os.environ.get("GH_CONFIG_DIR"), home / ".git-credentials", settings.homelab_ssh,
              settings.homelab_full_ssh, settings.tmux_socket, f"/tmp/tmux-{os.getuid()}"]
     return list(dict.fromkeys(os.path.realpath(p) for p in paths if p and os.path.exists(p)))

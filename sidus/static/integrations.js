@@ -38,7 +38,7 @@
       catch (ex) { form.querySelector(".error").textContent = ex.message; }
     });
     for (const b of root.querySelectorAll("[data-revoke]")) b.addEventListener("click", async () => {
-      if (!confirm("Revoke this token? The app using it loses access right away.")) return;
+      if (!(await window.sidus.ui.confirm("Revoke this token? The app using it loses access right away.", { title: "Revoke token", confirmLabel: "Revoke", danger: true }))) return;
       try { await api(`/api/integrations/${b.dataset.revoke}`, { method: "DELETE" }); toast("Token revoked"); }
       catch (ex) { toast(ex.message); }
       card(root);
@@ -121,8 +121,8 @@
       change(`/api/integrations/hooks/${b.dataset.hook}`, { method: "PATCH", body: { on: !!b.dataset.on } }, "Saved"));
     for (const i of root.querySelectorAll("[data-perday]")) i.addEventListener("change", () =>
       change(`/api/integrations/hooks/${i.dataset.perday}`, { method: "PATCH", body: { per_day: Number(i.value) } }, "Saved"));
-    for (const b of root.querySelectorAll("[data-hook-revoke]")) b.addEventListener("click", () => {
-      if (confirm("Revoke this webhook? Its token stops working right away, and runs that haven't started are skipped."))
+    for (const b of root.querySelectorAll("[data-hook-revoke]")) b.addEventListener("click", async () => {
+      if (await window.sidus.ui.confirm("Revoke this webhook? Its token stops working right away, and runs that haven't started are skipped.", { title: "Revoke webhook", confirmLabel: "Revoke", danger: true }))
         change(`/api/integrations/${b.dataset.hookRevoke}`, { method: "DELETE" }, "Webhook revoked");
     });
   }

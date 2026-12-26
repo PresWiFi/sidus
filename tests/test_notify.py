@@ -320,3 +320,13 @@ def test_api_pair_test_and_list(client, monkeypatch):
 def test_api_needs_sign_in(anon):
     assert anon.get("/api/notify").status_code == 401
     assert anon.get("/api/notify/pairing").status_code == 401
+
+
+@pytest.mark.parametrize("reply, title", [
+    ("I updated the docs; you can approve or reject proposals on that page.", "is waiting for you"),
+    ("The change is ready.\n\nPlease approve it before I deploy.", "needs your approval"),
+])
+def test_session_title_needs_a_real_approval_request(n, monkeypatch, reply, title):
+    from sidus.notify import service
+    monkeypatch.setattr(service, "last_reply", lambda sid: reply)
+    assert n.q(ndb.get, n._session_note(_s("idle")))["title"] == f"Fix the relay {title}"

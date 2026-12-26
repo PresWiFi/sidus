@@ -21,7 +21,7 @@
     const list = (data) => `<div class="page-head"><h1>Conversations</h1><p class="muted ag-sub">Questions between team members. Limits are in <a href="#/settings">Settings</a> under Automation.</p></div>
       <section class="ag-card">${data.threads.length ? `<ul class="tm-tasks">${data.threads.map((t) => `<li class="tm-task"><div class="tm-task-head">${avatar(who(data, t.opener), 28)}<div class="tm-task-main">
         <a href="#/conversations/${t.id}"><b>#${t.id} ${esc(t.subject)}</b></a><span class="muted">${esc(who(data, t.opener).nick)} · ${esc(when(t.updated))} · ${t.messages} message${t.messages === 1 ? "" : "s"} · ${fmt.tokens(t.tokens)} tokens</span></div>
-        <span class="tm-chip">${state(t)}</span></div></li>`).join("")}</ul>` : `<p>No conversations yet.</p>`}</section>
+        ${window.sidus.ui.statusBadge(t.status === "open" ? (t.pending ? "needs" : "working") : "idle", state(t))}</div></li>`).join("")}</ul>` : window.sidus.ui.emptyState({ title: "No conversations yet." })}</section>
       <section class="ag-card"><h2>Members</h2><p class="muted">A muted member can't ask questions.</p>${Object.entries(data.agents).map(([id, a]) => `<label class="check"><input type="checkbox" data-mute="${esc(id)}"${data.muted.includes(id) ? " checked" : ""}> Mute ${esc(a.nick)}</label>`).join("")}</section>`;
     function thread(data) {
       const t = data.thread, asked = data.messages.some((m) => m.recipient === "owner" && m.state === "pending");

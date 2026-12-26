@@ -182,6 +182,7 @@ CREATE TABLE IF NOT EXISTS backlog (       -- ideas not handed out yet, added by
     text TEXT NOT NULL,
     added REAL NOT NULL,
     by TEXT NOT NULL,
+    project_id INTEGER,
     milestone INTEGER,
     priority INTEGER NOT NULL DEFAULT 2,
     due TEXT                                 -- YYYY-MM-DD
@@ -387,6 +388,7 @@ CREATE INDEX IF NOT EXISTS mem_links_target ON mem_links(target);
 
 # Added after 0.18, so they are added to old files too. The defaults fit tasks from before them.
 TASK_COLUMNS = {
+    "project_id": "INTEGER",                      # from the backlog item it hands out; a milestone's goal comes first
     "kind": "TEXT NOT NULL DEFAULT 'read'",
     "criteria": "TEXT NOT NULL DEFAULT '[]'",     # what has to be true when it's done
     "minutes": "REAL",                            # time budget
@@ -549,6 +551,8 @@ class DB:
                     if name not in have:
                         kind = TASK_COLUMNS[name] if table == "backlog" else "TEXT"
                         self.con.execute(f'ALTER TABLE {table} ADD COLUMN "{name}" {kind}')
+            if "project_id" not in {r[1] for r in self.con.execute("PRAGMA table_info(backlog)")}:
+                self.con.execute("ALTER TABLE backlog ADD COLUMN project_id INTEGER")
             if "by_pm" not in {r[1] for r in self.con.execute("PRAGMA table_info(hire_requests)")}:
                 self.con.execute("ALTER TABLE hire_requests ADD COLUMN by_pm INTEGER NOT NULL DEFAULT 0")
             if "options" not in {r[1] for r in self.con.execute("PRAGMA table_info(thread_messages)")}:
@@ -801,7 +805,7 @@ class DB:
                     tester: bool = False, review_of: int | None = None, retry_of: int | None = None,
                     allow_pm: bool = False, thread: int | None = None, operator: bool = False,
                     milestone: int | None = None, priority: int = 2, due: str | None = None,
-                    hook: int | None = None, conflict_of: int | None = None) -> dict:
+                    hook: int | None = None, conflict_of: int | None = None, project_id: int | None = None) -> dict:
         title, brief = (title or "").strip(), (brief or "").strip()
         if not title or not brief:
             raise ValueError("A task needs a title and a goal.")
@@ -855,7 +859,7 @@ class DB:
                    manager=(manager or "pm")[:60], why=(why or "").strip()[:500] or None, difficulty=difficulty,
                    risk=(risk or "").strip()[:500] or None, private=None if private is None else int(private),
                    homelab=int(homelab), operator=int(operator), review=int(review), tester=int(tester), review_of=review_of,
-                   retry_of=retry_of, conflict_of=conflict_of, thread=thread, hook=hook, **plan)
+                   retry_of=retry_of, conflict_of=conflict_of, thread=thread, hook=hook, project_id=project_id, **plan)
         with self.tx() as con:
             tid = con.execute(f"INSERT INTO tasks ({','.join(f'\"{k}\"' for k in row)}) VALUES ({','.join('?' * len(row))})",
                               tuple(row.values())).lastrowid
@@ -929,7 +933,7 @@ class DB:
     def set_plan(self, table: str, item_id: int, fields: dict, by: str = "owner") -> dict:
         """Set milestone, priority or due on a task or backlog item. A task's earlier and later tries
         and their reviews follow it: the board and milestones only hide a retried task that is beside its retry."""
-        if bad := set(fields) - {"milestone", "priority", "due"}:
+        if bad := set(fields) - {"milestone", "priority", "due"} - ({"project_id"} if table == "backlog" else set()):
             raise ValueError(f"Can't set {', '.join(sorted(bad))}")
         with self.tx() as con:
             rows = self.q(f"SELECT * FROM {table} WHERE id=?", (item_id,))
@@ -945,7 +949,9 @@ class DB:
                     {sql} IN (SELECT id FROM family)"""
                 con.execute(sql, (item_id, *plan.values()))
             else:
-                con.execute(f"{sql}=?", (*plan.values(), item_id))
+                if "project_id" in fields:
+                    plan["project_id"] = fields["project_id"]
+                con.execute(f"UPDATE backlog SET {', '.join(f'{k}=?' for k in plan)} WHERE id=?", (*plan.values(), item_id))
         if fields:
             what = f"task #{item_id}" if table == "tasks" else f"backlog item {item_id}"
             self.log("plan", f"{by}: {what}: " + ", ".join(f"{k}={plan[k]!r}" for k in fields),
@@ -953,13 +959,13 @@ class DB:
         return plan
 
     def add_backlog(self, text: str, by: str = "owner", *, milestone: int | None = None, priority: int = 2,
-                    due: str | None = None) -> dict:
+                    due: str | None = None, project_id: int | None = None) -> dict:
         text = (text or "").strip()
         if not text or len(text) > 2000:
             raise ValueError("A backlog item is 1 to 2,000 characters.")
         plan = self._plan(milestone, priority, due)
-        item = self.x("INSERT INTO backlog (text, added, by, milestone, priority, due) VALUES (?, ?, ?, ?, ?, ?)",
-                      (text, time.time(), by[:60], *plan.values()))
+        item = self.x("INSERT INTO backlog (text, added, by, project_id, milestone, priority, due) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                      (text, time.time(), by[:60], project_id, *plan.values()))
         return self.q("SELECT * FROM backlog WHERE id=?", (item,))[0]
 
     def remove_backlog(self, item_id: int) -> None:

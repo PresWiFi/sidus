@@ -40,11 +40,13 @@ class Settings:
     data_dir: Path = field(default_factory=_default_data_dir)
     claude_dir: Path = Path.home() / ".claude"
     codex_home: Path = Path.home() / ".codex"   # Codex CLI's login, config, and session logs
+    gemini_home: Path = Path.home() / ".gemini"   # agy's folder; the program has no setting for another one
     # Folders new sessions may start in. The first one is the default.
     workspaces: list[str] = field(default_factory=list)
     context_dir: str = ""           # markdown context files; default <first workspace>/context
     password: str = ""
     opencode_cmd: str = "opencode"   # OpenCode CLI, for PM workers on OpenRouter or local models
+    agy_cmd: str = "agy"              # Google's Antigravity CLI, for PM workers on Gemini
     tmux_socket: str = ""             # empty = tmux's default socket
     claude_cmd: str = "claude"
     gh_cmd: str = "gh"                # GitHub CLI, for linking GitHub and cloning repos
@@ -75,6 +77,7 @@ class Settings:
         s.context_dir = os.path.expanduser(env("CONTEXT_DIR") or os.path.join(s.workspaces[0], "context"))
         s.password = env("PASSWORD", "")
         s.opencode_cmd = env("OPENCODE_CMD", "") or s.opencode_cmd
+        s.agy_cmd = env("AGY_CMD", "") or s.agy_cmd
         s.tmux_socket = env("TMUX_SOCKET", "")
         s.claude_cmd = env("CLAUDE_CMD", s.claude_cmd)
         s.gh_cmd = env("GH_CMD", s.gh_cmd)

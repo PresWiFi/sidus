@@ -1,7 +1,7 @@
 # Projects
 
 A project is a named group of chats with optional instructions, working folder and color. Manage them on the
-Projects page or in the sidebar. Deleting a project keeps its chats; they become ungrouped.
+**Work > Projects** page or in the sidebar. Deleting a project keeps its chats; they become ungrouped.
 
 - Put a chat in a project: the Project select in New session, Direct chat, the chat's ⋯ menu, or the project
   manager's header and New chat button.
