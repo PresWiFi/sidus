@@ -49,6 +49,16 @@ Open `http://<this-machine>:7878`, enter the setup code, and create your account
 
 On **Windows**, run these commands in WSL (not PowerShell), with Docker Desktop's WSL integration turned on for your distro, and use a WSL path for `WORKSPACE`, such as `/mnt/c/Users/you/code`.
 
+On **Apple Silicon Macs**, use Docker Desktop with the arm64 image and set your macOS user and group IDs in `.env` (check with `id -u` and `id -g`; the usual values are):
+
+```dotenv
+WORKSPACE=/Users/yourname/code
+UID=501
+GID=20
+```
+
+Replace `yourname` with your macOS account name and make sure the folder exists. The workspace is mounted at the same path in the container.
+
 ### Proxmox VE
 
 Run this in the Proxmox host's shell:

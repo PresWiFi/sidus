@@ -1,0 +1,46 @@
+name: Docker arm64
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  smoke-test:
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build and start Sidus
+        run: |
+          mkdir -p "$RUNNER_TEMP/sidus-workspace"
+          cat > .env <<EOF
+          WORKSPACE=$RUNNER_TEMP/sidus-workspace
+          UID=501
+          GID=20
+          EOF
+          docker compose up -d --build
+      - name: Check the arm64 container
+        run: |
+          for attempt in $(seq 1 60); do
+            container_id="$(docker compose ps --quiet sidus)"
+            if [ -n "$container_id" ] && [ "$(docker inspect --format '{{.State.Health.Status}}' "$container_id")" = healthy ]; then
+              break
+            fi
+            if [ "$attempt" -eq 60 ]; then
+              docker compose logs sidus
+              exit 1
+            fi
+            sleep 2
+          done
+          docker compose exec -T sidus sh -ec '
+            [ "$(uname -m)" = aarch64 ]
+            claude --version
+            gh --version
+            tmux -V
+          '
+          status="$(curl --silent --output /dev/null --write-out '%{http_code}' http://127.0.0.1:7878/api/me)"
+          case "$status" in 200|401) ;; *) echo "Unexpected /api/me status: $status"; exit 1 ;; esac
+      - name: Stop Sidus
+        if: always()
+        run: docker compose down -v
