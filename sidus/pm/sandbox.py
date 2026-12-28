@@ -233,7 +233,9 @@ class Box:
         plain.setdefault("LANG", "C.UTF-8")
         sets = [shlex.quote(f"{k}={v}") for k, v in plain.items()]
         passed = " ".join(f"{k}=${{{k}}}" for k in dict.fromkeys(["TERM", "COLORTERM", *names]) if k not in plain)
-        sets = (["-S", shlex.quote(passed)] if passed else []) + sets   # -S is an option, so it goes before NAME=value
+        # -S is an option, so it goes before NAME=value. Its text is attached: Ubuntu 26.04's env (uutils 0.8.0) doesn't
+        # split or expand it after "-i" as an argument of its own, and the box would get none of these.
+        sets = ([shlex.quote(f"-S{passed}")] if passed else []) + sets
         return " ".join(["env", "-i", *sets, *(shlex.quote(a) for a in self.args()), "--", *map(shlex.quote, self._inside())])
 
     def _inside(self) -> list[str]:

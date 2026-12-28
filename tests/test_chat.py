@@ -213,6 +213,27 @@ def test_send_never_types_into_a_prompt_or_shell(client, tabs, saved, monkeypatc
     assert not tabs.sent and not tabs.killed and not tabs.new
 
 
+def test_a_message_waits_for_a_tab_whose_agent_is_not_there_yet(tabs, monkeypatch):
+    """A slow login shell, before the agent's process exists."""
+    new = live(None, created=time.time(), exit=None)
+    tabs.live = [new]
+    listed = []
+    monkeypatch.setattr(chat, "_live", lambda sid, name: listed.append(1) or (live("idle") if len(listed) > 2 else new))
+    assert chat.deliver(new, "hi") is False and tabs.sent == [("hg-x", "hi")] and len(listed) == 3
+    # Not one that ended, is old, or never gets there
+    for gone in (live(None, created=time.time(), exit=1), live(None, created=time.time() - 60)):
+        with pytest.raises(ValueError, match="isn't running"):
+            chat.deliver(gone, "x")
+    monkeypatch.setattr(chat, "READY", 0.2)
+    monkeypatch.setattr(chat, "_live", lambda sid, name: new)
+    with pytest.raises(ValueError, match="still starting"):
+        chat.deliver(new, "x")
+    monkeypatch.setattr(chat, "_live", lambda sid, name: live(None, created=time.time(), exit=1))
+    with pytest.raises(ValueError, match="has stopped"):
+        chat.deliver(new, "x")
+    assert len(tabs.sent) == 1
+
+
 def test_send_right_after_an_answer_waits_for_the_status(client, tabs, monkeypatch):
     seen = iter(["waiting", "waiting", "busy"])
     monkeypatch.setattr(tmux, "list_sessions", lambda with_live=True: [live(next(seen))])

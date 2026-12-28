@@ -104,6 +104,16 @@ def test_values_stay_out_of_the_command(on, tmp_path):
     assert "SOME_KEY=${SOME_KEY}" in box.prefix(["SOME_KEY"]) and "--clearenv" not in box.prefix()
 
 
+def test_values_reach_the_box_with_every_env(on, tmp_path, monkeypatch):
+    """env -S with its text as the next argument does nothing in uutils 0.8.0, the env of Ubuntu 26.04."""
+    monkeypatch.setattr(sandbox.Box, "args", lambda self: ["env"])
+    text = sandbox.Box(tmp_path, "/", tmp_path).prefix(["GIVEN", "MISSING"])
+    assert not {"-S", "--split-string"} & set(shlex.split(text))
+    out = subprocess.run(["bash", "-c", text.removesuffix("--")], env={"PATH": os.environ["PATH"], "TERM": "t", "GIVEN": "a 'b' $c"},
+                         capture_output=True, text=True, check=True).stdout.splitlines()
+    assert "GIVEN=a 'b' $c" in out and "TERM=t" in out and "MISSING=" in out and "HOME=" + str(Path.home()) in out
+
+
 def test_resource_limits_wrap_the_worker_command(on, tmp_path, monkeypatch):
     box = sandbox.Box(tmp_path, "/", tmp_path)
     monkeypatch.setattr(sandbox.os, "geteuid", lambda: 0)

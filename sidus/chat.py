@@ -100,10 +100,15 @@ async def get_chat(sid: str = "", name: str = "", limit: int = 300, rev: str = "
 
 # ---------- sending ----------
 
+def _coming_up(live: dict) -> bool:
+    """A new tab whose agent isn't there yet: its login shell may take a moment."""
+    return live.get("exit") is None and phase(live, tmux.capture(live["name"], 0)) == "starting"
+
+
 def deliver(live: dict, text: str) -> bool:
     """Send a message to a running agent: as the answer to an open question (returns True), else typed into its tab.
     Never typed into a tab where the agent isn't running, because there it would be a shell command."""
-    if not live.get("claude"):
+    if not live.get("claude") and not _coming_up(live):
         raise ValueError("The agent isn't running in this tab. Open the terminal to check on it.")
     begun = time.monotonic()
     while True:
@@ -112,7 +117,7 @@ def deliver(live: dict, text: str) -> bool:
         if question:
             asks.reply(question, text)
             return True
-        status, waited = live["claude"].get("status"), time.monotonic() - begun
+        status, waited = live["claude"].get("status") if live.get("claude") else "starting", time.monotonic() - begun
         if status not in ("waiting", "starting"):
             tmux.send_message(live["name"], text)
             return False
@@ -123,7 +128,7 @@ def deliver(live: dict, text: str) -> bool:
             raise ValueError("Answer the open request first.")
         time.sleep(0.1)
         live = _live("", live["name"]) or {}
-        if not live.get("claude"):
+        if not live.get("claude") and not (live and _coming_up(live)):
             raise ValueError("The agent has stopped. Send this again to continue the chat.")
 
 
