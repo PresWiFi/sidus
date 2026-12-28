@@ -10,6 +10,8 @@
   const day = (ts) => new Date(ts * 1000).toLocaleDateString(undefined, { weekday: "short", month: "short", day: "numeric" });
   const clock = (ts) => new Date(ts * 1000).toLocaleTimeString(undefined, { hour: "numeric", minute: "2-digit" });
 
+  const pastHref = (c) => `#/pm/chat/${encodeURIComponent(c.conversation_id || c.claude_id)}${c.platform && c.platform !== "claude" ? `?platform=${encodeURIComponent(c.platform)}` : ""}`;
+
   function card(it, data) {
     const t = data.tasks?.[it.task] || { id: it.task, title: "", status: "" };
     const a = data.agents?.[t.agent] || { nick: t.agent || "?", role: "", color: "#888" };
@@ -27,6 +29,7 @@
 
   /* pastId: show that earlier chat read-only, from /api/pm/chats/<id>. Otherwise the live chat. */
   function chatView(pastId = null) {
+    const pastPlatform = new URLSearchParams(location.hash.split("?")[1] || "").get("platform") || "claude";
     setMain(`<div class="topbar pc-top"><a class="icon-btn" href="#/" aria-label="Back to Inbox" title="Back to Inbox">←</a>${ui.iconButton({ icon: "menu", ariaLabel: "Open session list", title: "Open session list", className: "only-mobile", attrs: 'data-act="menu"' })}
         <h1 class="pc-who" id="pc-who">Project manager</h1>
         <select id="pc-project" aria-label="Project of this chat" title="Project of this chat" hidden></select>
@@ -66,12 +69,12 @@
       const st = pastId ? `Chat from ${day(d.chat.started)}${d.chat.ended ? ", read only" : ""}`
         : d.rotation ? "Starting a new chat…" : waiting ? "Needs an answer" : busy ? "Working…" : d.status === "exited" ? "Stopped" : d.status === "starting" ? "Starting…" : "Ready";
       document.querySelector("#pc-who").innerHTML = `${avatar(who, 26)}<span class="pc-who-t"><b>${esc(who.nick || "Project manager")}</b>
-        <span class="muted">${esc(who.role || "")} ${d.sandboxed ? "· Sandboxed " : ""}· <span class="pc-st${busy ? " busy" : waiting ? " wait" : ""}">${esc(st)}</span></span></span>`;
+        <span class="muted">${esc(who.role || "")} ${d.platform && d.platform.id !== "claude" ? `· ${esc(d.platform.label)} ` : ""}${d.platform?.limited ? "· Only proposes " : ""}${d.sandboxed ? "· Sandboxed " : ""}· <span class="pc-st${busy ? " busy" : waiting ? " wait" : ""}">${esc(st)}</span></span></span>`;
     }
 
     const view = mountChat(document.querySelector("#pc-root"), {
       readOnly: !!pastId, draft: "pm",
-      fetch: (rev) => (pastId ? api(`/api/pm/chats/${encodeURIComponent(pastId)}`) : fetchLive(rev)),
+      fetch: (rev) => (pastId ? api(`/api/pm/chats/${encodeURIComponent(pastId)}?platform=${encodeURIComponent(pastPlatform)}`) : fetchLive(rev)),
       send(text, d) {
         if (d?.rotation) throw new Error("A new chat is starting. Send this in a moment.");
         return api("/api/pm/send", { method: "POST", body: { text } });
@@ -89,7 +92,7 @@
       },
       head(d) {
         const prev = !pastId && d?.previous;
-        return prev ? `<div class="pc-cont muted">Continues from the chat of ${esc(day(prev.started))} · <a href="#/pm/chat/${esc(prev.claude_id)}">${prev.note ? "its handoff note" : "open it"}</a></div>` : "";
+        return prev ? `<div class="pc-cont muted">Continues from the chat of ${esc(day(prev.started))} · <a href="${esc(pastHref(prev))}">${prev.note ? "its handoff note" : "open it"}</a></div>` : "";
       },
       tail(d) {
         if (pastId && d?.note) {
@@ -97,7 +100,7 @@
             <span class="muted">${esc(day(d.chat.ended))}, ${esc(clock(d.chat.ended))}</span></summary><div class="pc-md">${md(d.note)}</div></details>`;
         }
         if (!pastId && d?.status === "exited") {
-          return `<div class="pc-question"><div class="pc-name">${esc(pm(d).nick)}'s sandbox ended</div><pre>${esc((d.question || "").trim().split("\n").slice(-24).join("\n"))}</pre>
+          return `<div class="pc-question"><div class="pc-name">${esc(pm(d).nick)}'s ${d.sandboxed ? "sandbox" : "chat"} ended</div><pre>${esc((d.question || "").trim().split("\n").slice(-24).join("\n"))}</pre>
             <div class="pc-q-btns"><button type="button" class="btn small" id="pc-restart">Restart</button></div></div>`;
         }
         return !pastId && d?.rotation ? `<div class="pc-cont muted">${esc(pm(d).nick)} is writing a handoff note; a new chat starts in a moment.</div>` : "";
@@ -148,7 +151,7 @@
         const d = day(c.started);
         const head = d !== lastDay ? `<h3 class="pc-day">${esc(d)}</h3>` : "";
         lastDay = d;
-        const href = c.ended ? `#/pm/chat/${encodeURIComponent(c.claude_id)}` : "#/pm";
+        const href = c.ended ? pastHref(c) : "#/pm";
         return `${head}<a class="pc-hist" href="${esc(href)}">
           <span class="pc-hist-t">${esc(c.title || "(nothing said)")}</span>
           <span class="muted">${esc(clock(c.started))}${c.ended ? `–${esc(clock(c.ended))}` : " · current chat"}${c.note ? " · handoff note" : ""}</span></a>`;
@@ -159,5 +162,5 @@
 
   window.sidus.registerRoute(/^#\/pm\/?$/, () => chatView());
   window.sidus.registerRoute(/^#\/pm\/history\/?$/, () => historyView());
-  window.sidus.registerRoute(/^#\/pm\/chat\/([0-9a-f-]{8,64})$/, (m) => chatView(m[1]));
+  window.sidus.registerRoute(/^#\/pm\/chat\/([A-Za-z0-9_-]{1,200})(?:\?.*)?$/, (m) => chatView(m[1]));
 })();

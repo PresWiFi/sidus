@@ -52,14 +52,17 @@ def _label(adapter: str) -> str:
         return adapter or "Unknown"
 
 
-def summary(d, since: float = 0, chat_tokens=lambda claude_id: None, so_far=lambda t: None) -> dict:
-    """`chat_tokens` gives the tokens of one of the project manager's chats; those count as its own work."""
+def summary(d, since: float = 0, chat_tokens=lambda conversation: None, so_far=lambda t: None,
+            chat_cost=lambda conversation: None) -> dict:
+    """`chat_tokens` and `chat_cost` are of one of the project manager's chats; those count as its own work."""
     rows, pm = runs(d, since, so_far), d.pm()
     chats = []
     for c in d.chats(100_000):
-        if c["started"] >= since and (n := chat_tokens(c["claude_id"])):
-            chats.append({"task": None, "own": None, "agent": pm["id"], "adapter": "claude", "model": pm["model"], "tier": "plan",
-                          "started": c["started"], "ended": None, "tokens": n, "cost_usd": None})
+        if c["started"] >= since and (n := chat_tokens(c["conversation_id"])):
+            now = c["platform"] == pm["adapter"]   # what it ran on before isn't recorded in full
+            chats.append({"task": None, "own": None, "agent": pm["id"], "adapter": c["platform"], "model": pm["model"] if now else "",
+                          "tier": adapters.get(c["platform"]).tier,
+                          "started": c["started"], "ended": None, "tokens": n, "cost_usd": chat_cost(c["conversation_id"])})
     both = rows + chats
     workers = [{"id": i, **_sum(rs), "chats": sum(r["own"] is None for r in rs),
                 "ran_as": sorted({f"{_label(r['adapter'])}{' · ' + r['model'] if r['model'] else ''}" for r in rs})}

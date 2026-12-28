@@ -8,7 +8,6 @@ while it was idle). A task whose worker can't start or go on moves to the next w
 from __future__ import annotations
 
 import hashlib
-import json
 import os
 import secrets
 import sys
@@ -23,7 +22,7 @@ from ..notify.telegram import scrub
 from ..projects import suggest
 from . import adapters
 from . import db as pmdb
-from . import access, automation, forecast, hires, login, manager_box, mcp, memory, policy, proposals, release, routing, sandbox, souls, threads, toollog, waiting, worktrees
+from . import access, authority, automation, connections, forecast, hires, login, manager_box, mcp, memory, netproxy, policy, proposals, release, routing, sandbox, souls, templates, threads, toollog, waiting, worktrees
 
 PM_SESSION = "pm"
 STARTUP_GRACE = 90       # a new tab may not show a live agent yet
@@ -57,6 +56,11 @@ HANDOFF_PROMPT = ("[Sidus] This chat is ending; Sidus starts a fresh one next. W
                   "chat to {path} (create the folder if needed): open and blocked tasks with their numbers and state, "
                   "decisions made, what the owner asked you to remember or follow up, and anything unfinished. "
                   "Markdown, under 400 words, facts only. Then reply with one line: Handoff written.")
+
+
+HANDOFF_BY_TOOL = HANDOFF_PROMPT.replace("Write a handoff note for your next chat to {path} (create the folder if needed)",
+                                         "Write a handoff note for your next chat with the sidus tool write_handoff").replace(
+                                             " Then reply with one line: Handoff written.", "")
 
 
 def rotate_hour() -> int | None:
@@ -105,6 +109,22 @@ def read_note(path: str | Path) -> str | None:
         return safe_open.read_in(Path(path).parent, path, NOTE_BYTES).decode("utf-8", errors="replace")
     except OSError:
         return None
+
+
+def write_note(path: str | Path, text: str) -> None:
+    """The handoff note of a chat that can't write files itself. A new file: nothing that is there already, such as a
+    link, is written to."""
+    text = pmdb.printable(str(text or "")).strip()
+    if not text:
+        raise ValueError("The note is empty.")
+    if len(text.encode()) > NOTE_BYTES:
+        raise ValueError("The note is too long. Keep it under 400 words.")
+    try:
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644)
+    except FileExistsError:
+        raise ValueError("The note was already written.") from None
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        f.write(text + "\n")
 
 
 def sidus_url() -> str:
@@ -320,11 +340,12 @@ def make_box(t: dict, a: dict, cwd: str, data_dir: Path) -> sandbox.Box | None:
     return box
 
 
-def limit_network(box: sandbox.Box | None, t: dict, a: dict) -> str:
-    """The owner's network limits for a task. Returns Sidus's URL in its sandbox."""
+def limit_network(box: sandbox.Box | None, t: dict, a: dict, own=()) -> str:
+    """The owner's network limits for a task. own: its agent's connections. Returns Sidus's URL in its sandbox."""
     if not box:
         raise ValueError("The network limits need the worker sandbox, and it's off (SIDUS_SANDBOX).")
     hosts = [sandbox.ssh_host(homelab_key(t, a) / "config", "cc")] if a["homelab"] and t["homelab"] else []
+    hosts += [netproxy.host_port(c["host"], c["port"]) for c in own]
     return sandbox.limit_network(box, sidus_url(), adapters.get(a["adapter"]).servers(a), hosts)
 
 
@@ -355,7 +376,23 @@ def restricted_key() -> Path | None:
     return key if (key / "config").is_file() else None
 
 
-def job(t: dict, a: dict, d: pmdb.DB, base: Path, data_dir: Path) -> adapters.Job:
+def _token_file(t: dict, token: str, box: sandbox.Box | None, data_dir: Path) -> Path:
+    """The worker's token, in a file: on a command line any local process could read it."""
+    if isinstance(box, sandbox.Host):   # it covers Sidus's data, so the file goes in its home
+        path = box.home / f".sidus-token-{t['id']}"
+    else:
+        path = data_dir.resolve() / "pm" / "tasks" / f"task-{t['id']}" / "sidus-token"
+        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    tmp = path.with_name(f".{secrets.token_hex(8)}")   # replaced, so a link the worker left isn't followed
+    with os.fdopen(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as f:
+        f.write(token)
+    os.replace(tmp, path)
+    if box and not isinstance(box, sandbox.Host):
+        box.ro(path)
+    return path
+
+
+def job(t: dict, a: dict, d: pmdb.DB, base: Path, data_dir: Path, tabs=tmux.list_sessions) -> adapters.Job:
     """Everything an adapter needs to start a task. Gives the worker a new token; an earlier one stops working."""
     if not t["operator"]:
         grants = access.grants(a, t)
@@ -368,7 +405,7 @@ def job(t: dict, a: dict, d: pmdb.DB, base: Path, data_dir: Path) -> adapters.Jo
     soul = souls.read(base, a)
     if not soul["custom"]:
         souls.write(base, a, soul["text"])  # some CLIs read it from disk
-    url = ""
+    url, own = "", []
     if t["operator"]:
         box = operator_box(t, a, data_dir)
         cwd = box.cwd
@@ -377,6 +414,7 @@ def job(t: dict, a: dict, d: pmdb.DB, base: Path, data_dir: Path) -> adapters.Jo
         hires.check_start(d, a, t["cwd"])
         cwd = worktrees.folder(t)
         box = make_box(t, a, cwd, data_dir)
+        own = connections.furnish(d, t, a, box, tabs)
         limits = policy.get_settings(d)
         if limits["task_limits"]:
             if not sandbox.enabled():
@@ -384,7 +422,7 @@ def job(t: dict, a: dict, d: pmdb.DB, base: Path, data_dir: Path) -> adapters.Jo
             elif box:
                 sandbox.configure_limits(box, limits["task_memory_mb"], limits["task_cpu_percent"], d)
         if limits["network_limits"]:
-            url = limit_network(box, t, a)
+            url = limit_network(box, t, a, own)
         d.set_task(t["id"], limits_applied=int(bool(box and box.scope)))
     token = secrets.token_urlsafe(32)
     d.set_task(t["id"], token=hashlib.sha256(token.encode()).hexdigest())
@@ -411,12 +449,14 @@ def job(t: dict, a: dict, d: pmdb.DB, base: Path, data_dir: Path) -> adapters.Jo
         news += f"\n\n{MEMORY_ADD}"
     if url:
         news += f"\n\n{NETWORK}"
+    if own:
+        news += f"\n\n{connections.prompt(own)}"
     if not checked and (bad := [i for i in t["after"] if (d.task(i) or {}).get("unreported")]):
         news += ("\n\nThe worker of " + ", ".join(f"task #{i}" for i in bad) + " ended without reporting. Its work may be "
                  "unfinished and none of it is verified: check what you build on.")
     text = soul["text"] + (f"\n\n{souls.OPERATOR_RULES}" if t["operator"] else f"\n\n{souls.RELEASE_RULES}" if a["release"] else "")
     return adapters.Job(task=t, agent=a, prompt=worker_prompt(t, a, cwd, policy.get_settings(d)["pm_approves"], bool(checked)) + news, soul=text, soul_path=soul["path"],
-                        mcp=_mcp_server("worker", url, SIDUS_TOKEN=token), data_dir=data_dir, cwd=cwd, box=box)
+                        mcp=_mcp_server("worker", url, SIDUS_TOKEN_FILE=str(_token_file(t, token, box, data_dir))), data_dir=data_dir, cwd=cwd, box=box)
 
 
 def report_text(t: dict, a: dict | None, d: pmdb.DB | None = None) -> str:
@@ -552,9 +592,9 @@ class Runner:
         d = self.d
         pm = live.get(PM_SESSION)
         cid = (pm or {}).get("claude_id")
-        status = ((pm or {}).get("claude") or {}).get("status")
+        status, platform = adapters.tab_status(pm), adapters.tab_platform(pm)
         if cid:
-            d.chat_seen(cid, now)
+            d.chat_seen(cid, now, platform)
         r = d.get_meta("rotation")
         if r:  # waiting for the handoff note
             written = bool(read_note(r["path"]))   # each note has its own timestamped name
@@ -563,6 +603,9 @@ class Runner:
             return
         if not pm:
             d.set_meta("rotate_now", None)  # nothing to rotate; opening the chat starts a fresh one anyway
+            return
+        if status == "idle" and not cid and d.get_meta("rotate_now"):   # Codex has no conversation before the first message
+            self._restart({"claude_id": None, "path": "", "since": now}, now, False)
             return
         if status != "idle" or not cid:
             return
@@ -581,10 +624,15 @@ class Runner:
         path = handoff_dir(self.base, d.pm()) / f"{stamp}.md"
         path.parent.mkdir(parents=True, exist_ok=True)
         if self.activity(cid) is None:  # nothing was said in this chat: no note needed
-            self._restart({"claude_id": cid, "path": str(path), "since": now}, now, False)
+            self._restart({"claude_id": cid, "path": str(path), "since": now, "platform": platform}, now, False)
             return
-        self.send_text(PM_SESSION, HANDOFF_PROMPT.format(path=path))
-        d.set_meta("rotation", {"claude_id": cid, "path": str(path), "since": now, "manual": bool(manual)})
+        r = {"claude_id": cid, "path": str(path), "since": now, "manual": bool(manual), "platform": platform}
+        if adapters.get(platform).pm_sidus_tools:
+            d.set_meta("rotation", r)   # first: write_handoff() looks it up
+            self.send_text(PM_SESSION, HANDOFF_BY_TOOL)
+        else:
+            self.send_text(PM_SESSION, HANDOFF_PROMPT.format(path=path))
+            d.set_meta("rotation", r)
         d.set_meta("rotate_now", None)
         d.log("chat", f"{d.pm()['nick']} is writing a handoff note before a new chat")
 
@@ -595,7 +643,8 @@ class Runner:
             self.kill(PM_SESSION)
         except tmux.TmuxError:
             pass
-        d.end_chat(r["claude_id"], now, r["path"] if written else None, self.title(r["claude_id"]))
+        if r["claude_id"]:
+            d.end_chat(r["claude_id"], now, r["path"] if written else None, self.title(r["claude_id"]), r.get("platform") or "claude")
         d.set_meta("rotation", None)
         d.set_meta("rotate_now", None)
         if self.pm_cwd:
@@ -622,16 +671,16 @@ class Runner:
         from before a deploy, or has a sign-in that runs out. Only once it is idle. True if it did."""
         d, pm = self.d, live.get(PM_SESSION)
         cid = (pm or {}).get("claude_id")
-        if not self.pm_cwd or not cid or ((pm.get("claude") or {}).get("status")) != "idle" or d.get_meta("rotation"):
+        if not self.pm_cwd or not cid or adapters.tab_status(pm) != "idle" or d.get_meta("rotation"):
             return False
         why = manager_box.stale(d, pm, now)
         last = self.activity(cid)
         if not why or last and now - last < QUIET_BEFORE_RESTART:
             return False
         try:   # look first, so that a chat that works isn't closed for one that can't start
-            if manager_box.wanted(d):
+            if boxed := manager_box.wanted(d):
                 manager_box.check(d, self.base)
-                adapters.get("claude").check(d.pm())
+            adapters.get(d.pm()["adapter"]).pm_check(d.pm(), boxed)
         except (ValueError, OSError) as e:
             if self._stale_told != str(e):
                 self._stale_told = str(e)
@@ -639,13 +688,17 @@ class Runner:
                 self.notify(f"Warning: {d.pm()['nick']}'s chat can't restart", f"It has to because {why}. {e}")
             return False
         self._stale_told = ""
+        platform = adapters.tab_platform(pm)
+        if last is not None and (platform != d.pm()["adapter"] or not adapters.get(platform).pm_can_resume(cid, boxed)):
+            d.set_meta("rotate_now", True)   # it can't go on in the new place: a new chat with a handoff note
+            return False
         if last is None:   # nothing was said, so there is nothing to resume
             if project := store.project_of(cid):
                 d.set_meta("next_project", project)
-            self._restart({"claude_id": cid, "path": "", "since": now}, now, False)
+            self._restart({"claude_id": cid, "path": "", "since": now, "platform": platform}, now, False)
             return True
         until = manager_box.login_until(pm)
-        d.chat_seen(cid, now)
+        d.chat_seen(cid, now, platform)
         d.set_meta("pm_resume", cid)     # opening the chat page picks it up if this fails
         self.kill(PM_SESSION)            # first: a running one could swap files while its new mounts are looked up
         if not self.open_pm_tab(cid, **({"prompt": CUT_OFF} if until and until < now else {})):
@@ -744,6 +797,16 @@ class Runner:
                     if t["status"] in pmdb.OPEN:
                         d.set_task(t["id"], status="cancelled", finished=time.time())
                     self._stop(t)
+
+    def close_connected(self, agent_id: str) -> None:
+        """Before an agent's connections change: a tab that is still open holds the old ones, also after its task ended."""
+        with self.lock:
+            live = {s["name"] for s in self.list_sessions()}
+            mine = [t for t in self.d.tasks(limit=100_000) if t["agent"] == agent_id and t["session"] in live]
+            if busy := [t for t in mine if t["status"] in pmdb.OPEN]:
+                raise ValueError(f"Task #{busy[0]['id']} is still open in its tab. Cancel it or let it finish before you change this agent's connections.")
+            for t in mine:
+                self._stop(t)
 
     # ---------- results ----------
     def _collect(self, live: dict, now: float) -> None:
@@ -926,7 +989,8 @@ class Runner:
         """Everything it waited for is done: start it, or ask the owner."""
         d = self.d
         # The project manager only gets tasks from its own schedules, which the owner set up: nothing to approve.
-        if a and not a["is_pm"] and not t["approved"] and pmdb.needs_approval(a, d.get_meta("claude_pct"), d.get_meta("plans")):
+        if a and not a["is_pm"] and not t["approved"] \
+                and (t["proposed"] or pmdb.needs_approval(a, d.get_meta("claude_pct"), d.get_meta("plans"))):
             if d.move_task(t["id"], t["status"], "needs_ok"):
                 d.log("approval", f"#{t['id']} {t['title']} needs your OK for {a['nick']}", task=t["id"], agent=a["id"])
         elif t["status"] != "queued":
@@ -1164,7 +1228,7 @@ class Runner:
         main = item.get("name") == PM_SESSION or bool(chat and chat["claude_id"] == cid)
         if main or manager_box.wanted(d) and d.chat(cid):
             try:
-                return pm_session_kwargs(d, self.base, resume=cid, main=main)
+                return pm_session_kwargs(d, self.base, resume=cid if resumable(d, cid) else "", main=main)
             except (ValueError, OSError) as e:
                 if main:
                     d.set_meta("pm_resume", cid)
@@ -1189,7 +1253,7 @@ class Runner:
 
     def _resumed(self, t: dict, a: dict, conversation: str, prompt: str) -> dict:
         adapter = adapters.get(a["adapter"])
-        j = job(t, a, self.d, self.base, self.data_dir)
+        j = job(t, a, self.d, self.base, self.data_dir, self.list_sessions)
         kw = {**adapter.resume(j, conversation, prompt), "cwd": j.cwd}
         self.d.set_task(t["id"], nudged=None, login_until=adapter.login_until() if j.box else None,
                         login_hash=adapter.login_hash() if j.box else None)
@@ -1288,7 +1352,7 @@ class Runner:
                 alone = t["thread"] or t["operator"] or t["hook"]   # job() leaves the member's news out
                 news = [] if alone else hires.untold(d, a["id"])
                 answers = [] if alone else threads.untold(d, a["id"])
-                j = job(t, a, d, self.base, self.data_dir)
+                j = job(t, a, d, self.base, self.data_dir, self.list_sessions)
                 started = adapter.start(self, j)
                 if a["adapter"] == "claude":
                     toollog.watch(d, t, started.get("claude_id"), str(j.box.home) if j.box else None)
@@ -1449,7 +1513,7 @@ class Runner:
                                 operator=bool(t["operator"]),
                                 retry_of=t["id"], milestone=t["milestone"], priority=t["priority"], due=t["due"],
                                 allow_pm=bool(t["scheduled"] and a and a["is_pm"]), hook=t["hook"], conflict_of=t["conflict_of"],
-                                project_id=t["project_id"])
+                                project_id=t["project_id"], proposed=bool(t["proposed"]))
             if t["scheduled"] and self.schedules:   # still a run of its schedule
                 new = d.set_task(new["id"], scheduled=t["scheduled"], mode=t["mode"],
                                  run_id=self.schedules.new_run(t["scheduled"], t["cwd"], True))
@@ -1569,6 +1633,7 @@ class Runner:
             code = tab.get("exit")
             if code is None and now - self._launched(t, now) < STARTUP_GRACE:
                 return  # still starting
+            screen = connections.hider(self.d, t["agent"])(screen)
             last = "\n".join(l.rstrip() for l in screen.strip().splitlines()[-15:])
             # The other CLIs only exit when something went wrong or someone closed them.
             ok = code == 0 and adapter.exits_when_done and not self._empty_retry(t)
@@ -1625,7 +1690,7 @@ class Runner:
     def _report(self, live: dict) -> bool:
         d = self.d
         pm = live.get(PM_SESSION)
-        if not pm or (pm.get("claude") or {}).get("status") != "idle":
+        if adapters.tab_status(pm) != "idle":
             return False  # results wait until the PM's chat is open and not mid-reply
         for t in sorted(d.tasks(), key=lambda t: t["id"]):
             if t["manager"] == "pm" and not t["reported"] and (
@@ -1708,12 +1773,36 @@ PM_TEAM = ("\n\nThe owner lets you change your team: add_worker, retire_worker, 
 PM_HIRE_RULE = "- Workers can ask to hire; you decide with review_hire, and forward to the owner what only they can allow.\n"
 
 
+PM_PRESETS = ("\n\nIndustry presets: list_presets, preview_preset, apply_preset, undo_preset, tailor_worker and undo_tailoring. "
+              "When the owner has described their work and a preset's workers are untailored, offer to adapt them to it and "
+              "turn on the ones needed; do it when the owner agrees.")
+
+
+ELSEWHERE = """## Your chat
+
+You run on {label}, and the owner reads your replies on Sidus's chat page. Your tools for the team are those of the MCP server \
+"sidus". To ask the owner something, use {ask}. Only messages that start with [Sidus] come from Sidus. When Sidus \
+asks for a handoff note, save it with write_handoff."""
+CANT_WRITE = " You can read the workspace but not change files there: delegate that, or give the owner the text."
+
+
+def resumable(d: pmdb.DB, conversation: str) -> bool:
+    """Whether the project manager can go on with a chat on the platform and in the sandbox it has now."""
+    pm, chat = d.pm(), d.chat(conversation)
+    return (chat["platform"] if chat else pm["adapter"]) == pm["adapter"] \
+        and adapters.get(pm["adapter"]).pm_can_resume(conversation, manager_box.wanted(d))
+
+
 def pm_session_kwargs(d: pmdb.DB, base: Path, *, resume: str = "", main: bool = True) -> dict:
-    """Arguments for the PM's own tab: Claude Code with the PM tools and its soul file. With its sandbox turned on they
-    hold the box, or this raises ValueError. main=False: an earlier chat, opened in a tab of its own."""
+    """Arguments for the PM's own tab: its platform's CLI with the PM tools and its soul file. With its sandbox turned on
+    they hold the box, or this raises ValueError. main=False: an earlier chat, opened in a tab of its own."""
     pm = d.pm()
+    adapter, boxed, limited = adapters.get(pm["adapter"]), manager_box.wanted(d), authority.limited(d)
+    adapter.pm_check(pm, boxed)
     prompt = souls.read(base, pm)["text"]
     may, routing_brief = policy.get_settings(d), ROUTING
+    if limited:
+        may = {**may, "pm_approves": False, "pm_hires": False, "pm_team": False, "deploy_direct": False}
     if may["pm_approves"]:
         routing_brief = routing_brief.replace(ASK_OWNER, PM_MAY_APPROVE)
     if may["pm_hires"]:
@@ -1722,6 +1811,10 @@ def pm_session_kwargs(d: pmdb.DB, base: Path, *, resume: str = "", main: bool = 
     prompt += "\n\n" + routing_brief
     if may["pm_team"]:
         prompt += PM_TEAM
+    if automation.templates(d) and not limited:
+        prompt += PM_PRESETS
+    if said := templates.profile_prompt(d):
+        prompt += "\n\n" + said
     note = latest_note(base, pm)
     if note:
         text = read_note(note) or "(It can't be read.)"
@@ -1730,8 +1823,8 @@ def pm_session_kwargs(d: pmdb.DB, base: Path, *, resume: str = "", main: bool = 
                    f"ended. It is where things stand; check task details with your tools before relying on them.\n\n"
                    f"{text}")
     prompt += (f"\n\nEarlier handoff notes are in {handoff_dir(base, pm)}. Sidus starts you a fresh chat each day; "
-               "when asked for a handoff note, write it to the path given.")
-    if policy.get_settings(d)["deploy_direct"]:
+               "when asked for a handoff note, " + ("save it with write_handoff." if adapter.pm_sidus_tools else "write it to the path given."))
+    if may["deploy_direct"]:
         prompt += "\n\nThe owner lets you deploy without a click: request_deploy starts the deploy at once. Rollback stays theirs."
     if policy.get_settings(d)["release_agent"]:
         prompt += ("\n\nFor a release (merge order, changelog, deploy notes), delegate to worker \"release-agent\" in the project's "
@@ -1741,21 +1834,29 @@ def pm_session_kwargs(d: pmdb.DB, base: Path, *, resume: str = "", main: bool = 
         prompt += f"\n\n{MEMORY}"
     if memory.writing(d) and access.grants(pm, None)["memory_write"]:
         prompt += f"\n\n{MEMORY_ADD}"
-    edits, more = [handoff_dir(base, pm)], {"resume": resume} if resume else {}
-    url = ""
-    if manager_box.wanted(d):
-        box, more["extra_env"] = manager_box.make(d, base, PM_SESSION if main else manager_box.extra_tab())
+    edits, more, box = [handoff_dir(base, pm)], {"resume": resume} if resume else {}, None
+    # With network limits its box reaches Sidus on 127.0.0.1, whatever address Sidus listens on.
+    url = f"http://127.0.0.1:{settings.port}" if boxed and may["network_limits"] else ""
+    server = _mcp_server("manager", url, SIDUS_MANAGER="pm", SIDUS_TOKEN_FILE=str(pm_token_file(Path(d.path).parent)))
+    if boxed:
+        box, more["extra_env"] = manager_box.make(d, base, PM_SESSION if main else manager_box.extra_tab(), server)
         more["box"] = box
         if box.net:
-            url = f"http://127.0.0.1:{settings.port}"
             prompt += f"\n\n{NETWORK}"
         edits = [src for mode, src, inside in box.mounts if mode == "rw" and src == inside and src != str(box.asks)]
         prompt += "\n\n" + manager_box.PROMPT.format(rw=", ".join(edits))
     if main:
         more["name"] = PM_SESSION
-    return {"label": f"{pm['nick']} ({pm['role']})", "agent": "claude", "model": pm["model"], **more,
-            "extra_args": ["--mcp-config", json.dumps({"mcpServers": {"sidus": _mcp_server(
-                "manager", url, SIDUS_MANAGER="pm", SIDUS_TOKEN_FILE=str(pm_token_file(Path(d.path).parent)))}}),
-                           # Edit(//abs/**) also covers Write: the note gets written even with nobody around
-                           "--allowedTools", " ".join(["mcp__sidus__*", *(f"Edit(/{p}/**)" for p in edits)]),
-                           "--append-system-prompt", prompt]}
+    if adapter.pm_sidus_tools:
+        prompt += "\n\n" + ELSEWHERE.format(label=adapter.label, ask=adapter.pm_question) + ("" if boxed else CANT_WRITE)
+    if limited:
+        prompt += "\n\n" + authority.PROMPT
+    chat = adapters.PMChat(pm, prompt, server, Path(d.path).parent, os.path.realpath(settings.workspaces[0]), resume, box, edits,
+                           limited)
+    own = adapter.pm_session(chat)
+    more["extra_env"] = {**more.get("extra_env", {}), **own.pop("extra_env", {})}
+    if not more["extra_env"]:
+        del more["extra_env"]
+    if adapter.id != "claude":
+        more["pm"] = chat
+    return {"label": f"{pm['nick']} ({pm['role']})", "agent": adapter.cli, "model": pm["model"], **more, **own}

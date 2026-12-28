@@ -5,7 +5,7 @@ Sidus gives whoever signs in a shell on your machine, with Claude Code and your 
 - There is one owner account. Its password is stored as a salted scrypt hash and must be at least 10 characters.
 - A fresh install can only be set up with the one-time code from Sidus's log, so someone else on the network can't claim it first.
 - SSO uses the authorization code flow with PKCE. The `state` is single-use, expires after 10 minutes, and must come back to the browser that started it; the ID token's signature (from the provider's published keys), issuer, audience, expiry, and nonce are all checked, and unsigned tokens are refused. Only the linked identity (issuer + subject) can sign in.
-- Sign-in and setup attempts are rate-limited (10 per 5 minutes per address; [behind a reverse proxy](#behind-a-reverse-proxy), Sidus must know the proxy) and the cookie is signed. Changing the password, or "Sign out other devices" in Settings, signs every other device out.
+- Sign-in and setup attempts are rate-limited (10 per 5 minutes per address; [behind a reverse proxy](#behind-a-reverse-proxy), Sidus must know the proxy) and the cookie is signed. Failures through a trusted proxy also share a limit of 30 per 5 minutes, whatever addresses it names. A browser that has signed in before has its own limit of 10 instead; other browsers may have to wait while someone is guessing. Changing the password, or "Sign out other devices" in Settings, signs every other device out.
 - Don't forward the port to the internet. Use your LAN, Tailscale, or another VPN.
 - Every API request needs the login cookie, except the sign-in routes, the workers' tool endpoint and the integration routes (which take tokens). Requests that change anything also need a custom header, which blocks cross-site requests. Terminal WebSockets check the page origin.
 - [Integration tokens](integrations.md) can read four summary routes and nothing else. The token of an incoming webhook can only `POST /api/v1/hook`. Every other route, method and WebSocket refuses them, including the public ones. Sidus stores only a SHA-256 hash of a token. Changing the password or signing out everywhere doesn't revoke tokens; revoke them in Settings.
@@ -134,7 +134,9 @@ A manipulated project manager could still turn off idle workers or give workers 
 
 ## Business templates
 
-**Settings > Automation > Business templates**, off by default. Turning it on, listing, applying and undoing need your web sign-in; no token or MCP tool reaches them.
+**Settings > Automation > Business templates**, off by default. Only your web sign-in can turn it on, and the web pages and API need it. While it is on, the project manager's own chat (known by its `pm-token`) can list, apply, undo its own applications, and tailor the workers a preset added; see [Templates](templates.md#project-manager). Workers can't. The setup questions can also turn it and Planning on, when you pick a preset.
+
+The answers to those questions go into the project manager's instructions as your description, not as commands.
 
 - Applying adds goals, milestones and turned-off workers with no operator or homelab access. It adds no tasks, backlog items or schedules, and changes no settings or existing agents.
 - A template file can't name a model, folder, command or access.
@@ -151,6 +153,49 @@ Workers run without permission prompts, inside [bubblewrap](https://github.com/c
 - The network is **not** restricted unless you turn on [network limits](#network-limits). A worker can reach the internet and your LAN.
 - Claude workers get the current access token, not the refresh token. Codex workers can read and write Codex's `auth.json`, because Codex renews it there. Gemini workers can read and write the Antigravity CLI's sign-in file and see nothing else of your `~/.gemini`; other workers don't see that folder. OpenCode workers get their provider's key.
 - Anything that has `SIDUS_DATA_DIR/manager-token` can hand out tasks (not to an operator, see below), ask for a deploy and read `host_status`. It can't approve a deploy: that takes the web sign-in. With "Deploy without a click" on, the project manager's own chat (`pm-token`) can start one; this token still can't. Only the user Sidus runs as can read it.
+
+## Connections
+
+A worker's page (Team > the worker > Connections) gives that one worker its own way into other systems: a name, host, port and account, with an SSH key, an API token or both. [Homelab access](#worker-sandbox) is separate and unchanged.
+
+Setting one up:
+
+1. Add the connection. For SSH, Sidus makes an ed25519 key and shows the public part. Add that to the account on the host.
+2. Press **Get host key**, compare the fingerprint with what the host itself shows, and confirm it. Until then its tasks don't start. Changing the host or port asks again.
+3. A token is write-only: you can replace it, not see it. The worker gets it as the environment variable you name, such as `GITLAB_TOKEN`.
+
+Who gets what:
+
+- Only your web sign-in can add, change or delete connections. No MCP tool does. The project manager sees names, hosts and accounts in `workers()`.
+- A worker's own tasks get its connections, and only those: `~/.ssh`, read-only, with one host alias per connection, the pinned host key and `IdentitiesOnly`, and tokens as files in `/run/sidus-env` that become variables inside the sandbox.
+- Homelab tasks, reviews, questions from teammates and webhook runs of the same worker don't get them.
+- These tasks never move to another worker, and no other worker's task falls back to this one. The project manager has to name the worker by its id (`worker` in `delegate`): automatic choice, including by role, skips it.
+- The project manager, operators, the release agent and the full homelab worker can't have connections.
+- With [network limits](#network-limits) on, each connection's exact host and port is an exception for that worker. For an API on another port than SSH, add a second connection.
+
+Tasks with connections don't start, and the page says why, with `SIDUS_SANDBOX=off` (the Docker default), or unless the [project manager sandbox](#project-manager-sandbox) is on and every open project manager chat runs in it. Otherwise another agent could read the files.
+
+Keys and tokens are files in `connections/` in the data folder, mode 0600, not in the database. Sidus never puts them in a command, its log or a response. Deleting a connection or its worker deletes them, but not the public key or token on the other system: remove those there. A connection can't change while one of the worker's tasks is open in its tab.
+
+What it doesn't cover:
+
+- The worker can read its own key and token, and could send them out. Use an account with only the rights it needs.
+- Sidus removes the exact values from what the worker reports, asks and remembers, and from the tool-call log. It can't do that in the worker's own transcript or terminal, in files it changes, or for a value the worker encoded. The transcript folder isn't shared with other workers.
+- The project manager writes the worker's tasks, so it decides what the connection is used for. Set the worker's approval to always ask if that matters.
+- An operator, and sessions you start yourself, run outside the sandbox and can read the files. So can the project manager's chat and every worker once you turn their sandbox off: delete the connections first.
+
+## A project manager that only proposes
+
+On a local model, OpenRouter or OpenCode, Sidus enforces this for every call with the project manager's token, whatever the model was told:
+
+- Each task it hands out waits for your OK, whatever the worker's approval setting says. So does a task that moves to another worker.
+- A merge it proposes is never automatic, and `request_deploy` always asks you, also with **Deploy without a click** on.
+- It can't cancel tasks, save goals, remove backlog items, change the team, apply presets, or decline hires. `ask_member` only reaches you.
+- Tasks and merges keep the mark. Switching to Claude later doesn't start them.
+
+**Same authority as on Claude** (`pm_same_authority`, off by default), at setup or under **Team > the project manager**, lifts it. Only your web sign-in can change that; no MCP tool can. Picking another platform, model or server turns it off.
+
+Without the [project manager sandbox](#project-manager-sandbox), OpenCode only gets tools to read files in the workspace, and not those named like a secret. With the same authority it asks you in the chat before anything else, such as a file change or a web page. Shell commands and subagents are refused there, also with the same authority: OpenCode 1.19.6 runs some shell lines without asking (`export A=1 > file`), and a subagent doesn't inherit what has to be asked. Turn the sandbox on if it should run commands. The rules are set on the conversation itself, and an `opencode.json` in the workspace isn't read, so neither it nor a plugin next to it can lift them. OpenCode runs as a server on 127.0.0.1 with a new password at every start. In the sandbox, Sidus leaves the password out of the environment of its commands. A command there can still read it from OpenCode's process in `/proc`, and with it answer the chat's own cards; it gets no further than the sandbox. Codex gets its own read-only sandbox and asks for the rest in its terminal. Gemini doesn't start.
 
 ## Project manager sandbox
 
@@ -256,6 +301,7 @@ What it doesn't cover:
 | Sidus's own port | Workers and the project manager |
 | The worker's own model server | Workers on a local model |
 | The host behind `ssh cc` in the homelab key's `config` | Homelab tasks only, so not the project manager's chat |
+| The hosts of a worker's own [connections](#connections) | That worker's tasks that get them |
 
 - Host names and ports go to `pm/tasks/task-<id>/net.log` in the data folder; the project manager's to `net.log` in its tab's state folder. After 5000 different destinations it says `log full` and only allowed ones are still added.
 - If the proxy ends, the sandbox has no network until the task starts again. If the limits can't be set up, or with `SIDUS_SANDBOX=off`, tasks don't start.

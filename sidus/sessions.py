@@ -5,6 +5,7 @@ Subagent logs in nested folders count toward their parent session's tokens.
 """
 from __future__ import annotations
 
+import glob
 import json
 import math
 import os
@@ -210,6 +211,10 @@ class Index:
                     fh.close()
                     continue  # subagent log whose parent we have not seen yet; picked up next scan
                 sess = self.sessions[session_id] = Session(session_id, path, rel[0])
+            if f is None and len(rel) == 2 and sess.path != path and not sess.path.exists():
+                f = self.files.pop(sess.path, None)   # moved: carry on where the old one was read to
+                if f:
+                    self.files[path], sess.path, sess.project_dir = f, path, rel[0]
             if f is None or st.st_size < f.offset:
                 if f is not None and len(rel) == 2:  # file was rewritten; start this session over
                     sess = self.sessions[session_id] = Session(session_id, path, rel[0])
@@ -218,6 +223,9 @@ class Index:
                 self._read(fh, f, sess, is_main=len(rel) == 2)
             f.mtime, f.size = st.st_mtime, st.st_size
         for gone in set(self.files) - seen:
+            # Moved while the folders were being listed: keep it, the next scan finds it at its new place.
+            if gone.parent.parent == self.root and any(self.root.glob(f"*/{glob.escape(gone.name)}")):
+                continue
             del self.files[gone]
             if gone.stem in self.sessions and self.sessions[gone.stem].path == gone:
                 del self.sessions[gone.stem]

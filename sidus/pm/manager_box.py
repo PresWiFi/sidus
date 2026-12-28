@@ -15,9 +15,9 @@ from fnmatch import fnmatch
 from pathlib import Path
 from types import SimpleNamespace
 
-from .. import asks
+from .. import asks, tmux
 from ..config import env, settings
-from . import adapters, policy, sandbox
+from . import adapters, authority, policy, sandbox
 
 STATES = asks.MANAGER_STATES   # <data>/pm/<this>/<tab>: what Sidus keeps per tab
 RENEW_BEFORE = 10 * 60         # take over a renewed sign-in when the old one has less than this left
@@ -87,7 +87,7 @@ def _writable(d, base: Path) -> list[str]:
 
 
 def check(d, base: Path) -> None:
-    """Raise ValueError if the box can't start, apart from the Claude sign-in."""
+    """Raise ValueError if the box can't start, apart from the platform's sign-in."""
     from .runner import restricted_key
     if why := sandbox.broken():
         raise ValueError(f"The project manager's sandbox can't start. {why}")
@@ -167,8 +167,9 @@ def _no_links(home: Path, paths: list[str]) -> None:
                 at.unlink()
 
 
-def make(d, base: Path, tab: str = "pm") -> tuple[ManagerBox, dict]:
-    """The box for one tab, and the environment for it. Raises ValueError if it can't start."""
+def make(d, base: Path, tab: str = "pm", mcp: dict | None = None) -> tuple[ManagerBox, dict]:
+    """The box for one tab, and the environment for it. Raises ValueError if it can't start. mcp: the sidus MCP server,
+    for a CLI that reads it from a file."""
     from .runner import pm_token_file, restricted_key, sidus_url
     check(d, base)
     data, spaces = Path(d.path).resolve().parent, _spaces()
@@ -215,9 +216,10 @@ def make(d, base: Path, tab: str = "pm") -> tuple[ManagerBox, dict]:
         box.ro(os.path.realpath(browsers), browsers)
         box.env["PLAYWRIGHT_BROWSERS_PATH"] = browsers
 
-    claude = adapters.get("claude")
-    _no_links(box.home, [".claude/projects", ".claude/sessions"])
-    login = claude.furnish(SimpleNamespace(box=box, cwd=cwd, agent=d.pm()))
+    pm = d.pm()
+    adapter = adapters.get(pm["adapter"])
+    _no_links(box.home, list(adapter.pm_homes))
+    login = adapter.pm_box(SimpleNamespace(box=box, cwd=cwd, agent=pm, mcp=mcp or {}))
     for mode, src, inside in [m for m in box.mounts if m[0] == "rw" and _inside(m[2], f"{box.inner_home}/.claude/projects")]:
         for g in _git_dirs(src):
             box.ro(g, inside + g[len(src):])
@@ -226,8 +228,8 @@ def make(d, base: Path, tab: str = "pm") -> tuple[ManagerBox, dict]:
         with suppress(OSError):   # the box can leave a folder there
             f.unlink()            # the status of the chat that ran before
     if policy.get_settings(d)["network_limits"]:
-        sandbox.limit_network(box, sidus_url())
-    (box.state / "started.json").write_text(json.dumps({"code": _code(), "net": bool(box.net), "login_until": claude.login_until()}))
+        sandbox.limit_network(box, sidus_url(), adapter.servers(pm))
+    (box.state / "started.json").write_text(json.dumps({"code": _code(), "net": bool(box.net), "login_until": adapter.login_until()}))
     return box, login
 
 
@@ -241,9 +243,22 @@ def boxed(tab: dict | None) -> bool:
     return asks.is_manager_box(((tab or {}).get("launch") or {}).get("box"))
 
 
+def unboxed(d, list_sessions) -> str | None:
+    """Why a chat of the project manager could be outside its sandbox, or None."""
+    if not wanted(d):
+        return "Turn on Settings > Automation > Sandbox the project manager."
+    try:
+        tabs = list_sessions()
+    except (tmux.TmuxError, ValueError, OSError):
+        return "Sidus can't check that the chat runs in its sandbox."
+    if any(not boxed(x) for x in tabs if x["name"] == "pm" or x.get("claude_id") and d.chat(x["claude_id"])):
+        return "A project manager chat still runs without its sandbox. Restart or close it."
+    return None
+
+
 def ended(tab: dict | None) -> bool:
-    """Its box is gone and only the note about it is left in the tab."""
-    return boxed(tab) and (tab or {}).get("exit") is not None
+    """Its box is gone and only the note about it is left in the tab, or its CLI is and a shell is left."""
+    return (boxed(tab) or bool(((tab or {}).get("launch") or {}).get("pm"))) and tab.get("exit") is not None
 
 
 def _started(tab: dict) -> dict:
@@ -263,6 +278,8 @@ def stale(d, tab: dict, now: float) -> str | None:
     on, inside = wanted(d), boxed(tab)
     if on != inside:
         return "its sandbox was turned " + ("on" if on else "off")
+    if (tab.get("launch") or {}).get("limited") not in (None, authority.limited(d)):
+        return "what it may decide was changed"
     if not inside:
         return None
     was = _started(tab)
@@ -270,7 +287,7 @@ def stale(d, tab: dict, now: float) -> str | None:
         return "Sidus was updated"
     if bool(was.get("net")) != (limits := policy.get_settings(d)["network_limits"]):
         return "its network limits were turned " + ("on" if limits else "off")
-    until = (adapters.get("claude").sign_in().get("expiresAt") or 0) / 1000
+    until = adapters.get(adapters.tab_platform(tab)).pm_signed_in_until()
     if (was.get("login_until") or 0) - now < RENEW_BEFORE and until > max(now + 60, was.get("login_until") or 0):
         return "its sign-in was renewed"
     return None

@@ -1,0 +1,23 @@
+{
+  "id": "cybersecurity",
+  "version": 1,
+  "name": "Cybersecurity",
+  "summary": "Find and fix weaknesses, watch for incidents and be ready to respond.",
+  "workers": [
+    {"role": "Security analyst", "nick": "Schedar", "strengths": "Alert and log triage, vulnerability lists and ranking findings by risk.", "about": "State the evidence, how sure you are and the impact for each finding. Separate what was observed from what is assumed. Work only on systems the owner says are in scope, and never run attacks or scans against anyone else."},
+    {"role": "Hardening engineer", "nick": "Capella", "strengths": "Baselines for endpoints, identity, servers and network, and scripts that check them.", "about": "Check first and change second. Give each fix with its side effects and a rollback, starting with what lowers the most risk for the least disruption."},
+    {"role": "Security policy writer", "nick": "Elnath", "strengths": "Policies, incident response plans, awareness notes and answers to security questionnaires.", "about": "Write short rules people can follow. Don't claim a control exists unless it was seen; mark gaps plainly. Flag legal and compliance points for the owner to have checked."}
+  ],
+  "goals": [
+    {
+      "title": "Lower the biggest security risks",
+      "note": "Start with identity, patching, backups and exposure to the internet.",
+      "milestones": [
+        {"title": "Assets and scope agreed", "note": "What is protected, what may be checked, and who is told about an incident."},
+        {"title": "Risks ranked", "note": "Known weaknesses are listed with impact, likelihood and a proposed fix."},
+        {"title": "Top risks fixed", "note": "The highest ranked items are fixed or accepted in writing, and checked again."},
+        {"title": "Ready for an incident", "note": "There is a response plan with contacts, and one walk-through was held."}
+      ]
+    }
+  ]
+}

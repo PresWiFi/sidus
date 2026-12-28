@@ -9,6 +9,7 @@ record without a "kind" is an Ollama server.
 from __future__ import annotations
 
 import json
+import re
 import secrets
 import socket
 import urllib.error
@@ -98,8 +99,10 @@ def remove(server_id: str) -> None:
     store.kv_set(KEY, [s for s in servers() if s["id"] != server_id])
 
 
-def _get_json(url: str, timeout: float, api_key: str = "") -> dict:
-    req = urllib.request.Request(url, headers={"Authorization": f"Bearer {api_key}"} if api_key else {})
+def _get_json(url: str, timeout: float, api_key: str = "", body: dict | None = None) -> dict:
+    """GET, or POST with a body."""
+    req = urllib.request.Request(url, None if body is None else json.dumps(body).encode(),
+                                 {"Content-Type": "application/json", **({"Authorization": f"Bearer {api_key}"} if api_key else {})})
     with urllib.request.urlopen(req, timeout=timeout) as r:
         return json.loads(r.read(2_000_000))
 
@@ -190,18 +193,48 @@ def discover() -> list[dict]:
             if p["ok"] and (k != "llamacpp" or p.get("llamacpp"))]
 
 
-def context_tokens(server: dict, model: str, timeout: float = 5) -> int | None:
-    """The model's context size on a llama.cpp server, or None. ?model= makes a router-mode server answer for
-    that model (a single-model server ignores it)."""
-    if (server.get("kind") or "ollama") != "llamacpp":
-        return None
+def model_info(server: dict, model: str, timeout: float = 5) -> dict:
+    """{"context": the context size the model really runs with, "vision", "tools"}, each None if the server doesn't say."""
+    out: dict = {"context": None, "vision": None, "tools": None}
+    llamacpp = (server.get("kind") or "ollama") == "llamacpp"
     try:
-        props = _get_json(f"{server['url']}/props?model={urllib.parse.quote(model, safe='')}", timeout,
-                          server.get("api_key") or "")
-    except Exception:  # noqa: BLE001 - optional; Claude Code then assumes its default
-        return None
-    n_ctx = (props.get("default_generation_settings") or {}).get("n_ctx")
-    return n_ctx if isinstance(n_ctx, int) and n_ctx > 0 else None
+        found = _llamacpp_info(server, model, timeout) if llamacpp else _ollama_info(server, model, timeout)
+    except Exception:  # noqa: BLE001 - optional; the caller then assumes something or says it doesn't know
+        return out
+    return out | {k: v for k, v in found.items() if k != "context" or isinstance(v, int) and v > 0}
+
+
+def _llamacpp_info(server: dict, model: str, timeout: float) -> dict:
+    """?model= makes a router-mode server answer for that model (a single-model server ignores it)."""
+    props = _get_json(f"{server['url']}/props?model={urllib.parse.quote(model, safe='')}", timeout, server.get("api_key") or "")
+    return {"context": (props.get("default_generation_settings") or {}).get("n_ctx"),
+            "vision": (props.get("modalities") or {}).get("vision")}
+
+
+def _ollama_info(server: dict, model: str, timeout: float) -> dict:
+    """A loaded model says what it got. Before that only num_ctx tells: without it the server's own default counts, which
+    Ollama doesn't report, and never the size the model was trained for."""
+    url, names = server["url"], {model, f"{model}:latest"}
+    shown = _get_json(f"{url}/api/show", timeout, body={"model": model})
+    can = shown.get("capabilities")
+    out = {"vision": "vision" in can, "tools": "tools" in can} if isinstance(can, list) else {}
+    loaded = next((m for m in _get_json(f"{url}/api/ps", timeout).get("models") or [] if m.get("name") in names), {})
+    asked = re.search(r"^num_ctx\s+(\d+)", shown.get("parameters") or "", re.M)
+    return out | {"context": loaded.get("context_length") or (int(asked[1]) if asked else None)}
+
+
+def more_context(server: dict, model: str) -> str:
+    """How to give a model a larger context."""
+    if (server.get("kind") or "ollama") == "llamacpp":
+        return "Start llama-server with a larger -c, for example -c 65536."
+    name = f"{model.removesuffix(':latest')}-32k"
+    return (f"On the Ollama server, run printf 'FROM {model}\\nPARAMETER num_ctx {MIN_CONTEXT}\\n' > Modelfile && "
+            f"ollama create {name} -f Modelfile, then pick {name}.")
+
+
+def context_tokens(server: dict, model: str, timeout: float = 5) -> int | None:
+    """The model's context size on a llama.cpp server, or None."""
+    return model_info(server, model, timeout)["context"] if (server.get("kind") or "ollama") == "llamacpp" else None
 
 
 def launch_info(server: dict, model: str) -> dict:

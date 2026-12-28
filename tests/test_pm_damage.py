@@ -1,4 +1,6 @@
 """What damage a Sidus change could do: asked of reviewers and the project manager, tied to a commit."""
+from pathlib import Path
+
 from conftest import WORKSPACE
 from sidus.config import settings
 from sidus.pm import api as pmapi, runner as pmrunner, worktrees as w
@@ -53,7 +55,7 @@ def test_only_the_pm_token_answers_as_manager(auto, client, anon, monkeypatch):
     monkeypatch.setattr(pmapi, "_db", d)
     t = proposed(review=False)
     worker = d.create_task("A", "a", "reviewer", str(WORKSPACE))
-    worker_token = pmrunner.job(worker, d.agent("reviewer"), d, WORKSPACE / "agents", settings.data_dir).mcp["env"]["SIDUS_TOKEN"]
+    worker_token = Path(pmrunner.job(worker, d.agent("reviewer"), d, WORKSPACE / "agents", settings.data_dir).mcp["env"]["SIDUS_TOKEN_FILE"]).read_text()
 
     def propose(token, **more):
         msg = {"jsonrpc": "2.0", "id": 1, "method": "tools/call",

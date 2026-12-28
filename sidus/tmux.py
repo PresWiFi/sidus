@@ -247,6 +247,20 @@ def _prompt_word(prompt: str) -> str:
     return f'"$(cat {p}; rm -f {p})"'
 
 
+SECRET_NAME = re.compile("KEY|TOKEN|SECRET|PASSWORD")
+
+
+def _secrets_file(env: dict) -> Path:
+    """Environment variables for a tab, as a file its shell reads and deletes. `tmux -e` would show them in the process
+    list, and a tmux server started by that call keeps them in its command line."""
+    folder = settings.data_dir / "secrets"
+    folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+    path = folder / f"{uuid.uuid4().hex}.sh"
+    with os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w", encoding="utf-8") as f:
+        f.writelines(f"export {k}={shlex.quote(str(v))}\n" for k, v in env.items())
+    return path
+
+
 def _in_box(exe: str, args: list[str], box, names) -> str:
     return ((box.limited_prefix(names) if getattr(box, "scope", None) else box.prefix(names)) + " " if box else "") + " ".join(shlex.quote(a) for a in [exe, *args])
 
@@ -271,7 +285,23 @@ def claude_command(extra: list[str], prompt: str = "", box=None, names=()) -> st
 def cli_command(exe: str, args: list[str], name: str, box=None, names=()) -> str:
     """Shell command that runs a CLI and then leaves a shell behind. `box` runs it in a sandbox (pm/sandbox.py), where
     it only gets the environment variables in `names`."""
-    return _then_shell(_with_proxy(_in_box(exe, args, box, names), box), name)
+    command = _with_proxy(_in_box(exe, args, box, names), box)
+    return box.run(command) if box and box.chat else _then_shell(command, name)   # no shell outside that box
+
+
+COMMAND_MAX = 12_000   # bytes; tmux refuses commands over about 16 KB
+
+
+def _short(command: str) -> str:
+    """A long command goes through a file that deletes itself, like _prompt_word()."""
+    if len(command.encode()) <= COMMAND_MAX:
+        return command
+    folder = settings.data_dir / "prompts"
+    folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+    path = folder / f"{uuid.uuid4().hex}.sh"
+    path.touch(mode=0o600)
+    path.write_text(f"rm -f {shlex.quote(str(path))}\n{command}\n", encoding="utf-8")
+    return f"exec bash {shlex.quote(str(path))}"
 
 
 _new_lock = threading.Lock()
@@ -289,7 +319,7 @@ def _new_session(cwd: str, *, label: str = "", resume: str | None = None, fork: 
                  agent: str = "claude", codex_mode: str = "ask", ollama: dict | None = None,
                  name: str | None = None, task: str | None = None, unattended: bool = False,
                  extra_args: list[str] | None = None, extra_env: dict | None = None, box=None,
-                 project_id: int | None = None) -> dict:
+                 project_id: int | None = None, pm=None) -> dict:
     """Start Claude, Codex, or a plain shell in a new tmux session. `prompt` is sent as the opening message.
     `ollama` is {"server": id, "url": base url, "model": name, "kind": "ollama" | "llamacpp", "api_key": ""}
     to run the agent on a local model server's model.
@@ -298,8 +328,9 @@ def _new_session(cwd: str, *, label: str = "", resume: str | None = None, fork: 
     `extra_args` go on the agent's command line, `extra_env` into its environment (PM tasks use both).
     agent="opencode" runs OpenCode with `model` as provider/model and its config in extra_env OPENCODE_CONFIG;
     it can't be resumed. `agent` is any CLI that has an adapter in pm/adapters.
-    `project_id` puts the chat in a project; a resumed or forked chat stays in its own. Only Claude Code gets the
-    project's instructions and the context files' paths."""
+    `project_id` puts the chat in a project; a resumed or forked chat stays in its own. Only Claude Code and the project
+    manager get the project's instructions and the context files' paths.
+    `pm` is the project manager's chat on another platform than Claude Code (adapters.PMChat)."""
     cwd = os.path.realpath(os.path.expanduser(cwd))
     if not os.path.isdir(cwd):
         raise TmuxError(f"Folder not found: {cwd}")
@@ -315,6 +346,8 @@ def _new_session(cwd: str, *, label: str = "", resume: str | None = None, fork: 
     launch: dict = {"agent": agent}
     if task:
         launch["task"] = task
+    if pm:
+        launch["pm"] = pm.agent["adapter"]
     local_kind = (ollama or {}).get("kind") or "ollama"
     if ollama:
         # Never the API key: launch info is stored with the session.
@@ -327,14 +360,16 @@ def _new_session(cwd: str, *, label: str = "", resume: str | None = None, fork: 
         project_id = store.project_of(resume)
     project = store.project(project_id)
     extra_args = list(extra_args or [])
-    if project and project["instructions"] and agent == "claude":
-        extra_args += ["--append-system-prompt",
-                       f"Instructions for the project \"{project['name']}\":\n{project['instructions']}"]
+    told = []   # for the system prompt
+    if project and project["instructions"] and (agent == "claude" or pm):
+        told.append(f"Instructions for the project \"{project['name']}\":\n{project['instructions']}")
     # Chats only: scheduled and worker tasks (unattended, sandboxed) get what their own prompt says.
-    if agent == "claude" and not (shell_only or unattended or box and not box.chat):
-        lines = context.prompt_lines(project)
-        if lines:
-            extra_args += ["--append-system-prompt", lines]
+    if (agent == "claude" or pm) and not (shell_only or unattended or box and not box.chat):
+        told += [lines] if (lines := context.prompt_lines(project)) else []
+    if pm:
+        pm.system = "\n\n".join([pm.system, *told])
+    else:
+        extra_args += [x for text in told for x in ("--append-system-prompt", text)]
 
     if shell_only:
         command = 'exec "${SHELL:-/bin/bash}" -l'
@@ -343,14 +378,24 @@ def _new_session(cwd: str, *, label: str = "", resume: str | None = None, fork: 
         started = adapter.command(adapters.Launch(
             cwd=cwd, prompt=prompt, label=label, model=model, resume=resume, fork=fork, permission_mode=permission_mode,
             codex_mode=codex_mode, ollama=ollama, unattended=unattended, extra_args=extra_args,
-            extra_env=dict(extra_env or {}), box=box))
+            extra_env=dict(extra_env or {}), box=box, pm=pm))
         command, claude_id = started.command, started.conversation
         env.update(started.env)
         launch.update(started.remember)
 
+    command = _short(command)
     env.update(extra_env or {})
+    secret = {k: env.pop(k) for k in list(env) if SECRET_NAME.search(k)}
+    path = _secrets_file(secret) if secret else None
+    if path:
+        command = f". {shlex.quote(str(path))}; rm -f {shlex.quote(str(path))}; {command}"
     env_args = [a for k, v in env.items() for a in ("-e", f"{k}={v}")]
-    run("new-session", "-d", "-s", name, "-c", cwd, "-x", "200", "-y", "50", *env_args, "bash", "-lc", command)
+    try:
+        run("new-session", "-d", "-s", name, "-c", cwd, "-x", "200", "-y", "50", *env_args, "bash", "-lc", command)
+    except Exception:
+        if path:
+            path.unlink(missing_ok=True)
+        raise
     target = f"={name}:"  # set-option takes a pane target; "=" means exact name match
     if project:
         set_project(name, project["id"])
@@ -457,7 +502,12 @@ def send_key(name: str, key: str) -> None:
                "C-r", "C-t", "C-b", "PageUp", "PageDown", "Space", "y", "n", *"123456789"}
     if key not in allowed:
         raise TmuxError(f"Key not allowed: {key}")
-    run("send-keys", "-t", f"={name}:", key)
+    keys = [key]
+    if key.isdigit():
+        agent, launch = run("display-message", "-p", "-t", f"={name}:", f"{_opt('agent')}\t{_opt('launch')}", check=False).rstrip("\n").partition("\t")[::2]
+        if agent == "opencode" and _launch(launch).get("pm"):
+            keys.append("Enter")   # opencode_run.py takes a digit alone for the start of a message
+    run("send-keys", "-t", f"={name}:", *keys)
     _used(name)
 
 

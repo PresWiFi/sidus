@@ -24,6 +24,7 @@ OPTIONS = {
     "codex": ("codex", "", "plan", "Codex (your ChatGPT plan)"),
     "opus": ("claude", "opus", "plan", "Claude Opus (your plan)"),
     "paid": ("openrouter", "deepseek/deepseek-v4.1-flash", "paid", "Paid OpenRouter model"),
+    "same": ("", "", "", "What the project manager runs on"),   # set_option() looks it up
 }
 AGENT_TIERS = {"local": "local", "free": "free", "plan": "sonnet"}   # what a requester or the PM may ask for -> option
 TEMPLATE = {"homelab": False, "max_tasks": 1, "task_tokens": 100_000, "task_minutes": 30, "month_tokens": 1_000_000}
@@ -39,8 +40,8 @@ REPING = 86400             # ask the project manager again about a request it ha
 
 def pm_decides(d) -> bool:
     """Whether the owner lets the project manager decide hires."""
-    from . import policy   # not at the top: policy loads the runner's modules
-    return policy.get_settings(d)["pm_hires"] is True
+    from . import authority, policy   # not at the top: policy loads the runner's modules
+    return policy.get_settings(d)["pm_hires"] is True and not authority.limited(d)
 
 
 def _line(value, name: str, limit: int, least: int = 1) -> str:
@@ -75,9 +76,25 @@ def _no_duplicate(d, role: str, but: int = 0) -> None:
             raise ValueError(f"Hire request #{r['id']} for that role is already open.")
 
 
-def set_option(config: dict, option: str) -> None:
+def set_option(d, config: dict, option: str) -> None:
     adapter, model, tier, _ = OPTIONS[option]
+    config.pop("server", None)
+    if option == "same":
+        pm = d.pm()
+        adapter, model, tier = pm["adapter"], pm["model"], pm["tier"]
+        config["server"] = pm["server"]
     config.update(option=option, adapter=adapter, model=model, tier=tier)
+
+
+def tier_option(d, tier: str) -> str:
+    """The option for a tier from AGENT_TIERS. Without Claude, "plan" is what the project manager runs on."""
+    pm = d.pm()
+    return "same" if tier == "plan" and pm and pm["adapter"] != "claude" else AGENT_TIERS[tier]
+
+
+def options(d) -> dict[str, str]:
+    """What the owner can pick, with labels."""
+    return {k: v[3] for k, v in OPTIONS.items() if k != "same" or d.pm()["adapter"] != "claude"}
 
 
 def cost(d, config: dict) -> str:
@@ -101,7 +118,7 @@ def request(d, task: dict, role: str, why: str, workload: str, tier: str, worksp
     roots = [os.path.realpath(w) for w in workspaces]
     inside = any(cwd.startswith(w.rstrip("/") + "/") for w in roots)
     config = dict(TEMPLATE, role=role, nick=role, soul="", folders=[cwd] if inside else [])   # empty: a folder of its own
-    set_option(config, AGENT_TIERS[tier])
+    set_option(d, config, tier_option(d, tier))
     with d.lock:
         if d.q("SELECT 1 FROM hire_requests WHERE requester=? AND created>?", (task["agent"], now - PER_AGENT)):
             raise ValueError("You can make one hire request a day.")
@@ -145,7 +162,7 @@ def _propose(d, h: dict, proposed: dict) -> set[str]:
         config["soul"] = str(proposed["soul"]).strip()[:SOUL_MAX]
         used.add("soul")
     if isinstance(proposed.get("tier"), str) and proposed["tier"] in AGENT_TIERS:
-        set_option(config, AGENT_TIERS[proposed["tier"]])
+        set_option(d, config, tier_option(d, proposed["tier"]))
         used.add("tier")
     return used
 
@@ -190,6 +207,8 @@ def pm_approve(d, hire_id, base, notes: str, proposed: dict | None = None) -> di
         role, pm = h["config"]["role"].casefold(), d.pm()
         if "manager" in role or role in (threads.OWNER, pm["nick"].casefold(), pm["role"].casefold()):
             raise ValueError("Only the owner can hire a manager. Forward the request to them.")
+        from . import teams
+        h["config"]["role"] = h["config"]["nick"] = teams.open_role(h["config"]["role"])   # a "Reviewer" would get reviews
         check_budget(d)
 
         def check_folder(folder: str) -> None:
@@ -205,7 +224,7 @@ def _adds(d) -> dict[str, float]:
     """When the project manager last added a worker with each id, by approving a hire or with teams.add."""
     return {r["agent"]: r["at"] for r in d.q(
         "SELECT agent, MAX(at) AS at FROM (SELECT agent, decided AS at FROM hire_requests WHERE status='approved' AND by_pm=1 "
-        "UNION ALL SELECT agent, at FROM team_changes WHERE action='add') GROUP BY agent")}
+        "UNION ALL SELECT agent, at FROM team_changes WHERE action IN ('add', 'tailor_on')) GROUP BY agent")}
 
 
 def added(d) -> set[str]:
@@ -303,7 +322,7 @@ def decline(d, hire_id, reason: str = "") -> dict:
     return get(d, h["id"])
 
 
-def _edited(config: dict, edits: dict, allowed_folder) -> dict:
+def _edited(d, config: dict, edits: dict, allowed_folder) -> dict:
     config = dict(config)
     unknown = set(edits) - {"role", "nick", "option", "soul", "homelab", "folders", *CAPS}
     if unknown:
@@ -314,7 +333,7 @@ def _edited(config: dict, edits: dict, allowed_folder) -> dict:
     if "option" in edits:
         if edits["option"] not in OPTIONS:
             raise ValueError(f"The model is one of {', '.join(OPTIONS)}.")
-        set_option(config, edits["option"])
+        set_option(d, config, edits["option"])
     if "soul" in edits:
         config["soul"] = str(edits["soul"] or "").strip()[:SOUL_MAX]
     if "homelab" in edits:
@@ -341,14 +360,14 @@ def approve(d, hire_id, base, *, enable_now: bool = False, edits: dict | None = 
         h = get(d, hire_id)
         if h["status"] != "owner":
             raise ValueError(f"Hire request #{h['id']} isn't waiting for your approval ({h['status']}).")
-        return _hire(d, h, _edited(h["config"], edits or {}, allowed_folder), base, enabled=bool(enable_now))
+        return _hire(d, h, _edited(d, h["config"], edits or {}, allowed_folder), base, enabled=bool(enable_now))
 
 
 def make(d, config: dict, base, *, enabled: bool, by_pm: bool, check_folder, fresh: bool = False) -> dict:
     """Insert the agent that `config` describes, and put its folders in there. Call it inside d.tx().
     fresh: skip an id whose folder exists, such as one a removed worker left."""
-    server = ""   # never from the request or the owner's edits: a model server from Settings
-    if config["adapter"] == "local":
+    server = config.get("server") or ""   # never from the request or the owner's edits: a model server from Settings
+    if config["adapter"] == "local" and not server:
         from ..providers import ollama   # not at the top, like policy in pm_decides()
         added = ollama.servers()
         if not added:

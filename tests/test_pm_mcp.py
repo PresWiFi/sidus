@@ -100,7 +100,8 @@ def test_tokens_decide_who_is_calling(http, client):
     assert "delegate" in tools(post(path.read_text()))
     assert post("").status_code == 401 and post("wrong").status_code == 401
     t = d.create_task("A", "a", "reviewer", str(WORKSPACE))
-    token = pmrunner.job(t, d.agent("reviewer"), d, WORKSPACE / "agents", settings.data_dir).mcp["env"]["SIDUS_TOKEN"]
+    mcp = pmrunner.job(t, d.agent("reviewer"), d, WORKSPACE / "agents", settings.data_dir).mcp
+    token = Path(mcp["env"]["SIDUS_TOKEN_FILE"]).read_text()
     assert tools(post(token)) == ["finish", "request_hire", "ask_member", "answer"]
     d.set_task(t["id"], status="running")
     fin = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "finish", "arguments": {"summary": "ok"}}}

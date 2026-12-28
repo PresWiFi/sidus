@@ -53,6 +53,7 @@ DEFAULTS = {"auto_merge": False, "auto_deploy": False, "deploy_busy": False, "pr
             "release_agent": False,     # the team gets a release agent, which plans and proposes (release.py)
             "pm_approves": False,       # briefs say the project manager may approve for the owner; wording only
             "pm_hires": False,          # the project manager decides hire requests, within the limits in hires.py
+            "pm_same_authority": False, # a project manager that only proposes on its platform decides like on Claude (authority.py)
             "pm_team": False,           # the project manager changes its team, within the limits in teams.py
             "team_month_tokens": 3_000_000, "team_max_added": 3,   # for the workers it adds or hires: hires.check_budget
             "test_cmds": {}}   # repository -> command; test_cmd is for the repositories without their own
@@ -414,6 +415,8 @@ def reasons(r, t: dict, free: bool = False) -> list[str]:
     s = get_settings(d)
     if t["kind"] != "code" or t["status"] != "done":
         out.append("the task didn't finish successfully")
+    if t["proposed"]:
+        out.append("the project manager only proposes on its platform, so its merges are yours")
     chain = _chain(d, t)
     if any(x["unreported"] for x in chain):
         out.append("a worker ended without reporting, so its work isn't verified")
@@ -868,6 +871,7 @@ class PolicyIn(BaseModel):
     pm_approves: bool | None = None
     pm_hires: bool | None = None
     pm_team: bool | None = None
+    pm_same_authority: bool | None = None
     team_month_tokens: int | None = None
     team_max_added: int | None = None
     test_cmd: str | None = None

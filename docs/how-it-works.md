@@ -113,6 +113,15 @@ The project manager hands tasks to the workers on the **Team** page. A worker is
 - **Costs** adds up tokens and money by worker, platform and task, including the project manager's own chats. Work on your Claude or ChatGPT plan is counted in tokens next to the plan's limits; only work paid per token has a price. OpenCode calculates that price, so your provider's bill is what counts.
 - To add a platform, add a module to `sidus/pm/adapters/`. `base.py` describes the interface and `codex.py` is a full example.
 
+### What backs the project manager
+
+Setup asks, and **Team > the project manager > What it runs on** changes it: Claude Code, Codex, Gemini, a local model, OpenRouter or OpenCode. Only your web sign-in can. Nothing of Claude's is needed or passed on when another one is picked. At setup the starter workers you haven't changed (principal engineer, engineer, reviewer, refactorer) follow the pick; later only the project manager does.
+
+- A running chat writes a handoff note first and a new one starts on the new platform. One that only proposes, or that never got past a sign-in screen, is closed at once.
+- Claude, Codex and Gemini follow the same rules. Local models, OpenRouter and OpenCode [only propose](security.md#a-project-manager-that-only-proposes), unless you give them the same authority, at setup or on the Team page.
+- Codex runs as one live session. So do local models, OpenRouter and OpenCode: `sidus/pm/opencode_run.py` runs in the tab and talks to one `opencode serve`. Gemini runs once for each message, through `sidus/pm/turn_run.py`. For these four Sidus keeps the conversation in `<data>/pm/chats`.
+- [Differences and what is untested](work-install.md#what-works-differently-from-claude-code).
+
 ### Gemini workers
 
 Gemini runs through Google's [Antigravity CLI](https://antigravity.google/docs/cli/) (`agy`). Sidus starts the unmodified program and never reads its sign-in. Nothing changes until you add a worker with the platform Gemini.
@@ -128,7 +137,7 @@ What Gemini workers can't do that Claude workers can:
 - Carry on after a restart of the machine. The task ends and can be retried.
 - Show plan usage. "Starts on its own under a limit" therefore always asks, and Sidus only notices the limit when `agy` reports it; the task then moves to the next worker. AI credits are never spent.
 - Have their tool calls logged. The tab shows them.
-- Be the release agent, or run chats and scheduled sessions. Gemini is for workers only.
+- Be the release agent, or run chats and scheduled sessions. Gemini can be the [project manager](#what-backs-the-project-manager).
 
 ### Team > Changes
 

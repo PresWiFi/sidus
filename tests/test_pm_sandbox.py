@@ -4,7 +4,9 @@ import os
 import shlex
 import subprocess
 import sys
+import threading
 import time
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
 import pytest
@@ -99,7 +101,7 @@ def test_prompt_names_the_context_files(tmp_path, monkeypatch):
 
 def test_values_stay_out_of_the_command(on, tmp_path):
     box = sandbox.Box(tmp_path, "/", tmp_path)
-    assert 'SOME_KEY="$SOME_KEY"' in box.prefix(["SOME_KEY"]) and "--clearenv" not in box.prefix()
+    assert "SOME_KEY=${SOME_KEY}" in box.prefix(["SOME_KEY"]) and "--clearenv" not in box.prefix()
 
 
 def test_resource_limits_wrap_the_worker_command(on, tmp_path, monkeypatch):
@@ -116,7 +118,7 @@ def test_resource_limits_wrap_the_worker_command(on, tmp_path, monkeypatch):
     assert shlex.split(command)[1:len(calls[0]) - 1] == calls[0][1:-1]
     assert len(calls) == 1 and "OOMPolicy=continue" in calls[0]
     assert "MemoryMax=1536M" in command and "MemorySwapMax=0" in command and "CPUQuota=150%" in command
-    assert 'KEY="$KEY"' in command and "bwrap" in command
+    assert "KEY=${KEY}" in command and "bwrap" in command
 
 
 def test_non_root_resource_limits_use_user_manager(on, tmp_path, monkeypatch):
@@ -498,9 +500,9 @@ def test_full_homelab_worker_keeps_its_own_logs(on, tmp_path, monkeypatch):
     def source(agent):
         box = sandbox.Box(home=tmp_path / agent, cwd="/srv/ws", state=tmp_path / f"state-{agent}")
         box.home.mkdir()
-        claude.ADAPTER.furnish(SimpleNamespace(box=box, cwd="/srv/ws", agent={"id": agent}))
+        claude.ADAPTER.furnish(SimpleNamespace(box=box, cwd="/srv/ws", agent={"id": agent}, task={}))
         return next(o for m, o, i in box.mounts if i.endswith("/.claude/projects/-srv-ws"))
-    assert Path(source("engineer")).name == "-srv-ws"
+    assert Path(source("engineer")).name == "sidus-engineer-srv-ws"
     assert Path(source("homelab")).name == "sidus-full-homelab-srv-ws"
 
 
@@ -532,3 +534,106 @@ def test_restarted_old_task_that_exits_fails(on, env, login, monkeypatch):
     fake.live[f"task-{task}"].update(claude=None, exit=1)
     r.tick(now=start + 5030)
     assert d.task(task)["status"] == "failed" and "error code 1" in d.task(task)["result"]
+
+
+@pytest.mark.parametrize("boxed", [True, False])
+def test_no_token_on_a_workers_command_line(on, env, monkeypatch, boxed):
+    """The relay, started as the CLI would, signs in to Sidus; no command line holds the token."""
+    d, r, *_ = env
+    why = sandbox.problem() if boxed else None
+    monkeypatch.setenv("SIDUS_SANDBOX", "on" if boxed else "off")
+    monkeypatch.setattr(sandbox, "_ok", True)
+    seen = []
+
+    class Sidus(BaseHTTPRequestHandler):
+        def do_POST(self):
+            self.rfile.read(int(self.headers["content-length"]))
+            cmdlines = []
+            for f in Path("/proc").glob("[0-9]*/cmdline"):
+                try:
+                    cmdlines.append(f.read_bytes().decode(errors="replace"))
+                except OSError:
+                    pass
+            seen.append((self.headers["authorization"].split()[1], cmdlines))
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(b'{"jsonrpc": "2.0", "id": 1, "result": {}}')
+
+        def log_message(self, *a):
+            pass
+
+    server = HTTPServer(("127.0.0.1", 0), Sidus)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    monkeypatch.setattr(pmrunner, "sidus_url", lambda: f"http://127.0.0.1:{server.server_port}")
+    t = d.create_task("T", "t", "engineer", "/usr")
+    job = pmrunner.job(t, d.agent("engineer"), d, r.base, r.data_dir)
+    mcp = job.mcp
+    path = mcp["env"]["SIDUS_TOKEN_FILE"]
+    token = Path(path).read_text()
+    assert os.stat(path).st_mode & 0o777 == 0o600
+    for cli in ("claude", "codex", "opencode"):
+        assert token not in json.dumps(adapters.get(cli).session(job))
+    assert token not in (r.data_dir / "pm" / "opencode" / f"task-{t['id']}.json").read_text()
+    if boxed:
+        assert ("ro", path, path) in job.box.mounts
+    if why:
+        server.shutdown()
+        server.server_close()
+        pytest.skip(why)
+    inner = shlex.join(["env", *(f"{k}={v}" for k, v in mcp["env"].items()), mcp["command"], *mcp["args"]])
+    try:
+        out = subprocess.run(["bash", "-c", f"{job.box.prefix()} {inner}" if boxed else inner], input='{"id": 1, "method": "ping"}\n',
+                             capture_output=True, text=True, timeout=30)
+    finally:
+        server.shutdown()
+        server.server_close()
+    assert '"result"' in out.stdout, out.stderr
+    sent, cmdlines = seen[0]
+    assert sent == token and d.task_by_token(token)["id"] == t["id"]
+    assert any("sidus.pm.mcp" in c for c in cmdlines) and not any(token in c for c in cmdlines)
+    if boxed:   # a box has its own process list
+        other = subprocess.Popen(["sleep", "31.579"])
+        try:
+            assert "31.579" not in run(job.box, "cat /proc/[0-9]*/cmdline")
+        finally:
+            other.kill()
+
+
+def test_an_operators_token_file_is_in_its_home(tmp_path):
+    (tmp_path / "link-target").write_text("keep")
+    box = sandbox.Host(home=tmp_path, cwd=str(tmp_path), state=tmp_path)
+    (tmp_path / ".sidus-token-7").symlink_to(tmp_path / "link-target")   # left by the worker
+    path = pmrunner._token_file({"id": 7}, "tok", box, tmp_path / "data")
+    assert path.parent == tmp_path and not path.is_symlink() and path.read_text() == "tok"
+    assert (tmp_path / "link-target").read_text() == "keep"
+
+
+def _furnished(tmp_path, monkeypatch, agent="engineer", conversation="", n=0):
+    """The host folder mounted as a worker's Claude Code logs folder for /srv/ws."""
+    from sidus.pm.adapters import claude
+    monkeypatch.setattr(settings, "claude_dir", tmp_path / "claude")
+    monkeypatch.setattr(claude.ADAPTER, "_login", lambda: {"accessToken": "x"})
+    box = sandbox.Box(home=tmp_path / f"home-{agent}-{n}", cwd="/srv/ws", state=tmp_path / f"state-{agent}-{n}")
+    box.home.mkdir()
+    claude.ADAPTER.furnish(SimpleNamespace(box=box, cwd="/srv/ws", agent={"id": agent}, task={"conversation": conversation}))
+    return Path(next(o for m, o, i in box.mounts if m == "rw" and i.endswith("/.claude/projects/-srv-ws")))
+
+
+def test_no_worker_gets_the_owners_logs_and_memory(on, tmp_path, monkeypatch):
+    owners = tmp_path / "claude" / "projects" / "-srv-ws"
+    a, b = _furnished(tmp_path, monkeypatch), _furnished(tmp_path, monkeypatch, "reviewer")
+    assert a != owners and b != owners and a != b
+    assert a.name == "sidus-engineer-srv-ws" and a.parent == owners.parent
+
+
+def test_a_running_tasks_transcript_moves_to_its_own_folder(on, tmp_path, monkeypatch):
+    owners = tmp_path / "claude" / "projects" / "-srv-ws"
+    (owners / "c1" / "subagents").mkdir(parents=True)
+    (owners / "c1.jsonl").write_text("mine\n")
+    (owners / "other.jsonl").write_text("owner\n")
+    (owners / "linked.jsonl").symlink_to(owners / "other.jsonl")
+    logs = _furnished(tmp_path, monkeypatch, conversation="c1")
+    assert (logs / "c1.jsonl").read_text() == "mine\n" and (logs / "c1" / "subagents").is_dir()
+    assert not (owners / "c1.jsonl").exists() and (owners / "other.jsonl").exists()
+    _furnished(tmp_path, monkeypatch, conversation="linked", n=1)
+    assert not (logs / "linked.jsonl").is_symlink() and (owners / "linked.jsonl").is_symlink()

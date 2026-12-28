@@ -216,7 +216,7 @@ class CodexIndex:
             kind = p.get("type")
             if kind == "task_started":
                 s.task_open = True
-            elif kind == "task_complete":
+            elif kind in ("task_complete", "turn_aborted"):   # aborted: interrupted with Escape
                 s.task_open = False
             elif kind == "token_count":
                 self._tokens(s, p, ts)

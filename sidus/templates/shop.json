@@ -1,12 +1,12 @@
 {
   "id": "shop",
-  "version": 1,
+  "version": 2,
   "name": "Small online shop",
   "summary": "Open a small online shop with a few products and get the first orders.",
   "workers": [
-    {"role": "Product copywriter", "nick": "Bellatrix", "strengths": "Product descriptions, category texts and shop pages that are accurate and easy to scan."},
-    {"role": "Shop developer", "nick": "Alnair", "strengths": "Shop setup, theme changes, product data files and small scripts."},
-    {"role": "Customer support writer", "nick": "Adhara", "strengths": "Answers to common questions, order messages, and drafts of shipping and returns pages."}
+    {"role": "Product copywriter", "nick": "Bellatrix", "strengths": "Product descriptions, category texts and shop pages that are accurate and easy to scan.", "about": "Describe only what the product really is and does. Keep texts easy to scan, and flag claims or legal points for the owner."},
+    {"role": "Shop developer", "nick": "Alnair", "strengths": "Shop setup, theme changes, product data files and small scripts.", "about": "Keep the shop's standard features where possible. Never touch payment keys or live orders, and say how to check a change with a trial order."},
+    {"role": "Customer support writer", "nick": "Adhara", "strengths": "Answers to common questions, order messages, and drafts of shipping and returns pages.", "about": "Answer kindly and exactly. Don't promise refunds or dates the owner hasn't set; drafts are for the owner to send."}
   ],
   "goals": [
     {

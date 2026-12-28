@@ -367,6 +367,8 @@ def test_covers_logins_and_data(env, tmp_path, monkeypatch):
     (home / ".git-credentials").touch()
     monkeypatch.setattr(pmrunner.Path, "home", lambda: home)
     monkeypatch.setenv("GH_TOKEN", "ghp_secret")
+    for k in ("GH_CONFIG_DIR", "XDG_CONFIG_HOME"):   # either moves gh's folder out of the fake home; CI sets the latter
+        monkeypatch.delenv(k, raising=False)
     for k in ("homelab_ssh", "homelab_full_ssh"):   # not the real ones on the machine running the tests
         monkeypatch.setattr(pmrunner.settings, k, home / k)
     on(d)

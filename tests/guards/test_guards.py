@@ -840,7 +840,7 @@ def test_no_agent_turns_team_changes_on(work, who):
 # ---------- business templates ----------
 
 @pytest.mark.parametrize("who", ["worker", "manager", "other manager"])
-def test_no_agent_applies_or_undoes_a_template(work, who):
+def test_no_agent_applies_or_undoes_a_template_over_the_web_api(work, who):
     d, token = work["db"], tokens(work["data"])[who]
     on = {"templates": True, "planning": True}
     assert automation.DEFAULTS["templates"] is False
@@ -860,6 +860,8 @@ def test_no_agent_applies_or_undoes_a_template(work, who):
             assert client(t).get("/api/pm/templates").status_code == 401
             assert client(t).post(apply).status_code == 401
             assert client(t).post(undo).status_code == 401
+            assert client(t).get("/api/pm/onboarding").status_code == 401
+            assert client(t).post("/api/pm/onboarding", json={"preset": "shop"}).status_code == 401
         given = {x["name"]: x for x in client(token, **{"X-Sidus-Manager": "pm"}).post(
             CHECKS_ITSELF, json={"jsonrpc": "2.0", "id": 1, "method": "tools/list"}).json()["result"]["tools"]}
         assert not [n for n in [*given, *dir(mcp.Server)] if "template" in n]

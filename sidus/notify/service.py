@@ -535,6 +535,7 @@ def last_reply(sid: str | None) -> str:
     if not sid:
         return ""
     from ..codex_sessions import codex_index, transcript as codex_transcript
+    from ..pm import turns
     from ..sessions import index, transcript
     try:
         index.refresh(3)
@@ -543,7 +544,7 @@ def last_reply(sid: str | None) -> str:
         if not s:
             codex_index.refresh(3)
             c = codex_index.get(sid)
-            items = codex_transcript(c, 40) if c else []
+            items = codex_transcript(c, 40) if c else turns.items(sid, 40)
     except Exception:  # noqa: BLE001 - a notification without text is still useful
         return ""
     return next((i["text"] for i in reversed(items) if i.get("role") == "assistant" and i.get("text")), "")

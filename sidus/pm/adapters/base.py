@@ -25,6 +25,21 @@ class Job:
 
 
 @dataclass
+class PMChat:
+    """The project manager's chat, with what an adapter needs to start it."""
+    agent: dict
+    system: str                 # its instructions
+    mcp: dict                   # the sidus MCP server: command, args, env
+    data_dir: Path
+    cwd: str
+    resume: str = ""            # the conversation to go on with
+    box: object = None          # manager_box.ManagerBox, or None without the sandbox
+    edits: list = field(default_factory=list)   # the folders it may write in
+    limited: bool = False       # it only proposes (authority.py)
+    conversation: str = ""      # its id, if pm_session() makes it
+
+
+@dataclass
 class Launch:
     """A CLI to start in a tab: tmux.new_session's arguments, for any session and not only tasks."""
     cwd: str
@@ -40,6 +55,7 @@ class Launch:
     extra_args: list[str] = field(default_factory=list)
     extra_env: dict = field(default_factory=dict)   # set by the caller; new_session adds it to the tab
     box: object = None                              # sandbox.Box to run it in
+    pm: PMChat | None = None                        # it is the project manager's chat
 
 
 @dataclass
@@ -64,9 +80,20 @@ class Adapter:
     exits_when_done = False   # the CLI ends by itself when the model stops
     trouble_signs: tuple = () # regular expressions for trouble()
     note = ""                 # shown on the Team page
+    # As the project manager:
+    pm = False                # it can be
+    pm_tested = False         # has run with the real service and not only with stand-ins
+    pm_note = ""              # what works differently from Claude Code
+    pm_proposes = False       # it only proposes, until the owner gives it the same authority (authority.py)
+    pm_question = "ask_member with to=\"owner\", and options if there are a few likely answers; the answer arrives in this chat " \
+                  "as a message that starts with [Sidus]"   # how it asks the owner something
+    pm_needs_box = False      # it only runs in the project manager's sandbox
+    pm_sidus_tools = True     # it asks the owner and writes handoff notes with tools of Sidus
+    pm_homes: tuple = ()      # folders in its home that get mounts, so links left there are removed first
 
     def info(self) -> dict:
-        return {k: getattr(self, k) for k in ("id", "label", "stub", "needs_server", "needs_model", "model_hint", "note")}
+        return {k: getattr(self, k) for k in ("id", "label", "stub", "needs_server", "needs_model", "model_hint", "note", "pm",
+                                              "pm_tested", "pm_note", "pm_proposes", "pm_needs_box")}
 
     # ---------- the CLI ----------
     def command(self, launch: Launch) -> Started:
@@ -156,6 +183,60 @@ class Adapter:
     def usage(self, task: dict) -> dict | None:
         """{"tokens": new tokens used, "cost_usd": money spent or None for plans and local}, or None if unknown."""
         return None
+
+    # ---------- the project manager's chat ----------
+    def pm_check(self, agent: dict, boxed: bool) -> None:
+        """Raise ValueError if its chat can't start now."""
+        self.check(agent)
+
+    def pm_warning(self, agent: dict) -> str | None:
+        """What the owner should know although its chat can start."""
+        return None
+
+    def pm_session(self, chat: PMChat) -> dict:
+        """tmux.new_session arguments that are specific to this platform. A box, if any, is set up already."""
+        raise NotImplementedError
+
+    def pm_can_resume(self, conversation: str, boxed: bool) -> bool:
+        """Whether a conversation can go on in, or outside, the sandbox."""
+        return True
+
+    def pm_signed_in_until(self) -> float:
+        """When the sign-in on this machine runs out, for a CLI that is only given a copy; else 0."""
+        return 0
+
+    def pm_box(self, job) -> dict:
+        """furnish() for the project manager's sandbox. `job` has box, cwd and agent."""
+        return self.furnish(job)
+
+    def chat_file(self, conversation: str) -> Path | None:
+        """The log of a conversation. The chat's sandbox can write next to it: a link there doesn't count."""
+        return None
+
+    def chat_items(self, conversation: str, limit: int) -> list[dict]:
+        """The conversation as display items, like sessions.transcript()."""
+        return []
+
+    def chat_usage(self, conversation: str) -> dict | None:
+        """Like usage()."""
+        return None
+
+
+def tab_status(tab: dict | None) -> str | None:
+    """busy | idle | waiting | ..., or None if no agent runs in the tab or its state isn't known. live() sets it, under
+    a key named after the first platform."""
+    return ((tab or {}).get("claude") or {}).get("status")
+
+
+def tab_platform(tab: dict | None) -> str:
+    """The adapter the project manager's running chat was started with."""
+    tab = tab or {}
+    return (tab.get("launch") or {}).get("pm") or tab.get("agent") or "claude"
+
+
+def in_manager_box(state: Path) -> bool:
+    from ...asks import is_manager_box
+    return is_manager_box(str(state))
 
 
 def box_dir(session: dict) -> str | None:

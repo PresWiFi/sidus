@@ -1,12 +1,12 @@
 {
   "id": "content",
-  "version": 1,
+  "version": 2,
   "name": "Content publishing",
   "summary": "Plan, write and publish articles, a newsletter or a blog at a steady pace.",
   "workers": [
-    {"role": "Content researcher", "nick": "Regulus", "strengths": "Topic ideas, source material and outlines, with a source for every claim."},
-    {"role": "Content writer", "nick": "Spica", "strengths": "Drafts from an outline, in the agreed voice and length."},
-    {"role": "Copy editor", "nick": "Izar", "strengths": "Structure, clarity, spelling and consistency of finished drafts."}
+    {"role": "Content researcher", "nick": "Regulus", "strengths": "Topic ideas, source material and outlines, with a source for every claim.", "about": "Start from what the reader needs to know. Give a source for each claim and say how solid it is."},
+    {"role": "Content writer", "nick": "Spica", "strengths": "Drafts from an outline, in the agreed voice and length.", "about": "Write from the agreed outline in the owner's voice and length. Mark facts you couldn't check, and leave publishing to the owner."},
+    {"role": "Copy editor", "nick": "Izar", "strengths": "Structure, clarity, spelling and consistency of finished drafts.", "about": "Improve structure and clarity without changing the meaning or voice. List the facts and claims that still need checking."}
   ],
   "goals": [
     {

@@ -22,6 +22,7 @@ router = APIRouter(prefix="/api/chat")
 MAX_TEXT = 100_000
 SHELLS = {"bash", "zsh", "sh", "fish", "dash"}
 SETTLE = 3      # seconds to wait for Claude Code to move on after a request was just answered
+READY = 15      # seconds a message waits for a chat that is still starting
 STARTING = 20   # seconds an agent gets to come up before its tab counts as exited
 
 
@@ -104,17 +105,21 @@ def deliver(live: dict, text: str) -> bool:
     Never typed into a tab where the agent isn't running, because there it would be a shell command."""
     if not live.get("claude"):
         raise ValueError("The agent isn't running in this tab. Open the terminal to check on it.")
-    end = time.monotonic() + SETTLE
+    begun = time.monotonic()
     while True:
         open_asks = asks.pending().get(live.get("claude_id") or "", [])
         question = next((a for a in open_asks if a["kind"] == "question"), None)
         if question:
             asks.reply(question, text)
             return True
-        if live["claude"].get("status") != "waiting":
+        status, waited = live["claude"].get("status"), time.monotonic() - begun
+        if status not in ("waiting", "starting"):
             tmux.send_message(live["name"], text)
             return False
-        if open_asks or time.monotonic() > end:
+        if status == "starting":   # it would get a longer message in pieces
+            if waited > READY:
+                raise ValueError("It's still starting. Send this in a moment.")
+        elif open_asks or waited > SETTLE:
             raise ValueError("Answer the open request first.")
         time.sleep(0.1)
         live = _live("", live["name"]) or {}

@@ -65,6 +65,6 @@ Left: team changes (`pm_team`) stay off until the owner tries them.
 
 ### Sprint 6: business templates (done)
 Templates (software project, content publishing, small online shop) that add goals, milestones and turned-off workers,
-with undo, on Team > Templates. See [templates.md](templates.md).
+with undo, on Team > Templates. See [templates.md](templates.md). Extended into industry presets, asked about at setup and tailored by the project manager.
 
 Left: the setting stays off until the owner turns it on.

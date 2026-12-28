@@ -1,7 +1,9 @@
 """Codex sessions: the rollout index, transcripts, usage, and how sessions are started and resumed."""
 import json
+import shlex
 import shutil
 import subprocess
+from pathlib import Path
 
 import pytest
 
@@ -175,7 +177,13 @@ def started(calls):
     new = next(c for c in calls if c[0] == "new-session")
     env = {new[i + 1].split("=", 1)[0]: new[i + 1].split("=", 1)[1] for i, a in enumerate(new) if a == "-e"}
     options = {c[3]: c[4] for c in calls if c[0] == "set-option" and len(c) > 4}
-    return new[-1], env, options
+    cmd = new[-1]
+    if cmd.startswith(". "):   # secrets come from a file the shell reads first
+        source, _, cmd = cmd.split("; ", 2)
+        for line in Path(shlex.split(source)[1]).read_text().splitlines():
+            k, _, v = shlex.split(line)[1].partition("=")
+            env[k] = v
+    return cmd, env, options
 
 
 def test_codex_session_ask_mode(tmux_calls, workspace):

@@ -118,6 +118,46 @@ def test_old_database_upgrades(tmp_path):
     assert d.q("SELECT seen FROM plan_samples") == []
 
 
+def test_current_chat_database_migrates_without_losing_history(tmp_path, monkeypatch):
+    """A database from the pre-neutral schema keeps its Claude chat, note and old-reader column."""
+    path = tmp_path / "pm.db"
+    con = sqlite3.connect(path)
+    con.execute("CREATE TABLE chats (id INTEGER PRIMARY KEY AUTOINCREMENT, claude_id TEXT NOT NULL UNIQUE, "
+                "started REAL NOT NULL, ended REAL, title TEXT, note TEXT)")
+    con.execute("INSERT INTO chats VALUES (1, 'aaaa1111', 100, 200, 'Old title', '/old/note.md')")
+    con.commit()
+    con.close()
+
+    note = tmp_path / "note.md"
+    note.write_text("## Handoff\nKeep this context.\n")
+    d = pmdb.DB(path)
+    migrated = d.chat("aaaa1111")
+    assert (migrated["platform"], migrated["conversation_id"], migrated["claude_id"]) == (
+        "claude", "aaaa1111", "aaaa1111")
+    assert (migrated["started"], migrated["ended"], migrated["title"], migrated["note"]) == (
+        100, 200, "Old title", "/old/note.md")
+    assert d.chats()[0]["conversation_id"] == "aaaa1111"
+
+    from sidus.pm import api
+    monkeypatch.setattr(api, "db", lambda: d)
+    monkeypatch.setattr(api.pmrunner, "read_note", lambda _: note.read_text())
+    assert api.past_chat("aaaa1111")["note"].startswith("## Handoff")
+
+    # The platform is part of identity, even when two platforms reuse an ID.
+    d.chat_seen("aaaa1111", 300, platform="codex")
+    rows = d.chats()
+    assert {(c["platform"], c["conversation_id"]) for c in rows} == {
+        ("claude", "aaaa1111"), ("codex", "aaaa1111")}
+    assert api.past_chat("aaaa1111", "codex")["chat"]["platform"] == "codex"
+
+    # Current code can reopen the migrated database; legacy Claude rows remain readable.
+    reopened = pmdb.DB(path)
+    assert reopened.chat("aaaa1111")["title"] == "Old title"
+    # An older release can still insert by its old column names after the migration.
+    reopened.x("INSERT OR IGNORE INTO chats (claude_id, started) VALUES (?, ?)", ("bbbb2222", 400))
+    assert reopened.chat("bbbb2222")["platform"] == "claude"
+
+
 def test_plan_samples(env):  # noqa: F811
     d, r = env[:2]
     usage = {"claude": [{"name": "Claude 5-hour", "pct": 10, "resets": 5.0}]}
@@ -132,3 +172,71 @@ def test_plan_samples(env):  # noqa: F811
     assert rows() == [(10, 1000), (20, 2800)]
     d.sample_plans({}, 1000 + pmdb.SAMPLE_KEEP + 1)    # pruned after 180 days
     assert rows() == [(20, 2800)]
+
+
+OLD_CHATS = ("CREATE TABLE {} (id INTEGER PRIMARY KEY AUTOINCREMENT, claude_id TEXT NOT NULL UNIQUE, "
+             "started REAL NOT NULL, ended REAL, title TEXT, note TEXT)")
+OLD_ROWS = [(1, "aaaa1111", 100, 200, "First", "/note.md"), (2, "bbbb2222", 300, None, "Open", None)]
+
+
+def old_chats(path, table="chats"):
+    con = sqlite3.connect(path)
+    con.execute(OLD_CHATS.format(table))
+    con.executemany(f"INSERT INTO {table} VALUES (?, ?, ?, ?, ?, ?)", OLD_ROWS)
+    con.commit()
+    con.close()
+
+
+def kept(d):
+    return [(c["id"], c["claude_id"], c["started"], c["ended"], c["title"], c["note"])
+            for c in sorted(d.chats(), key=lambda c: c["id"])]
+
+
+@pytest.mark.parametrize("at", ["CREATE TABLE chats (", "INSERT INTO chats", "DROP TABLE chats_legacy",
+                                "CREATE TRIGGER"])
+def test_interrupted_chat_migration_loses_nothing(tmp_path, monkeypatch, at):
+    path = tmp_path / "pm.db"
+    old_chats(path)
+
+    class Interrupted(sqlite3.Connection):
+        def execute(self, sql, *args):
+            if sql.startswith(at):
+                raise KeyboardInterrupt
+            return super().execute(sql, *args)
+
+    connect = sqlite3.connect
+    with monkeypatch.context() as m:
+        m.setattr(pmdb.sqlite3, "connect", lambda *a, **k: connect(*a, factory=Interrupted, **k))
+        with pytest.raises(KeyboardInterrupt):
+            pmdb.DB(path)
+    d = pmdb.DB(path)
+    assert kept(d) == OLD_ROWS
+    assert d.open_chat()["claude_id"] == "bbbb2222"
+    assert not d.q("SELECT 1 FROM sqlite_master WHERE name='chats_legacy'")
+
+
+def test_stranded_chats_are_recovered(tmp_path):
+    path = tmp_path / "pm.db"
+    pmdb.DB(path).con.close()                  # the new, empty chats table
+    old_chats(path, "chats_legacy")
+    d = pmdb.DB(path)
+    assert kept(d) == OLD_ROWS
+    assert d.open_chat()["claude_id"] == "bbbb2222"
+    assert not d.q("SELECT 1 FROM sqlite_master WHERE name='chats_legacy'")
+
+
+@pytest.mark.parametrize("seen", ["bbbb2222", "cccc3333"])
+def test_stranded_chats_merge_with_later_ones(tmp_path, seen):
+    path = tmp_path / "pm.db"
+    d = pmdb.DB(path)
+    d.chat_seen(seen, 400)                     # used after the failed start: id 1 again
+    d.con.close()
+    old_chats(path, "chats_legacy")
+    d = pmdb.DB(path)
+    assert d.open_chat()["claude_id"] == seen
+    rows = {c["claude_id"]: (c["started"], c["ended"], c["title"]) for c in d.chats()}
+    assert rows["aaaa1111"] == (100, 200, "First")
+    if seen == "bbbb2222":
+        assert len(rows) == 2 and rows[seen] == (300, None, "Open")
+    else:
+        assert len(rows) == 3 and rows["bbbb2222"] == (300, 400, "Open")

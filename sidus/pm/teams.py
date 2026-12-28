@@ -13,9 +13,10 @@ import os
 import re
 import time
 import unicodedata
+from pathlib import Path
 
 from . import db as pmdb
-from . import hires, memory, routing, souls, threads
+from . import connections, hires, memory, routing, souls, threads
 
 PER_DAY = 10               # changes by the manager in 24 hours, its undos included
 WHY_MAX = NOTE_MAX = 600
@@ -36,11 +37,24 @@ def _text(value, name: str, limit: int, least: int = 1) -> str:
     return v
 
 
-def _allowed(d, by: str, now: float) -> None:
-    from . import policy, sandbox   # policy loads the runner's modules
+def _text_block(value: str, name: str, limit: int) -> str:
+    """Like _text, but it may have several lines."""
+    from ..notify.telegram import scrub   # not at the top: it reads the settings
+    v = scrub(value)
+    if not 1 <= len(v) <= limit:
+        raise ValueError(f"{name} is 1 to {limit} characters.")
+    return v
+
+
+def _allowed(d, by: str, now: float, *, preset: bool = False) -> None:
+    """preset: tailoring a preset's worker, which the templates setting covers instead of pm_team."""
+    from . import automation, policy, sandbox   # policy loads the runner's modules
     if by not in ("pm", "owner"):
         raise ValueError("A team change is by pm or owner.")
-    if policy.get_settings(d)["pm_team"] is not True:
+    if preset:
+        if by == "pm" and not automation.templates(d):
+            raise ValueError("Business templates are off. Only the owner can turn them on.")
+    elif policy.get_settings(d)["pm_team"] is not True:
         raise ValueError("Team changes are off. Only the owner can turn them on, in Settings > Automation.")
     if not sandbox.enabled():   # an unboxed worker could read the project manager's token
         raise ValueError("The sandbox is off (SIDUS_SANDBOX), so the team can't be changed.")
@@ -127,6 +141,8 @@ def _movable(d, task_id, statuses: tuple) -> dict:
         raise ValueError(f"No task #{task_id}.")
     if kind := next((name for key, name in NOT_MOVED.items() if (pmdb.reviewed_task(t, d.task) if key == "review_of" else t[key])), None):
         raise ValueError(f"#{t['id']} is {kind}, so it can't be moved.")
+    if connections.needs(d, d.agent(t["agent"]), t):
+        raise ValueError(f"#{t['id']} is for a worker with connections of its own, so it can't be moved.")
     if t["status"] not in statuses or t["started"]:
         raise ValueError(f"#{t['id']} can only be moved before it starts, and it is {t['status'].replace('_', ' ')}.")
     return t
@@ -146,7 +162,7 @@ def _set_task(d, con, t: dict, a: dict, approved: float | None) -> None:
     Runner._ready, but in this transaction: a crash in between must not leave it queued without its approval."""
     status = t["status"]
     if status != "waiting":
-        ask = not approved and pmdb.needs_approval(a, d.get_meta("claude_pct"), d.get_meta("plans"))
+        ask = not approved and (t["proposed"] or pmdb.needs_approval(a, d.get_meta("claude_pct"), d.get_meta("plans")))
         status = "needs_ok" if ask else "queued"
     con.execute("UPDATE tasks SET agent=?, approved=?, held=NULL, status=? WHERE id=?", (a["id"], approved, status, t["id"]))
     if status != t["status"]:
@@ -187,7 +203,8 @@ def recent(d, limit: int = 30) -> list[dict]:
 
 
 def history(d, limit: int = 100) -> list[dict]:
-    rows = d.q("SELECT c.*, u.id AS undone_by FROM team_changes c LEFT JOIN team_changes u ON u.undoes=c.id "
+    rows = d.q("SELECT c.*, u.id AS undone_by, o.action AS undoes_action FROM team_changes c "
+               "LEFT JOIN team_changes u ON u.undoes=c.id LEFT JOIN team_changes o ON o.id=c.undoes "
                "ORDER BY c.id DESC LIMIT ?", (limit,))
     return [{**r, "before": json.loads(r["before"]), "after": json.loads(r["after"])} for r in rows]
 
@@ -236,7 +253,7 @@ def add(d, base, role: str, why: str, tier: str, folder: str = "") -> dict:
             role = _new_role(d, role)
             hires.check_budget(d)
             config = dict(hires.TEMPLATE, role=role, nick=role, folders=[os.path.realpath(folder)] if folder else [])
-            hires.set_option(config, hires.AGENT_TIERS[tier])
+            hires.set_option(d, config, hires.tier_option(d, tier))
             a = hires.make(d, config, base, enabled=True, by_pm=True,
                            check_folder=lambda f: _check_folder(d, base, f, own=not folder))
             souls.write(base, a, souls.default_soul(a))   # a removed worker with this id may have left one
@@ -277,6 +294,83 @@ def change_role(d, agent_id: str, why: str, *, role: str | None = None, role_not
     return _change_agent(d, agent_id, "change_role", why, plan)
 
 
+# What the owner may have set on a preset's worker. The project manager turns one on only while these are as the preset made
+# them.
+AS_MADE = ("adapter", "model", "tier", "server", "homelab", "operator", "folders", "max_tasks", "task_tokens",
+           "task_minutes", "month_tokens", "auto", "fallback", "limits", "denied", "role_note")
+
+
+def _preset_item(d, a: dict) -> dict:
+    for r in d.q("SELECT items FROM template_applications WHERE undone IS NULL"):
+        for i in json.loads(r["items"]):
+            if i["kind"] == "worker" and i["id"] == a["id"] and i["values"]["created"] == a["created"]:
+                return i
+    raise ValueError(f"{a['nick']} wasn't added by an applied preset, so you can't tailor them.")
+
+
+def tailor(d, base, agent_id: str, why: str, *, role: str | None = None, nick: str | None = None,
+           strengths: str | None = None, about: str | None = None, turn_on: bool = False) -> dict:
+    """The project manager adapts a worker that a preset added, and turns it on if the owner lets it decide hires.
+    `about` is the "About this role" part of SOUL.md. What the owner changed stays theirs. An undo puts it back."""
+    why, now = _text(why, "why", WHY_MAX), time.time()
+    with d.lock:
+        with d.tx() as con:
+            _allowed(d, "pm", now, preset=True)
+            a = _worker(d, agent_id)
+            _no_checker(d, a)
+            item = _preset_item(d, a)
+            soul = souls.read(Path(base), a)["text"]
+            made = {**item["values"], "soul": item["soul"]}   # plus every logged change since: what isn't the owner's
+            for c in d.q("SELECT after FROM team_changes WHERE agent=? AND at>=? AND task IS NULL ORDER BY id",
+                         (a["id"], a["created"])):
+                made.update(json.loads(c["after"]))
+            new = {}
+            if role is not None:
+                new["role"] = _new_role(d, role, a["id"])
+            if nick is not None:
+                new["nick"] = _text(open_role(nick), "nick", 40, 2)
+                others = {x[k].casefold() for x in d.agents() if x["id"] != a["id"] for k in ("id", "nick", "role")}
+                if new["nick"].casefold() in others | {threads.OWNER}:
+                    raise ValueError(f"{new['nick']} is someone's name or role already.")
+            if strengths is not None:
+                new["strengths"] = _text(strengths, "strengths", 300)
+            new = {k: v for k, v in new.items() if v != a[k]}
+            if about is not None:
+                about = "\n".join(pmdb.printable(x).rstrip() for x in str(about).splitlines()).strip()
+                about = _text_block(about, "about", hires.SOUL_MAX)
+            if new or about is not None:
+                if about is None:
+                    about = soul.partition("\n## About this role\n")[2].strip()
+                from .templates import soul_text   # templates imports this module
+                text = soul_text({**a, **new}, about)
+                if text != soul:
+                    new["soul"] = text
+            if theirs := [k for k in new if (soul if k == "soul" else a[k]) != made[k]]:
+                raise ValueError(f"The owner changed {a['nick']}'s {', '.join(theirs)}, so only they can change that.")
+            if turn_on:
+                if a["enabled"]:
+                    raise ValueError(f"{a['nick']} is already on.")
+                hires._need_setting(d)
+                if "on" in d.touched(a) and not a["retired"]:
+                    raise ValueError(f"The owner turned {a['nick']} off. Only they can turn it on.")
+                if changed := [k for k in AS_MADE if k in item["values"] and a[k] != item["values"][k]]:
+                    raise ValueError(f"The owner changed {a['nick']}'s {', '.join(changed)}. Only they can turn it on.")
+                hires.check_budget(d, a["id"] if a["id"] in hires.added(d) else "")
+                pmdb._can_enable({**a, "enabled": 1})
+                new["enabled"] = 1
+            if not new:
+                raise ValueError("That changes nothing.")
+            before = {k: soul if k == "soul" else a[k] for k in new}
+            if values := {k: v for k, v in new.items() if k != "soul"}:
+                _set_agent(d, con, a, values, "pm")
+            ids = _record(con, now, by="pm", action="tailor_on" if turn_on else "tailor", agent=a["id"], before=before,
+                          after=new, why=why, log=f"{a['nick']}: " + ("turned on, " if turn_on else "")
+                                                  + (", ".join(k for k in new if k != "enabled") or "no other change"))
+            if "soul" in new:
+                souls.write(Path(base), a, new["soul"])
+        return _decide(d, *ids)
+
+
 def move(r, task_id: int, agent_id: str, why: str) -> dict:
     """Give a task that hasn't started to another worker. An approval was for the old one, so it is asked again.
     r: the runner, whose lock keeps a tick from starting the task meanwhile."""
@@ -314,13 +408,17 @@ def undo(r, change_id: int, why: str, *, by: str = "pm") -> dict:
     d, why, now = r.d, _text(why, "why", WHY_MAX), time.time()
     with r.lock, d.lock:
         with d.tx() as con:
-            _allowed(d, by, now)
             c = _get(d, change_id)
+            if c["undoes"] and _get(d, c["undoes"])["action"].startswith("tailor"):
+                raise ValueError(f"Team change #{c['id']} is the undo of a tailoring, which can't be undone. "
+                                 "Tailor the worker again instead.")
+            tailored = c["action"].startswith("tailor")
+            _allowed(d, by, now, preset=tailored)
             if by == "pm" and c["by"] != "pm":
                 raise ValueError(f"Team change #{c['id']} was the owner's. Only the owner can undo it.")
             if d.q("SELECT 1 FROM team_changes WHERE undoes=?", (c["id"],)):
                 raise ValueError(f"Team change #{c['id']} is undone already.")
-            agent = _undo_move(d, con, c) if c["task"] else _undo_agent(d, con, c, by)
+            agent = _undo_move(d, con, c) if c["task"] else _undo_agent(d, con, c, by, r.base if tailored else None)
             ids = _record(con, now, by=by, action="undo", agent=agent, task=c["task"], before=c["after"], after=c["before"],
                           why=why, undoes=c["id"], log=f"#{c['id']} ({c['action']}) undone for "
                                                        + (f"task #{c['task']}" if c["task"] else _nick(d, agent)))
@@ -332,17 +430,21 @@ def _same_worker(c: dict, a: dict) -> None:
         raise ValueError(f"Team change #{c['id']} can't be undone: it was about an earlier worker with the id {a['id']}.")
 
 
-def _undo_agent(d, con, c: dict, by: str) -> str:
+def _undo_agent(d, con, c: dict, by: str, base=None) -> str:
+    """base: the agents' folder, needed for a change that rewrote SOUL.md."""
     a = d.agent(c["agent"]) if by == "owner" else _worker(d, c["agent"])
     if not a:
         raise ValueError(f"No worker with id {c['agent']}.")
     _same_worker(c, a)
     if by == "pm":
         _no_checker(d, a)
-    _unchanged(c, a)
+    _unchanged(c, {**a, "soul": souls.read(Path(base), a)["text"]} if "soul" in c["after"] else a)
     if "enabled" in c["before"]:
         _can_restore(d, a, by) if c["before"]["enabled"] else _can_retire(d, a)
-    _set_agent(d, con, a, c["before"], by)
+    if values := {k: v for k, v in c["before"].items() if k != "soul"}:
+        _set_agent(d, con, a, values, by)
+    if "soul" in c["before"]:
+        souls.write(Path(base), a, c["before"]["soul"])
     return a["id"]
 
 

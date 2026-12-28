@@ -11,7 +11,6 @@ import os
 import re
 import sqlite3
 import time
-from types import SimpleNamespace
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -26,7 +25,7 @@ from . import access, adapters
 from . import db as pmdb
 from . import runner as pmrunner
 from . import toollog
-from . import automation, board, costs, goals, deploy_request, forecast, hires, hooks, manager_box, memory, metrics, outbox, policy, proposals, routing, sandbox, scheduled, souls, teams, templates, threads, tool_access, worktrees
+from . import authority, automation, backer, board, connections, costs, goals, deploy_request, forecast, hires, hooks, manager_box, memory, metrics, outbox, policy, proposals, routing, sandbox, scheduled, souls, teams, templates, threads, tool_access, worktrees
 from .mcp import Server
 
 router = APIRouter(prefix="/api/pm")
@@ -228,10 +227,19 @@ async def add_agent(body: AgentIn):
 async def update_agent(agent_id: str, body: AgentIn):
     def update() -> dict:
         old = db().agent(agent_id)
-        a = db().update_agent(agent_id, _fields(body), owner=True)
+        fields = _fields(body)
+        if old and old["is_pm"] and any(k in fields and fields[k] != old[k] for k in pmdb.BACKER):
+            with runner().lock:
+                moved = fields.get("adapter", old["adapter"]) != old["adapter"]   # the model then belongs to the other platform
+                backer.pick(db(), fields.pop("adapter", old["adapter"]),
+                            *(fields.pop(k, "" if moved else old[k]) for k in ("model", "server")))
+        a = db().update_agent(agent_id, fields, owner=True)
         _record_access("changed", agent_id, old, a)
         return a
-    a = await _run(update)
+    try:
+        a = await _run(update)
+    except tmux.TmuxError as e:
+        raise HTTPException(400, str(e))
     if body.enabled is False or body.operator is False:
         await _run(runner().close_operators, agent_id)
     return _agent_view(a, claude_pct())
@@ -241,10 +249,89 @@ async def update_agent(agent_id: str, body: AgentIn):
 async def delete_agent(agent_id: str):
     def delete() -> None:
         old = db().agent(agent_id)
+        if connections.of(db(), agent_id):
+            runner().close_connected(agent_id)
         db().delete_agent(agent_id)
         _record_access("removed", agent_id, old, {})
     await _run(delete)
     return {"ok": True}
+
+
+# ---------- an agent's own connections: only here, behind the owner's web sign-in ----------
+
+class ConnectionIn(BaseModel):
+    name: str | None = None
+    host: str | None = None
+    port: int | None = None
+    user: str | None = None
+    ssh: bool = False                # only when adding: have Sidus make a key
+    token: object = None             # any type: a refused one would come back in FastAPI's own error message
+    token_env: str | None = None
+
+
+class HostKeyIn(BaseModel):
+    fingerprint: str
+
+
+def _connection_fields(body: ConnectionIn) -> dict:
+    return {k: v for k, v in body.model_dump(exclude={"ssh", "token"}).items() if v is not None}
+
+
+def _connections(agent_id: str) -> dict:
+    a, d = _agent_or_404(agent_id), db()
+    rows = connections.of(d, agent_id)
+    return {"connections": [connections.view(d, c) for c in rows], "refused": connections.cannot_have(a),
+            "problem": connections.problem(d, a, runner().list_sessions)}
+
+
+def _change_connection(agent_id: str, what: str, change) -> dict:
+    """Make a change while no tab holds the old connections, and record it without key or token."""
+    _agent_or_404(agent_id)
+    r, d = runner(), db()
+    with r.lock:
+        r.close_connected(agent_id)
+        c = change(d)
+    where = f"{c['user'] + '@' if c['user'] else ''}{c['host']}:{c['port']}"
+    with d.lock:
+        event = d.log("approval", f"You {what} connection {c['name']} ({where}) of {agent_id}", agent=agent_id)
+        memory.decide(d, f"You {what} connection {c['name']} ({where}) of agent {agent_id}.", [f"agent:{agent_id}.connections"], events=[event])
+    return _connections(agent_id)
+
+
+@router.get("/agents/{agent_id}/connections")
+async def list_connections(agent_id: str):
+    return await _run(_connections, agent_id)
+
+
+@router.post("/agents/{agent_id}/connections")
+async def add_connection(agent_id: str, body: ConnectionIn):
+    return await _run(_change_connection, agent_id, "added", lambda d: connections.add(
+        d, agent_id, _connection_fields(body), ssh=body.ssh, token=body.token))
+
+
+@router.patch("/agents/{agent_id}/connections/{connection_id}")
+async def change_connection(agent_id: str, connection_id: int, body: ConnectionIn):
+    return await _run(_change_connection, agent_id, "changed", lambda d: connections.change(
+        d, agent_id, connection_id, _connection_fields(body), token=body.token))
+
+
+@router.delete("/agents/{agent_id}/connections/{connection_id}")
+async def delete_connection(agent_id: str, connection_id: int):
+    return await _run(_change_connection, agent_id, "deleted", lambda d: connections.remove(d, agent_id, connection_id))
+
+
+@router.post("/agents/{agent_id}/connections/{connection_id}/scan")
+async def scan_connection(agent_id: str, connection_id: int):
+    def scan() -> dict:
+        connections.scan(db(), agent_id, connection_id)
+        return _connections(agent_id)
+    return await _run(scan)
+
+
+@router.post("/agents/{agent_id}/connections/{connection_id}/host-key")
+async def confirm_host_key(agent_id: str, connection_id: int, body: HostKeyIn):
+    return await _run(_change_connection, agent_id, "confirmed the host key of", lambda d: connections.confirm(
+        d, agent_id, connection_id, body.fingerprint))
 
 
 def _agent_or_404(agent_id: str) -> dict:
@@ -415,6 +502,8 @@ def approve(task_id: int, agent: str = "") -> dict:
                 raise ValueError("A task can't move to or from the homelab worker. Cancel it and make a new one.")
             if a["release"] or (d.agent(t["agent"]) or {}).get("release"):
                 raise ValueError("A task can't move to or from the release agent. Cancel it and make a new one.")
+            if connections.needs(d, d.agent(t["agent"]), t):
+                raise ValueError("This task is for a worker with connections of its own. Cancel it and make a new one.")
             fields.update(agent=agent, why="You picked this worker")
         a = d.agent(fields.get("agent", t["agent"]))
         grants = access.grants(a or {}, t)
@@ -673,7 +762,7 @@ async def _plan(fn):
     return await _run(go)
 
 
-# ---------- business templates: the web sign-in only, and no MCP tool ----------
+# ---------- business templates: the web sign-in only. The project manager's own way is mcp.PRESET_TOOLS ----------
 
 async def _templates(fn):
     """Like _run, but there is nothing here while templates are off."""
@@ -682,6 +771,54 @@ async def _templates(fn):
             raise KeyError("templates")
         return fn()
     return await _run(go)
+
+
+class BackerIn(BaseModel):
+    adapter: str
+    model: str = ""
+    server: str = ""
+    team: bool = False   # at setup: the starter workers too
+    same_authority: bool | None = None   # on a platform that only proposes: decide like on Claude
+
+
+@router.get("/backer")
+async def get_backer():
+    """What the project manager runs on, and what it could."""
+    return await _run(backer.view, db())
+
+
+@router.post("/backer")
+async def post_backer(body: BackerIn):
+    def pick() -> dict:
+        with runner().lock:   # no tick may open the chat in between
+            return backer.pick(db(), body.adapter, body.model, body.server, team=body.team,
+                               same_authority=body.same_authority)
+    try:
+        return await _run(pick)
+    except tmux.TmuxError as e:
+        raise HTTPException(400, str(e))
+
+
+class OnboardingIn(BaseModel):
+    preset: str = ""
+    about: str = ""
+    size: str = ""
+    tools: str = ""
+    first: str = ""
+
+
+@router.get("/onboarding")
+async def get_onboarding():
+    """The work step of the setup wizard. Works while templates are off."""
+    d = db()
+    view = await _run(templates.view, d)
+    return {"presets": view["templates"], "worker": view["worker"], "profile": templates.profile(d),
+            "applied": [a["template"] for a in view["applications"] if not a["undone"]]}
+
+
+@router.post("/onboarding")
+async def post_onboarding(body: OnboardingIn):
+    return await _run(lambda: templates.onboard(db(), agents_dir(), body.preset, body.model_dump()))
 
 
 @router.get("/templates")
@@ -861,7 +998,7 @@ class HireDeclineIn(BaseModel):
 @router.get("/hires")
 async def list_hires():
     return {"hires": await _run(hires.listing, db()),
-            "options": {k: v[3] for k, v in hires.OPTIONS.items()}}
+            "options": hires.options(db())}
 
 
 def hire(hire_id: int, enable_now: bool = False, edits: dict | None = None) -> dict:
@@ -975,6 +1112,7 @@ def _output(t: dict) -> str:
         text = tmux.capture(t["session"], 30) if t["session"] else ""
     except tmux.TmuxError:
         return ""
+    text = connections.hider(db(), t["agent"])(text)
     return "\n".join(l.rstrip() for l in text.strip().splitlines() if l.strip())[-3000:]
 
 
@@ -1030,16 +1168,19 @@ async def tree(before: int = 0):
     return await _run(read)
 
 
-def _chat_tokens(claude_id: str) -> int | None:
-    from ..sessions import index
-    return (adapters.base.log_usage(index.get(claude_id)) or {}).get("tokens")
+def _chat_used(conversation: str, what: str) -> float | None:
+    return (_platform(conversation).chat_usage(conversation) or {}).get(what)
+
+
+def _chat_tokens(conversation: str) -> int | None:
+    return _chat_used(conversation, "tokens")
 
 
 @router.get("/costs")
 async def get_costs(days: int = 30):
     since = time.time() - days * 86400 if days > 0 else 0
     def read() -> dict:
-        return {**costs.summary(db(), since, _chat_tokens, runner().used), "plans": plans(),
+        return {**costs.summary(db(), since, _chat_tokens, runner().used, lambda c: _chat_used(c, "cost_usd")), "plans": plans(),
                 "agents": {a["id"]: {k: a[k] for k in ("nick", "role", "color")} for a in db().agents()}}
     return await _run(read)
 
@@ -1080,7 +1221,7 @@ def pm_state() -> dict:
     live = next((x for x in tmux.list_sessions() if x["name"] == pmrunner.PM_SESSION), None)
     pm = db().pm()
     return {"agent": pm, "planning": automation.planning(db()), "session": live["name"] if live else None,
-            "status": ((live or {}).get("claude") or {}).get("status") if live else None,
+            "status": adapters.tab_status(live),
             "needs_ok": len(db().tasks("needs_ok")) + sum(t["merge"] == "proposed" for t in db().tasks())
             + sum(h["status"] == "owner" for h in hires.listing(db())) + bool(db().get_meta(deploy_request.KEY)), "open": len(db().tasks("open"))}
 
@@ -1089,14 +1230,19 @@ REPORT_RE = re.compile(r'^\[Sidus\] Task #(\d{1,9}) ')
 TASK_RE = re.compile(r'"task"\s*:\s*(\d{1,9})(?!\d)')
 
 
-def _transcript_path(claude_id: str) -> Path | None:
-    root = settings.claude_dir / "projects"
-    if not claude_id:
-        return None
-    inside = os.path.join(os.path.realpath(root), "")
-    # The manager's box can write in there: a folder, pipe or link with the chat's name doesn't count.
-    return next((p for p in root.glob(f"*/{claude_id}.jsonl")
-                 if p.is_file() and os.path.realpath(p).startswith(inside)), None)
+def _platform(conversation: str) -> adapters.Adapter:
+    """What one of the project manager's chats ran on. One that isn't recorded yet runs on what is picked now."""
+    c = db().chat(conversation)
+    return adapters.get(c["platform"] if c else db().pm()["adapter"])
+
+
+def _transcript_path(conversation: str) -> Path | None:
+    return _platform(conversation).chat_file(conversation) if conversation else None
+
+
+def has_log(conversation: str) -> bool:
+    """Whether it is one of the project manager's chats, with something said in it."""
+    return bool(db().chat(conversation)) and _transcript_path(conversation) is not None
 
 
 def _last_activity(claude_id: str) -> float | None:
@@ -1114,16 +1260,17 @@ def _chat_title(claude_id: str) -> str | None:
     return None
 
 
-def chat_items(claude_id: str | None, limit: int = 600) -> list[dict]:
+DELEGATE_RE = re.compile(r"(^|[^A-Za-z])delegate$")   # each CLI puts the server's name before it in its own way
+
+
+def chat_items(claude_id: str | None, limit: int = 600, platform: str | None = None) -> list[dict]:
     """The PM's conversation as display items. Handoffs (delegate calls) and Sidus's task reports get their own
     roles so the page can show them as cards."""
-    from ..sessions import transcript
-    path = _transcript_path(claude_id or "")
-    if not path:
+    if not claude_id:
         return []
-    items = transcript(SimpleNamespace(path=path), limit)
+    items = (adapters.get(platform) if platform else _platform(claude_id)).chat_items(claude_id, limit)
     for it in items:
-        if it["role"] == "tool" and (it.get("name") or "").endswith("__delegate"):
+        if it["role"] == "tool" and DELEGATE_RE.search(it.get("name") or ""):
             m = TASK_RE.search(it.get("result") or "")
             if m:
                 it["role"], it["task"] = "handoff", int(m.group(1))
@@ -1136,8 +1283,8 @@ def chat_items(claude_id: str | None, limit: int = 600) -> list[dict]:
 
 def pm_chat() -> dict:
     live = next((x for x in tmux.list_sessions() if x["name"] == pmrunner.PM_SESSION), None)
-    status = ((live or {}).get("claude") or {}).get("status") if live else None
-    items = chat_items((live or {}).get("claude_id"))
+    status, platform = adapters.tab_status(live), adapters.get(adapters.tab_platform(live) if live else db().pm()["adapter"])
+    items = chat_items((live or {}).get("claude_id"), platform=platform.id)
     ids = {it["task"] for it in items if it.get("task")}
     tasks = {t["id"]: {k: t[k] for k in ("id", "title", "agent", "status", "session", "result")}
              for t in (db().task(i) for i in ids) if t}
@@ -1156,6 +1303,8 @@ def pm_chat() -> dict:
             "claude_id": (live or {}).get("claude_id"), "rotation": bool(db().get_meta("rotation")),
             "previous": next((c for c in db().chats(5) if c["ended"]), None),
             "pm": db().pm(),
+            "platform": {"id": platform.id, "label": platform.label, "tested": platform.pm_tested, "note": platform.pm_note,
+                         "limited": authority.limited(db())},
             "cwd": settings.workspaces[0],
             "agents": {a["id"]: {k: a[k] for k in ("nick", "role", "color")} for a in db().agents()},
             "question": question}
@@ -1172,6 +1321,9 @@ def resume_options(claude_id: str, fork: bool = False) -> dict | None:
     d = db()
     if not manager_box.wanted(d) or not d.chat(claude_id):
         return None
+    if not pmrunner.resumable(d, claude_id):
+        raise ValueError(f"This chat ran on {_platform(claude_id).label}, or in another sandbox, so it can't be continued. "
+                         "It stays in the chat history.")
     chat = d.open_chat()
     main = not fork and bool(chat and chat["claude_id"] == claude_id) \
         and not any(x["name"] == pmrunner.PM_SESSION for x in tmux.list_sessions(with_live=False))
@@ -1194,8 +1346,8 @@ def open_pm(prompt: str = "") -> dict:
             db().set_meta("pm_resume", stray["claude_id"])   # in case the new tab can't start
             tmux.stop(stray["name"])
         again = stray["claude_id"] if stray else db().get_meta("pm_resume") or ""
-        if again and not stray and _last_activity(again) is None:
-            again = ""   # nothing was said in it
+        if again and (not stray and _last_activity(again) is None or not pmrunner.resumable(db(), again)):
+            again = ""   # nothing was said in it, or it can't go on where the project manager runs now
         kw = pmrunner.pm_session_kwargs(db(), agents_dir(), resume=again)
         if prompt:
             kw["prompt"] = prompt
@@ -1239,6 +1391,9 @@ def _say(text: str) -> bool:
     live = next((x for x in tmux.list_sessions() if x["name"] == pmrunner.PM_SESSION), None)
     if not live:
         raise ValueError("The chat isn't running yet.")
+    platform = adapters.get(adapters.tab_platform(live))
+    if platform.needs_server and platform.id == db().pm()["adapter"]:   # one that is off would only show in the chat
+        platform.pm_check(db().pm(), manager_box.boxed(live))
     if manager_box.ended(live):
         open_pm(text)
         return False
@@ -1264,16 +1419,16 @@ def chat_list() -> dict:
     out = []
     for c in db().chats():
         if not c["ended"] and not c["title"]:
-            c["title"] = _chat_title(c["claude_id"])
+            c["title"] = _chat_title(c["conversation_id"])
         out.append(c)
     return {"chats": out}
 
 
-def past_chat(claude_id: str) -> dict:
-    c = db().chat(claude_id)
+def past_chat(claude_id: str, platform: str = "claude") -> dict:
+    c = db().chat(claude_id, platform)
     if not c:
         raise KeyError(claude_id)
-    items = chat_items(claude_id, 5000)
+    items = chat_items(claude_id, 5000, platform)
     ids = {it["task"] for it in items if it.get("task")}
     note = None
     if c["note"]:
@@ -1290,10 +1445,10 @@ async def chats():
 
 
 @router.get("/chats/{claude_id}")
-async def chat_one(claude_id: str):
-    if not re.fullmatch(r"[0-9a-f-]{8,64}", claude_id):
+async def chat_one(claude_id: str, platform: str = "claude"):
+    if not re.fullmatch(r"[A-Za-z0-9_-]{1,200}", claude_id) or not re.fullmatch(r"[a-z][a-z0-9_-]{0,31}", platform):
         raise HTTPException(404, "Not found")
-    return await _run(past_chat, claude_id)
+    return await _run(past_chat, claude_id, platform)
 
 
 class NewChatIn(BaseModel):

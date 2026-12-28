@@ -1,4 +1,5 @@
 import json
+from pathlib import Path
 
 import pytest
 
@@ -55,7 +56,7 @@ def test_pipeline_with_approval_and_report(env):
     cwd, kw = fake.started[0]
     assert kw["name"] == f"task-{a['id']}" and kw["agent"] == "claude" and kw["permission_mode"] == "bypassPermissions"
     mcp = json.loads(kw["extra_args"][1])["mcpServers"]["sidus"]
-    assert mcp["args"][-1] == "worker" and d.task_by_token(mcp["env"]["SIDUS_TOKEN"])["id"] == a["id"]
+    assert mcp["args"][-1] == "worker" and d.task_by_token(Path(mcp["env"]["SIDUS_TOKEN_FILE"]).read_text())["id"] == a["id"]
     assert kw["extra_args"][-1].startswith("# Sirius")      # soul file appended to the system prompt
     assert (r.base / "principal-engineer" / "SOUL.md").exists()
     assert d.get_meta("claude_pct") == 20.0

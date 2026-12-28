@@ -542,6 +542,8 @@ function route() {
   else if (h === "#/" || h === "#") state.view = window.sidus.inboxView();
   else if (h === "#/scheduled") state.view = schedulesView();
   else if (h === "#/welcome") state.view = welcomeView();
+  else if (h === "#/welcome/manager") state.view = backerView();
+  else if (h === "#/welcome/work") state.view = workView();
   else if (/^#\/dashboard(\?demo)?$/.test(h)) state.view = dashboardView();
   else { location.replace("#/"); return; }
   renderSidebar();
@@ -960,19 +962,99 @@ async function ssoCard(root) {
 
 function welcomeView() {
   setMain(`${topbar("Welcome")}<div class="scroll"><div class="page welcome">
-    <ol class="wizard" aria-label="Setup steps"><li class="done">Account</li><li class="on" aria-current="step">Connect AI</li><li>Start working</li></ol>
+    <ol class="wizard" aria-label="Setup steps"><li class="done">Account</li><li class="on" aria-current="step">Connect AI</li><li>Project manager</li><li>Your work</li><li>Start working</li></ol>
     <div class="page-head"><div><h1>Connect your AI</h1>
       <p class="muted">Link the services you want to use in sessions. You can skip any of them and come back in Settings.</p></div></div>
     <div id="welcome-providers"></div>
-    <div class="welcome-foot"><button class="btn primary" id="welcome-done">Finish setup</button></div>
+    <div class="welcome-foot"><button class="btn primary" id="welcome-next">Next</button></div>
   </div></div>`);
   const cards = providerCards($("#welcome-providers"));
-  $("#welcome-done").addEventListener("click", async () => {
-    await api("/api/onboarding/done", { method: "POST" }).catch(() => {});
-    state.me.onboarding = false;
-    location.hash = "#/";
-  });
+  $("#welcome-next").addEventListener("click", () => { location.hash = "#/welcome/manager"; });
   return cards;
+}
+
+/* What backs the project manager. Until this is saved it is Claude Code. */
+function backerView() {
+  setMain(`${topbar("Welcome")}<div class="scroll"><div class="page welcome">
+    <ol class="wizard" aria-label="Setup steps"><li class="done">Account</li><li class="done">Connect AI</li><li class="on" aria-current="step">Project manager</li><li>Your work</li><li>Start working</li></ol>
+    <div class="page-head"><div><h1>What backs your project manager?</h1>
+      <p class="muted">The project manager is the chat you talk to. It hands work to the other workers, and the starter team runs on the same platform. Nothing else needs to be linked. You can change this on the Team page.</p></div></div>
+    <div id="backer"><p class="muted">Loading…</p></div>
+    <div class="welcome-foot"><a class="btn ghost" href="#/welcome">Back</a> <button class="btn primary" id="backer-next" disabled>Next</button></div>
+  </div></div>`);
+  let disposed = false;
+  const next = $("#backer-next");
+  window.sidus.backer.mount($("#backer"), { team: true }).then((form) => {
+    if (disposed || !form) return;
+    next.disabled = false;
+    next.addEventListener("click", async () => {
+      next.disabled = true;
+      if (await form.save()) location.hash = "#/welcome/work";
+      else next.disabled = false;
+    });
+  });
+  return { dispose() { disposed = true; } };
+}
+
+async function finishWelcome() {
+  await api("/api/onboarding/done", { method: "POST" }).catch(() => {});
+  state.me.onboarding = false;
+  location.hash = "#/";
+}
+
+/* The second setup step, also run again from Team > Templates. */
+function workView() {
+  const first = state.me.onboarding;
+  setMain(`${topbar(first ? "Welcome" : "Your work")}<div class="scroll"><div class="page welcome">
+    ${first ? `<ol class="wizard" aria-label="Setup steps"><li class="done">Account</li><li class="done">Connect AI</li><li class="done">Project manager</li><li class="on" aria-current="step">Your work</li><li>Start working</li></ol>` : ""}
+    <div class="page-head"><div><h1>What kind of work is this?</h1>
+      <p class="muted">Pick a preset for goals and a team to start with. Everything here is optional.</p></div></div>
+    <div id="work"><p class="muted">Loading…</p></div>
+    <div class="welcome-foot"><button class="btn ghost" id="work-skip">${first ? "Skip" : "Cancel"}</button> <button class="btn primary" id="work-save" disabled>${first ? "Finish setup" : "Save"}</button></div>
+  </div></div>`);
+  let disposed = false;
+  const root = $("#work"), save = $("#work-save");
+  const field = (key, label, value, max) => `<label class="field"><span>${label} <small>(optional)</small></span><input name="${key}" maxlength="${max}" value="${esc(value || "")}"></label>`;
+  $("#work-skip").addEventListener("click", finishWelcome);
+  (async () => {
+    let data;
+    try { data = await api("/api/pm/onboarding"); }
+    catch (e) { if (!disposed) root.innerHTML = `<p>${esc(e.message)}</p>`; return; }
+    if (disposed) return;
+    const p = data.profile || {};
+    root.innerHTML = `<form id="work-form">
+      <label class="field"><span>Kind of work</span><select name="preset"><option value="">Something else</option>
+        ${data.presets.map((t) => `<option value="${esc(t.id)}"${p.preset === t.id ? " selected" : ""}>${esc(t.name)}</option>`).join("")}</select></label>
+      <div id="work-preview"></div>
+      ${field("about", "What does the business do?", p.about, 600)}
+      ${field("size", "Team or company size", p.size, 100)}
+      ${field("tools", "Main tools", p.tools, 300)}
+      ${field("first", "What do you want help with first?", p.first, 600)}
+      <p class="muted">The project manager reads these answers to tailor the team.</p></form>`;
+    const form = $("#work-form");
+    const preview = () => {
+      const t = data.presets.find((x) => x.id === form.preset.value);
+      const w = data.worker;
+      $("#work-preview").innerHTML = !t ? "" : `<p class="muted">${esc(t.summary)}</p>` + (data.applied.includes(t.id) ? `<p>Applied already. Only your answers are saved.</p>` : `
+        <p><b>Adds these goals:</b></p><ul>${t.goals.map((g) => `<li>${esc(g.title)}: ${g.milestones.map((m) => esc(m.title)).join(", ")}</li>`).join("")}</ul>
+        <p><b>Adds these workers, turned off</b> (${esc(w.model)}, ${Number(w.month_tokens).toLocaleString()} tokens a month):</p>
+        <ul>${t.workers.map((x) => `<li><b>${esc(x.nick)}</b> · ${esc(x.role)}<br><span class="muted">${esc(x.strengths)}</span></li>`).join("")}</ul>`)
+        + `<p>This turns on <b>Business templates</b> and <b>Planning</b> in Settings > Automation. Templates also lets the project manager apply presets and edit the workers they added. It can turn them on only with “Project manager decides hires” on.</p>`;
+    };
+    form.preset.addEventListener("change", preview);
+    form.addEventListener("submit", (e) => { e.preventDefault(); save.click(); });
+    preview();
+    save.disabled = false;
+    save.addEventListener("click", async () => {
+      save.disabled = true;
+      try {
+        await api("/api/pm/onboarding", { method: "POST", body: Object.fromEntries(new FormData(form)) });
+        toast("Saved");
+        await finishWelcome();
+      } catch (e) { toast(e.message, 8000); save.disabled = false; }
+    });
+  })();
+  return { dispose() { disposed = true; } };
 }
 
 /* ---------------- settings ---------------- */
@@ -2258,7 +2340,7 @@ async function boot() {
   const err = takeQuery("oidc_error");
   if (err) toast(err, 6000);
   startPolling();
-  if (state.me.onboarding && location.hash !== "#/welcome") location.hash = "#/welcome";
+  if (state.me.onboarding && !location.hash.startsWith("#/welcome")) location.hash = "#/welcome";
   else route();
 }
 

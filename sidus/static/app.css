@@ -777,3 +777,9 @@ a.btn { text-decoration: none; display: inline-flex; align-items: center; }
     animation: none !important;
   }
 }
+
+/* ---------- what backs the project manager ---------- */
+.backers { display: grid; gap: var(--space-8); }
+.backer { display: flex; gap: var(--space-12); align-items: flex-start; padding: var(--space-12); border: 1px solid var(--border); border-radius: 8px; cursor: pointer; }
+.backer.on { border-color: var(--accent); }
+.backer input { margin-top: 3px; }

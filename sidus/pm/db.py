@@ -15,7 +15,7 @@ from contextlib import contextmanager
 from datetime import date
 from pathlib import Path
 
-from . import access, adapters
+from . import access, adapters, connections
 from .adapters.base import folder_allowed
 
 BRIEF_MAX = 30_000
@@ -71,7 +71,7 @@ CREATE TABLE IF NOT EXISTS agent_touched (       -- what happened to an agent on
 CREATE TABLE IF NOT EXISTS team_changes (        -- what a manager changed in its team, see teams.py
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     by TEXT NOT NULL CHECK(by IN ('pm','owner')),
-    action TEXT NOT NULL,                 -- add, retire, restore, change_role, move or undo
+    action TEXT NOT NULL,                 -- add, retire, restore, change_role, move, tailor, tailor_on or undo
     agent TEXT NOT NULL,                  -- the worker; of a move, the one that got the task
     task INTEGER,
     before TEXT NOT NULL,                 -- JSON: the changed fields and their old values
@@ -171,7 +171,9 @@ CREATE TABLE IF NOT EXISTS call_sources (task INTEGER NOT NULL, conversation TEX
                                          UNIQUE (task, conversation, home));
 CREATE TABLE IF NOT EXISTS chats (                -- the PM's conversations, one per day or per "New chat"
     id INTEGER PRIMARY KEY AUTOINCREMENT,
-    claude_id TEXT NOT NULL UNIQUE,           -- Claude Code session id; its transcript is the conversation
+    platform TEXT NOT NULL DEFAULT 'claude',
+    conversation_id TEXT NOT NULL DEFAULT '',
+    claude_id TEXT UNIQUE,                    -- compatibility for older Sidus versions
     started REAL NOT NULL,                    -- first seen by Sidus
     ended REAL,
     title TEXT,                               -- the first thing the owner asked
@@ -228,7 +230,8 @@ CREATE TABLE IF NOT EXISTS template_applications (   -- see templates.py
     items TEXT NOT NULL,                     -- JSON: [{kind, id, values}] made, with their first values
     at REAL NOT NULL,
     undone REAL,
-    result TEXT                              -- JSON: what the undo removed and kept
+    result TEXT,                             -- JSON: what the undo removed and kept
+    by TEXT NOT NULL DEFAULT 'owner'         -- owner or pm: who applied it
 );
 CREATE UNIQUE INDEX IF NOT EXISTS template_applications_active ON template_applications (template) WHERE undone IS NULL;
 CREATE TABLE IF NOT EXISTS schedules (    -- scheduled tasks: the template, see scheduled.py
@@ -302,6 +305,24 @@ CREATE TABLE IF NOT EXISTS thread_messages (
     options TEXT                             -- a question to the owner: JSON list of the answers to pick from
 );
 CREATE INDEX IF NOT EXISTS thread_messages_thread ON thread_messages (thread);
+-- An agent's own way into another system. Its private key and token are files, see connections.py.
+CREATE TABLE IF NOT EXISTS connections (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,    -- never used twice: it names the key's file
+    agent TEXT NOT NULL,
+    name TEXT NOT NULL,                      -- the ssh host alias
+    host TEXT NOT NULL,
+    port INTEGER NOT NULL,
+    user TEXT NOT NULL DEFAULT '',
+    public_key TEXT NOT NULL DEFAULT '',     -- empty: no SSH, only a token
+    host_key TEXT NOT NULL DEFAULT '',       -- the one the owner confirmed
+    offered TEXT NOT NULL DEFAULT '[]',      -- JSON list: what the host answered, for the owner to compare
+    token_env TEXT NOT NULL DEFAULT '',      -- the variable its token is given as; empty: no token
+    created REAL NOT NULL,
+    UNIQUE (agent, name)
+);
+CREATE TRIGGER IF NOT EXISTS connections_go_with_agent AFTER DELETE ON agents BEGIN
+    DELETE FROM connections WHERE agent=OLD.id;
+END;
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT);   -- e.g. claude_pct, kept fresh by the runner
 -- Team memory is stored in pm.db. Text is separate so redaction can erase it without changing its record.
 CREATE TABLE IF NOT EXISTS mem_records (
@@ -438,6 +459,7 @@ TASK_COLUMNS = {
     # History for metrics. Why it ended: finish, time, tokens, no_start, platform, tab_closed, exited, no_report or
     # dependency; empty if it was cancelled or ended before this was recorded.
     "end_why": "TEXT",
+    "proposed": "INTEGER NOT NULL DEFAULT 0",     # by a project manager that only proposes: the owner starts and merges it
     "first_check": "TEXT",                        # passed, failed or timeout: Sidus's first test run, kept over re-tests
 }
 TASK_JSON = ("after", "criteria", "tests", "files", "attempts", "ran_as", "built_from", "sidus_check", "damage")
@@ -484,6 +506,7 @@ RELEASE_AGENT = dict(id="release-agent", nick="Capella", role="Release agent", c
 AGENT_FIELDS = ("nick", "role", "color", "adapter", "server", "model", "tier", "strengths", "limits",
                 "auto", "auto_limit", "enabled", "sort", "folders", "max_tasks",
                 "homelab", "fallback", "operator", "task_tokens", "task_minutes", "month_tokens", "denied")
+BACKER = ("adapter", "server", "model")   # what the project manager runs on
 # Who takes over for the starter team. The principal engineer has nobody: hard work waits instead.
 FALLBACK = {
     "engineer": ["refactorer", "builder"],
@@ -539,6 +562,8 @@ class DB:
             self.con.execute("PRAGMA journal_mode=WAL")
             self.con.execute("PRAGMA secure_delete=ON")
             self.con.executescript(SCHEMA)
+            with self.tx():   # all or nothing: sqlite3 would otherwise autocommit the rename and create
+                self._migrate_chats()
             cols = {r[1] for r in self.con.execute("PRAGMA table_info(tasks)")}
             if "nudged" not in cols:
                 self.con.execute("ALTER TABLE tasks ADD COLUMN nudged REAL")
@@ -555,6 +580,8 @@ class DB:
                 self.con.execute("ALTER TABLE backlog ADD COLUMN project_id INTEGER")
             if "by_pm" not in {r[1] for r in self.con.execute("PRAGMA table_info(hire_requests)")}:
                 self.con.execute("ALTER TABLE hire_requests ADD COLUMN by_pm INTEGER NOT NULL DEFAULT 0")
+            if "by" not in {r[1] for r in self.con.execute("PRAGMA table_info(template_applications)")}:
+                self.con.execute("ALTER TABLE template_applications ADD COLUMN by TEXT NOT NULL DEFAULT 'owner'")
             if "options" not in {r[1] for r in self.con.execute("PRAGMA table_info(thread_messages)")}:
                 self.con.execute("ALTER TABLE thread_messages ADD COLUMN options TEXT")
             if "seen" not in {r[1] for r in self.con.execute("PRAGMA table_info(plan_samples)")}:
@@ -597,6 +624,64 @@ class DB:
             self.con.commit()
 
     # ---------- helpers ----------
+    def _migrate_chats(self) -> None:
+        """Give PM conversations a platform-neutral identity while retaining the old Claude column."""
+        cols = {r[1] for r in self.con.execute("PRAGMA table_info(chats)")}
+        if "platform" in cols and "conversation_id" in cols:
+            self.con.execute("CREATE UNIQUE INDEX IF NOT EXISTS chats_identity ON chats "
+                             "(platform, COALESCE(NULLIF(conversation_id, ''), claude_id))")
+            self._chat_compat_trigger()
+            if self.con.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='chats_legacy'").fetchone():
+                self._recover_chats()
+            return
+        # Rebuild so identity is unique per platform. Keep claude_id populated for old Sidus readers/writers.
+        self.con.execute("DROP INDEX IF EXISTS chats_identity")
+        self.con.execute("ALTER TABLE chats RENAME TO chats_legacy")
+        self.con.execute("""CREATE TABLE chats (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            platform TEXT NOT NULL DEFAULT 'claude',
+            conversation_id TEXT NOT NULL DEFAULT '',
+            claude_id TEXT UNIQUE,
+            started REAL NOT NULL,
+            ended REAL,
+            title TEXT,
+            note TEXT
+        )""")
+        self.con.execute("""INSERT INTO chats (id, platform, conversation_id, claude_id, started, ended, title, note)
+            SELECT id, 'claude', claude_id, claude_id, started, ended, title, note FROM chats_legacy""")
+        self.con.execute("DROP TABLE chats_legacy")
+        self.con.execute("CREATE UNIQUE INDEX chats_identity ON chats "
+                         "(platform, COALESCE(NULLIF(conversation_id, ''), claude_id))")
+        self._chat_compat_trigger()
+
+    def _recover_chats(self) -> None:
+        """Merge back the rows an interrupted migration left in chats_legacy."""
+        # Chats seen since then stay newest: open_chat() goes by id.
+        top = self.con.execute("SELECT MAX(id) FROM (SELECT id FROM chats UNION ALL SELECT id FROM chats_legacy)").fetchone()[0]
+        since = self.con.execute("SELECT MIN(started) FROM chats").fetchone()[0]
+        self.con.execute("UPDATE chats SET id=id+?", (top or 0,))
+        for r in self.con.execute("SELECT * FROM chats_legacy ORDER BY id").fetchall():
+            found = self.con.execute("SELECT id FROM chats WHERE platform='claude' AND conversation_id=?",
+                                     (r["claude_id"],)).fetchone()
+            if found:   # seen again since: one chat, from its first start
+                self.con.execute("UPDATE chats SET started=MIN(started, ?), ended=COALESCE(ended, ?), "
+                                 "title=COALESCE(?, title), note=COALESCE(note, ?) WHERE id=?",
+                                 (r["started"], r["ended"], r["title"], r["note"], found["id"]))
+            else:   # an open one is over if another chat has started since
+                self.con.execute("INSERT INTO chats (id, platform, conversation_id, claude_id, started, ended, title, note) "
+                                 "VALUES (?, 'claude', ?, ?, ?, ?, ?, ?)",
+                                 (r["id"], r["claude_id"], r["claude_id"], r["started"],
+                                  since if r["ended"] is None else r["ended"], r["title"], r["note"]))
+        self.con.execute("DROP TABLE chats_legacy")
+
+    def _chat_compat_trigger(self) -> None:
+        """Let an older Sidus insert a Claude row using only its original columns."""
+        self.con.execute("""CREATE TRIGGER IF NOT EXISTS chats_legacy_insert AFTER INSERT ON chats
+            WHEN NEW.conversation_id = '' AND NEW.claude_id IS NOT NULL
+            BEGIN
+                UPDATE chats SET conversation_id=NEW.claude_id WHERE id=NEW.id;
+            END""")
+
     def q(self, sql: str, args=()) -> list[dict]:
         with self.lock:
             return [dict(r) for r in self.con.execute(sql, args).fetchall()]
@@ -671,6 +756,8 @@ class DB:
             if self.q("SELECT 1 FROM schedules WHERE owner=?", (current["id"],)):
                 raise ValueError("This agent has scheduled tasks. Give them to someone else first.")
         if new.get("operator"):
+            if current and self.q("SELECT 1 FROM connections WHERE agent=?", (current["id"],)):
+                raise ValueError("An operator runs outside the sandbox, so it can't have connections. Delete them first.")
             if new.get("is_pm"):
                 raise ValueError("The project manager can't be an operator.")
             if new.get("homelab"):
@@ -688,7 +775,8 @@ class DB:
             return
         with self.tx() as con:
             if on and not a:
-                self._insert_agent(RELEASE_AGENT)
+                codex = self.pm()["adapter"] == "codex"   # it runs on a plan, like Codex or Claude
+                self._insert_agent({**RELEASE_AGENT, **({"adapter": "codex", "model": ""} if codex else {})})
             con.execute("UPDATE agents SET enabled=?, release=1 WHERE id=?", (int(on), RELEASE_AGENT["id"]))
 
     def _check_release(self, current: dict, a: dict) -> None:
@@ -746,8 +834,8 @@ class DB:
         a = clean_agent(fields)
         if "denied" in a and not owner:
             raise ValueError("Only the owner's web sign-in can change denied access.")
-        if current["is_pm"] and a.get("adapter", "claude") != "claude":
-            raise ValueError("The project manager runs in Claude Code.")
+        if current["is_pm"]:
+            self._check_backer(current, a, owner)
         _can_enable({**current, **a})
         self._check_operator(current, a, owner)
         self._check_release(current, a)
@@ -758,8 +846,31 @@ class DB:
         if a:
             with self.tx() as con:
                 self.touch_agent(current, changes)
+                may = self.get_meta("policy") or {}
+                if current["is_pm"] and may.get("pm_same_authority") and any(k in a and a[k] != current[k] for k in BACKER):
+                    self.set_meta("policy", {**may, "pm_same_authority": False})   # it was given to what it ran on before
                 con.execute(f"UPDATE agents SET {','.join(f'{k}=?' for k in a)} WHERE id=?", [*a.values(), agent_id])
         return self.agent(agent_id)
+
+    @staticmethod
+    def _check_backer(current: dict, a: dict, owner: bool) -> None:
+        """Rules for what the project manager runs on."""
+        if not any(k in a and a[k] != current[k] for k in BACKER):
+            return
+        if not owner:
+            raise ValueError("Only the owner can change what the project manager runs on.")
+        if a.get("adapter", current["adapter"]) != current["adapter"]:
+            a.setdefault("model", "")    # the old one belongs to the other platform
+            a.setdefault("server", "")
+        new = {**current, **a}
+        p = adapters.get(new["adapter"])
+        if not p.pm:
+            raise ValueError(f"The project manager can't run on {p.label}.")
+        if p.needs_model and not new["model"]:
+            raise ValueError(f"{p.label} needs a model, {p.model_hint}.")
+        if p.needs_server and not new["server"]:
+            raise ValueError(f"{p.label} needs a model server. Add one in Settings.")
+        a["tier"] = p.tier
 
     def delete_agent(self, agent_id: str) -> None:
         a = self.agent(agent_id)
@@ -771,6 +882,7 @@ class DB:
             raise ValueError("This agent has scheduled tasks. Give them to someone else first.")
         if self.q(f"SELECT 1 FROM tasks WHERE agent=? AND status IN ({','.join('?' * len(OPEN))})", (agent_id, *OPEN)):
             raise ValueError("This agent has open tasks. Cancel or finish them first.")
+        connections.forget(self, agent_id)
         self.x("DELETE FROM agents WHERE id=?", (agent_id,))
 
     # ---------- tasks ----------
@@ -805,7 +917,8 @@ class DB:
                     tester: bool = False, review_of: int | None = None, retry_of: int | None = None,
                     allow_pm: bool = False, thread: int | None = None, operator: bool = False,
                     milestone: int | None = None, priority: int = 2, due: str | None = None,
-                    hook: int | None = None, conflict_of: int | None = None, project_id: int | None = None) -> dict:
+                    hook: int | None = None, conflict_of: int | None = None, project_id: int | None = None,
+                    proposed: bool = False) -> dict:
         title, brief = (title or "").strip(), (brief or "").strip()
         if not title or not brief:
             raise ValueError("A task needs a title and a goal.")
@@ -859,7 +972,8 @@ class DB:
                    manager=(manager or "pm")[:60], why=(why or "").strip()[:500] or None, difficulty=difficulty,
                    risk=(risk or "").strip()[:500] or None, private=None if private is None else int(private),
                    homelab=int(homelab), operator=int(operator), review=int(review), tester=int(tester), review_of=review_of,
-                   retry_of=retry_of, conflict_of=conflict_of, thread=thread, hook=hook, project_id=project_id, **plan)
+                   retry_of=retry_of, conflict_of=conflict_of, thread=thread, hook=hook, project_id=project_id,
+                   proposed=int(proposed), **plan)
         with self.tx() as con:
             tid = con.execute(f"INSERT INTO tasks ({','.join(f'\"{k}\"' for k in row)}) VALUES ({','.join('?' * len(row))})",
                               tuple(row.values())).lastrowid
@@ -873,7 +987,7 @@ class DB:
                              "base_branch", "branch", "worktree", "tests", "files", "collected", "merge", "merge_note", "why",
                              "attempts", "ran_as", "held", "after", "review", "reviewed", "verdict", "unreported",
                              "scheduled", "mode", "run_id", "paused_s", "built_from", "sidus_check", "limits_applied",
-                             "damage", "end_why", "first_check"}
+                             "damage", "end_why", "first_check", "proposed"}
         if bad:
             raise ValueError(f"Can't set {', '.join(sorted(bad))}")
         if "status" in fields and fields["status"] not in STATUSES:
@@ -1004,12 +1118,14 @@ class DB:
                                     (platform, w["name"], w["resets"], w["pct"], now, read))
 
     # ---------- PM chats ----------
-    def chat_seen(self, claude_id: str, now: float | None = None) -> dict:
-        self.x("INSERT OR IGNORE INTO chats (claude_id, started) VALUES (?, ?)", (claude_id, now or time.time()))
-        return self.chat(claude_id)
+    def chat_seen(self, conversation_id: str, now: float | None = None, platform: str = "claude") -> dict:
+        self.x("INSERT OR IGNORE INTO chats (platform, conversation_id, claude_id, started) VALUES (?, ?, ?, ?)",
+               (platform, conversation_id, conversation_id if platform == "claude" else None, now or time.time()))
+        return self.chat(conversation_id, platform)
 
-    def chat(self, claude_id: str) -> dict | None:
-        r = self.q("SELECT * FROM chats WHERE claude_id=?", (claude_id,))
+    def chat(self, conversation_id: str, platform: str | None = None) -> dict | None:
+        """platform: only needed if two could have used the same id."""
+        r = self.q("SELECT * FROM chats WHERE conversation_id=? AND platform=COALESCE(?, platform)", (conversation_id, platform))
         return r[0] if r else None
 
     def open_chat(self) -> dict | None:
@@ -1026,10 +1142,11 @@ class DB:
         r = self.q("SELECT * FROM tasks WHERE conversation=? ORDER BY id DESC LIMIT 1", (conversation,))
         return _task(r[0]) if r else None
 
-    def end_chat(self, claude_id: str, ended: float, note: str | None, title: str | None) -> None:
-        self.chat_seen(claude_id, ended)
-        self.x("UPDATE chats SET ended=?, note=?, title=COALESCE(?, title) WHERE claude_id=?",
-               (ended, note, title, claude_id))
+    def end_chat(self, conversation_id: str, ended: float, note: str | None, title: str | None,
+                 platform: str = "claude") -> None:
+        self.chat_seen(conversation_id, ended, platform)
+        self.x("UPDATE chats SET ended=?, note=?, title=COALESCE(?, title) WHERE platform=? AND conversation_id=?",
+               (ended, note, title, platform, conversation_id))
 
     def chats(self, limit: int = 200) -> list[dict]:
         return self.q("SELECT * FROM chats ORDER BY started DESC LIMIT ?", (limit,))

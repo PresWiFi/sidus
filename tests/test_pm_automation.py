@@ -121,6 +121,15 @@ def test_retry_links_and_carries_notes(env):
     assert third["brief"].count("## Earlier attempt") == 1 and "Again." in third["brief"]
 
 
+def test_a_retry_keeps_propose_only(env):
+    d, r, *_ = env
+    d.update_agent("engineer", {"auto": "auto"})
+    a = d.create_task("A", "Do A.", "engineer", str(WORKSPACE), proposed=True)
+    d.set_task(a["id"], status="failed")
+    new = r.retry(a["id"])
+    r.tick()
+    assert new["proposed"] and d.task(new["id"])["status"] == "needs_ok"
+
 def test_retry_of_code_task_continues_its_branch(env, tmp_path):
     d, r, fake, notes, plans = env
     repo = WORKSPACE / f"retry-{tmp_path.name}"

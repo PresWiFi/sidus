@@ -33,9 +33,10 @@ def _check(path: str) -> str:
         raise FileError("Path must be absolute")
     if not inside_workspace(path):
         raise FileError("Outside the configured workspaces (SIDUS_WORKSPACES)", 403)
-    if os.path.realpath(path) == os.path.realpath(token_path(settings.data_dir)):
+    real, keys = os.path.realpath(path), os.path.realpath(settings.data_dir / "connections")
+    if real == os.path.realpath(token_path(settings.data_dir)) or real == keys or real.startswith(keys + os.sep):
         raise FileError("Sidus keeps this file private", 403)
-    return os.path.realpath(path)
+    return real
 
 
 def listing(path: str) -> dict:

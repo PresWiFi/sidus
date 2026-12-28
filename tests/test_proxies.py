@@ -16,6 +16,7 @@ LOGIN = {"username": "admin", "password": "wrong"}
 @pytest.fixture(autouse=True)
 def fresh(monkeypatch):
     auth._attempts.clear()
+    getattr(auth, "_proxied", []).clear()
     monkeypatch.setattr(proxies, "trusted", proxies.Trusted([PROXY]))
 
     async def no_wait(_):
@@ -23,6 +24,7 @@ def fresh(monkeypatch):
     monkeypatch.setattr(sidus_app.asyncio, "sleep", no_wait)
     yield
     auth._attempts.clear()
+    getattr(auth, "_proxied", []).clear()
 
 
 def peer(host, signed_in=False):
@@ -121,3 +123,35 @@ def test_uvicorn_leaves_the_headers_alone(monkeypatch):
     monkeypatch.setattr("sys.argv", ["sidus"])
     main.main()
     assert got["proxy_headers"] is False and "forwarded_allow_ips" not in got
+
+
+def guess(c, i, **login):
+    return c.post("/api/login", json={**LOGIN, **login}, headers={"X-Forwarded-For": f"203.0.113.{i}"}).status_code
+
+
+RIGHT = {"password": "test-password"}
+
+
+def test_made_up_addresses_through_a_trusted_peer_are_limited():
+    """A worker on loopback is a trusted peer and can claim any address."""
+    c = peer(PROXY)
+    codes = [guess(c, i) for i in range(40)]
+    assert codes == [401] * 30 + [429] * 10
+
+
+def test_a_device_that_signed_in_before_is_not_locked_out(monkeypatch):
+    owner = peer(PROXY)
+    assert guess(owner, 1, **RIGHT) == 200
+    attacker = peer(PROXY)
+    for i in range(40):
+        guess(attacker, 1 if i < 10 else i)   # also the owner's own address
+    owner.cookies.delete(auth.COOKIE)     # signed out
+    assert guess(owner, 1, **RIGHT) == 200
+    assert guess(peer(PROXY), 99, **RIGHT) == 429
+    later = auth.time.time() + 301        # over once the guessing stops
+    monkeypatch.setattr(auth.time, "time", lambda: later)
+    assert guess(peer(PROXY), 1, **RIGHT) == 200
+
+
+def test_successful_sign_ins_do_not_use_up_the_shared_limit():
+    assert [guess(peer(PROXY), i, **RIGHT) for i in range(35)] == [200] * 35

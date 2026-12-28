@@ -19,6 +19,7 @@ from pathlib import Path
 
 from ..config import settings
 from ..notify.telegram import scrub
+from . import connections
 
 CHUNK = 8 << 20       # read from one file in one pass
 LINE_MAX = 32 << 20   # a longer line is dropped, with a note
@@ -184,6 +185,8 @@ def _data(fd: int, offset: int, size: int) -> tuple[bytes, int]:
 
 def _store(d, task: int, lines: list[bytes]) -> None:
     found = []
+    who = d.q("SELECT agent FROM tasks WHERE id=?", (task,)) if any(b'"tool_' in x for x in lines) else []
+    hide = connections.hider(d, who[0]["agent"] if who else None)
     for line in lines:
         if b'"tool_' not in line:
             continue
@@ -194,7 +197,7 @@ def _store(d, task: int, lines: list[bytes]) -> None:
             for c in content if isinstance(content, list) else []:
                 if c.get("type") == "tool_use":
                     found.append(("call", _clean(str(c["id"]))[:200], ts, _clean(scrub(str(c.get("name"))))[:100],
-                                  _summary(c.get("input"))))
+                                  _summary(c.get("input"), hide)))
                 elif c.get("type") == "tool_result":
                     found.append(("result", _clean(str(c["tool_use_id"]))[:200], 0 if c.get("is_error") else 1))
         except (ValueError, KeyError, TypeError, AttributeError, RecursionError):
@@ -210,12 +213,12 @@ def _store(d, task: int, lines: list[bytes]) -> None:
                 d.con.execute("UPDATE tool_calls SET ok=? WHERE task=? AND call_id=? AND ok IS NULL", (v[0], task, call))
 
 
-def _summary(args) -> str:
+def _summary(args, hide=lambda text: text) -> str:
     if not isinstance(args, dict):
         args = {"input": args}
     text = " ".join(args[k] for k in FIELDS if isinstance(args.get(k), str)) or json.dumps(args, ensure_ascii=False)
     # Scrub before cutting short: half a secret no longer looks like one.
-    return " ".join(_clean(scrub(text[:8000])).split())[:SUMMARY]
+    return " ".join(_clean(scrub(hide(text)[:8000])).split())[:SUMMARY]
 
 
 def _clean(text: str) -> str:

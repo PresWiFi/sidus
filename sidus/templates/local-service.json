@@ -1,0 +1,23 @@
+{
+  "id": "local-service",
+  "version": 1,
+  "name": "Local service business",
+  "summary": "Be found locally, answer enquiries, quote jobs and keep customers coming back.",
+  "workers": [
+    {"role": "Customer enquiry writer", "nick": "Wezen", "strengths": "Replies to enquiries, quote drafts, booking confirmations and follow-ups.", "about": "Be friendly and short. Ask for what is needed to quote: job, place, timing and photos. Use only the owner's prices; if one is missing, say so. Drafts are for the owner to send."},
+    {"role": "Local marketing writer", "nick": "Alhena", "strengths": "Website and business listing text, service area pages, posts and review replies.", "about": "Use the real services, area and opening hours. Never invent reviews, awards or guarantees. Reply to complaints calmly and without private details."},
+    {"role": "Operations assistant", "nick": "Menkar", "strengths": "Price lists, job checklists, schedules and simple spreadsheets.", "about": "Keep tools simple enough to use from a phone on a job. Show how each total is worked out, and keep customer details to what the job needs."}
+  ],
+  "goals": [
+    {
+      "title": "Win and keep more local customers",
+      "note": "Make it easy to find, ask, book and come back.",
+      "milestones": [
+        {"title": "Services and prices written", "note": "Services, area, prices or price rules and opening hours are listed."},
+        {"title": "Listings and website current", "note": "The business listing and website show the same correct details."},
+        {"title": "Enquiries handled the same way", "note": "There are reply and quote drafts and a follow-up routine."},
+        {"title": "Reviews and repeat work", "note": "Customers are asked for a review and reminded when the next job is due."}
+      ]
+    }
+  ]
+}

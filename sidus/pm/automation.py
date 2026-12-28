@@ -261,6 +261,7 @@ def daily_text(d, items: list[dict], now: float) -> str:
 
 def daily(r, live: dict, now: float) -> bool:
     """True if it typed into the project manager's chat."""
+    from . import adapters
     from .runner import PM_SESSION, pm_session_kwargs
     d = r.d
     s = get_settings(d)
@@ -281,7 +282,7 @@ def daily(r, live: dict, now: float) -> bool:
                 d.log("chat", f"Daily check: couldn't open the chat: {e}")
                 r.notify("Daily check didn't run", f"Couldn't open the chat: {e}")
         return False
-    if (pm.get("claude") or {}).get("status") != "idle":
+    if adapters.tab_status(pm) != "idle":
         return False
     r.send_text(PM_SESSION, daily_text(d, items, now))
     d.set_meta("daily_last", day)

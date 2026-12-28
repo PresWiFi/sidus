@@ -71,7 +71,7 @@
         ${sj.allNeeds(jobs)}
         <div class="tm-org">
           <div class="tm-you">You</div><div class="tm-line"></div>
-          ${pm ? `<div class="tm-card tm-pm"><a class="tm-card-link" href="#/team/${esc(pm.id)}"><span class="tm-head">${avatar(pm, 40)}<span class="tm-name"><b>${esc(pm.nick)}</b><span>${esc(pm.role)} · ${esc(pm.model)}</span></span></span></a>${sj.jobList(jobs, pm.id)}</div>
+          ${pm ? `<div class="tm-card tm-pm"><a class="tm-card-link" href="#/team/${esc(pm.id)}"><span class="tm-head">${avatar(pm, 40)}<span class="tm-name"><b>${esc(pm.nick)}</b><span>${esc([pm.role, data.adapters.find((p) => p.id === pm.adapter)?.label, pm.model].filter(Boolean).join(" · "))}</span></span></span></a>${sj.jobList(jobs, pm.id)}</div>
             <a class="btn small" href="#/pm">Open chat</a>` : ""}
           <div class="tm-line"></div>
           <div class="tm-grid">${workers.map(card).join("")}</div>
@@ -116,6 +116,38 @@
     return { dispose() { disposed = true; clearInterval(timer); } };
   }
 
+  /* An agent's own connections. The page never gets a private key or a token back. */
+  function connectionsCard(a, data) {
+    if (data.refused) return `<h2>Connections</h2><p class="muted tm-note">${esc(data.refused)}</p>`;
+    const fields = (c) => `<div class="tm-row">
+        <label>Name (used as ssh NAME)<input name="name" maxlength="40" required autocomplete="off" value="${esc(c.name || "")}"></label>
+        <label>Host<input name="host" maxlength="253" required autocomplete="off" value="${esc(c.host || "")}"></label>
+        <label>Port<input name="port" type="number" min="1" max="65535" value="${esc(c.port || "")}" placeholder="22, or 443 without SSH"></label>
+        <label>Account<input name="user" maxlength="64" autocomplete="off" value="${esc(c.user || "")}"></label>
+      </div>
+      <div class="tm-row">
+        <label>API token (optional)<input name="token" type="password" autocomplete="new-password" placeholder="${c.has_token ? "Saved. Type to replace it" : ""}"></label>
+        <label>Given as the variable<input name="token_env" maxlength="64" autocomplete="off" value="${esc(c.token_env || "")}" placeholder="GITLAB_TOKEN"></label>
+      </div>`;
+    const hostKey = (c) => !c.ssh ? "" : `
+      <label>Public key: add it to ${esc(c.user)} on ${esc(c.host)}<textarea rows="2" readonly spellcheck="false">${esc(c.public_key)}</textarea></label>
+      ${c.fingerprint ? `<p class="muted tm-note">Host key: <code>${esc(c.fingerprint)}</code></p>` : `<p class="error">The host key isn't confirmed, so tasks don't start.</p>`}
+      ${c.offered.length ? `<p class="tm-note">${esc(c.host)} answered with these. Confirm one that matches what the host itself shows (<code>ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub</code>):</p>
+        ${c.offered.map((k) => `<div class="tm-actions"><code>${esc(k.type)} ${esc(k.fingerprint)}</code><button class="btn ghost" type="button" data-do="confirm" data-id="${c.id}" data-fingerprint="${esc(k.fingerprint)}">Confirm</button></div>`).join("")}` : ""}`;
+    return `<h2>Connections</h2>
+      <p class="muted">Other systems that only ${esc(a.nick)} can sign in to, in its own tasks. Not in homelab tasks, reviews, teammates' questions or webhook runs. Its tasks never move to another worker, and the project manager has to name it to use it.</p>
+      ${data.problem ? `<p class="error">${data.connections.length ? "Its tasks don't start." : "With a connection, its tasks wouldn't start now."} ${esc(data.problem)}</p>` : ""}
+      ${data.connections.map((c) => `<details><summary>${esc(c.name)}: ${esc(c.user ? `${c.user} on ` : "")}${esc(c.host)}, port ${c.port}${c.ssh ? ", SSH" : ""}${c.has_token ? `, token in ${esc(c.token_env)}` : ""}${c.ssh && !c.fingerprint ? " (host key not confirmed)" : ""}</summary>
+        <form class="tm-form" data-id="${c.id}">${hostKey(c)}${fields(c)}
+          <div class="tm-actions"><button class="btn" type="submit">Save</button>${c.ssh ? `<button class="btn ghost" type="button" data-do="scan" data-id="${c.id}">Get host key</button>` : ""}<button class="btn ghost" type="button" data-do="delete" data-id="${c.id}">Delete</button></div>
+        </form></details>`).join("")}
+      <details${data.connections.length ? "" : " open"}><summary>Add a connection</summary>
+        <form class="tm-form">${fields({})}
+          <label class="check"><input type="checkbox" name="ssh" checked> SSH: Sidus makes a key and shows you the public part</label>
+          <div class="tm-actions"><button class="btn" type="submit">Add</button></div>
+        </form></details>`;
+  }
+
   /* ---------------- #/team/<id> ---------------- */
   function agentView(id) {
     setMain(`${topbar("Team")}<div class="scroll"><div class="page tm-page ag-host" id="tm"><p class="muted">Loading…</p></div></div>`);
@@ -125,6 +157,39 @@
       try { jobs = await api("/api/agents"); } catch { return; }
       const el = document.getElementById("tm-jobs");
       if (!disposed && el) window.sidus.scheduled.keepOpen(() => { el.innerHTML = window.sidus.scheduled.jobList(jobs, id); });
+    }
+    async function loadConnections(a, answer) {
+      const url = `/api/pm/agents/${encodeURIComponent(id)}/connections`;
+      if (!document.getElementById("tm-conn")) return;
+      let data = answer;
+      try { data ||= await api(url); } catch (ex) { toast(ex.message, 6000); return; }
+      const el = document.getElementById("tm-conn");
+      if (disposed || !el) return;
+      const open = new Set([...el.querySelectorAll("details[open] > form")].map((f) => f.dataset.id));
+      el.innerHTML = connectionsCard(a, data);
+      for (const f of el.querySelectorAll("details > form[data-id]")) f.parentElement.open = open.has(f.dataset.id);
+      const send = async (path, method, body) => {
+        try { await loadConnections(a, await api(url + path, { method, ...(body ? { body } : {}) })); return true; }
+        catch (ex) { toast(ex.message, 8000); return false; }
+      };
+      el.onclick = async (e) => {
+        const b = e.target.closest("button[data-do]"), c = b && data.connections.find((x) => x.id === Number(b.dataset.id));
+        if (!c) return;
+        b.disabled = true;
+        if (b.dataset.do === "scan") await send(`/${c.id}/scan`, "POST");
+        else if (b.dataset.do === "confirm") await send(`/${c.id}/host-key`, "POST", { fingerprint: b.dataset.fingerprint });
+        else if (await confirmAsk(`Delete ${c.name}? Its key and token are deleted here. Also remove them on ${c.host}.`, { title: "Delete connection", confirmLabel: "Delete", danger: true })) await send(`/${c.id}`, "DELETE");
+        b.disabled = false;
+      };
+      el.onsubmit = async (e) => {
+        e.preventDefault();
+        const f = e.target, v = (k) => f.elements[k].value.trim();
+        const body = { name: v("name"), host: v("host"), user: v("user"), token_env: v("token_env") };
+        if (v("port")) body.port = Number(v("port"));
+        if (v("token")) body.token = v("token");
+        if (f.dataset.id) await send(`/${f.dataset.id}`, "PATCH", body);
+        else await send("", "POST", { ...body, ssh: f.elements.ssh.checked });
+      };
     }
     async function load() {
       let data, soul, servers;
@@ -140,6 +205,8 @@
       root.innerHTML = `<div class="ag-back"><a href="#/team">← Team</a></div>
         <div class="tm-title">${avatar(a, 48)}<div><h1>${esc(a.nick)}</h1><div class="muted">${esc([a.role, a.is_pm ? "" : TIER[a.tier]].filter(Boolean).join(" · "))}</div></div></div>
         <section class="ag-card" id="tm-jobs"></section>
+        ${a.is_pm ? `<section class="ag-card"><h2>What it runs on</h2><div id="tm-backer"><p class="muted">Loading…</p></div>
+          <p class="muted tm-note">The running chat writes a handoff note and a new one starts on the new platform. One that only proposes is closed at once. Changing only its authority restarts it with the same conversation.</p></section>` : ""}
         <form class="ag-card tm-form" id="tm-form">
           <h2>Who they are</h2>
           <div class="tm-row">
@@ -147,13 +214,13 @@
             <label>Role<input name="role" maxlength="60" value="${esc(a.role)}"></label>
           </div>
           <div class="tm-colors" role="radiogroup" aria-label="Colour">${data.colors.map((c) => `<label class="tm-color" style="--c:${esc(c)}"><input type="radio" name="color" value="${esc(c)}"${c === a.color ? " checked" : ""} aria-label="Colour ${esc(c)}"><span></span></label>`).join("")}</div>
-          <h2>How they run</h2>
+          ${a.is_pm ? "" : `<h2>How they run</h2>
           <div class="tm-row">
-            <label>Platform<select name="adapter"${a.is_pm ? " disabled" : ""}>${platforms(data.adapters, a.adapter)}</select></label>
+            <label>Platform<select name="adapter">${platforms(data.adapters, a.adapter)}</select></label>
             <label>Model<input name="model" value="${esc(a.model)}"></label>
             <label class="tm-server">Model server<select name="server"><option value="">Pick one</option>${srv}</select></label>
           </div>
-          <p class="muted tm-note" id="tm-platform"></p>
+          <p class="muted tm-note" id="tm-platform"></p>`}
           ${a.is_pm ? "" : `<div class="tm-row">
             <label>Cost<select name="tier">${opts(TIER, a.tier)}</select></label>
             <label>Approval<select name="auto">${opts(AUTO, a.auto)}</select></label>
@@ -176,6 +243,7 @@
           <label class="check"><input type="checkbox" name="enabled"${a.enabled ? " checked" : ""}> Turned on</label>`}
           <div class="tm-actions"><button class="btn" type="submit">Save</button>${a.is_pm ? "" : `<button class="btn ghost" type="button" data-remove>Remove worker</button>`}</div>
         </form>
+        ${a.is_pm || a.operator ? "" : `<section class="ag-card" id="tm-conn"></section>`}
         <form class="ag-card tm-form" id="tm-soul">
           <h2>Soul file <code>${esc(soul.path)}</code></h2>
           <p class="muted">Personality and rules. Added to ${esc(a.nick)}'s instructions at the start of each task${a.is_pm ? " and each new chat" : ""}. ${soul.custom ? "" : "This is the default text; saving writes the file."}</p>
@@ -185,7 +253,9 @@
       window.sidus.scheduled.bind(root.querySelector("#tm-jobs"), loadJobs);
       loadJobs();
       const f = root.querySelector("#tm-form");
+      if (a.is_pm) window.sidus.backer.mount(root.querySelector("#tm-backer"), { button: "Save platform" });
       const platform = () => {
+        if (a.is_pm) return;
         const p = data.adapters.find((x) => x.id === f.elements.adapter.value);
         f.querySelector(".tm-server").hidden = !p?.needs_server;
         f.elements.model.required = !!p?.needs_model;
@@ -225,6 +295,7 @@
         try { await api(`/api/pm/agents/${encodeURIComponent(id)}`, { method: "PATCH", body }); toast("Saved"); load(); }
         catch (ex) { toast(ex.message, 6000); }
       });
+      loadConnections(a);
       const s = root.querySelector("#tm-soul");
       s.addEventListener("submit", async (e) => {
         e.preventDefault();
@@ -704,8 +775,8 @@
     setMain(`${topbar("Team")}<div class="scroll"><div class="page tm-page ag-host" id="tm"><p class="muted">Loading…</p></div></div>`);
     let disposed = false;
     const root = document.getElementById("tm");
-    const ACTION = { add: "Added", retire: "Turned off", restore: "Turned on", change_role: "Changed the role of", move: "Moved a task to" };
-    const FIELD = { enabled: "Turned on", role: "Role", role_note: "Role note", agent: "Worker", approved: "Your approval" };
+    const ACTION = { add: "Added", retire: "Turned off", restore: "Turned on", change_role: "Changed the role of", move: "Moved a task to", tailor: "Tailored", tailor_on: "Tailored and turned on" };
+    const FIELD = { enabled: "Turned on", role: "Role", role_note: "Role note", agent: "Worker", approved: "Your approval", nick: "Name", strengths: "Strengths", soul: "SOUL.md" };
     async function load() {
       let data;
       try { data = await api("/api/pm/team-changes"); }
@@ -718,7 +789,7 @@
         <div class="tm-task-main"><b>${esc(what(c))}</b><span class="muted">#${c.id} · ${c.by === "pm" ? esc(state.pm?.agent?.nick || "The project manager") : "You"} · ${esc(when(c.at))}${c.task ? ` · <a href="#/tasks/${c.task}">Task #${c.task}</a>` : ""}</span></div>
         <p class="tm-note"><b>Reason:</b> ${esc(c.why)}</p>
         ${Object.keys(c.after).map((k) => `<p class="tm-note"><b>${esc(FIELD[k] || k)}:</b> ${esc(value(k, c.before[k]))} → ${esc(value(k, c.after[k]))}</p>`).join("")}
-        ${c.undone_by ? `<p class="tm-note muted">Undone by change #${c.undone_by}.</p>` : data.on ? `<div class="tm-task-actions"><button class="btn small ghost" data-undo="${c.id}">Undo</button></div>` : ""}</li>`;
+        ${c.undone_by ? `<p class="tm-note muted">Undone by change #${c.undone_by}.</p>` : (data.on && !c.undoes_action?.startsWith("tailor")) || c.action.startsWith("tailor") ? `<div class="tm-task-actions"><button class="btn small ghost" data-undo="${c.id}">Undo</button></div>` : ""}</li>`;
       root.innerHTML = `<div class="ag-back"><a href="#/team">← Team</a></div>
         <div class="page-head"><h1>Changes</h1><p class="muted ag-sub">The last 100 changes the project manager made to its team, and what was undone. Undoing an added worker turns it off.${data.on ? "" : " To undo one, turn on “Project manager changes its team” in Settings > Automation."}</p></div>
         <section class="ag-card">${data.changes.length ? `<ul class="tm-tasks">${data.changes.map(row).join("")}</ul>` : `<p class="muted">No changes yet.</p>`}</section>`;
@@ -741,11 +812,12 @@
     let disposed = false;
     const root = document.getElementById("tm");
     const back = `<div class="ag-back"><a href="#/team">← Team</a></div>`;
+    const again = `<p class="tm-note"><a href="#/welcome/work">Run the setup questions again</a></p>`;
     const noted = (x) => `<b>${esc(x.title)}</b>${x.note ? `<br><span class="muted">${esc(x.note)}</span>` : ""}`;
     async function load() {
       let data;
       try { data = await api("/api/pm/templates"); }
-      catch (e) { if (!disposed) root.innerHTML = `${back}<p>${esc(e.message)}</p>`; return; }
+      catch (e) { if (!disposed) root.innerHTML = `${back}<p>${esc(e.message)}</p>${again}`; return; }
       if (disposed) return;
       const w = data.worker;
       const active = new Map(data.applications.filter((x) => !x.undone).map((x) => [x.template, x]));
@@ -761,7 +833,7 @@
       };
       const items = (title, list) => (list.length ? `<p class="tm-note"><b>${title}:</b></p><ul class="tm-note">${list.map((i) => `<li>${esc(i.kind)} ${esc(i.name)}${i.why ? `: ${esc(i.why)}` : ""}</li>`).join("")}</ul>` : "");
       const undone = data.applications.filter((x) => x.undone);
-      root.innerHTML = `${back}<div class="page-head"><h1>Templates</h1><p class="muted ag-sub">Apply adds goals with milestones, and workers that are turned off. It adds no tasks or schedules and changes no settings.${data.planning ? "" : " Applying needs Planning: turn it on in Settings > Automation."}</p></div>
+      root.innerHTML = `${back}<div class="page-head"><h1>Templates</h1><p class="muted ag-sub">Apply adds goals with milestones, and workers that are turned off. It adds no tasks or schedules and changes no settings.${data.planning ? "" : " Applying needs Planning: turn it on in Settings > Automation."}</p>${again}</div>
         ${data.templates.map(card).join("")}
         ${undone.length ? `<section class="ag-card tm-tool-agent"><h2>Undone</h2>${undone.map((x) => `<div><p class="tm-note"><b>${esc(x.name)}</b> <span class="muted">${esc(when(x.undone))} · ${x.result.removed.length} removed, ${x.result.kept.length} kept</span></p>
           ${items("Kept", x.result.kept)}${items("Already gone", x.result.gone)}</div>`).join("")}</section>` : ""}`;

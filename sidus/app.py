@@ -136,7 +136,8 @@ async def _run_schedules() -> None:
 
 def _resumable(claude_id: str) -> bool:
     s = index.get(claude_id) or codex_index.get(claude_id)
-    return bool(s and (s.prompts or s.replies))
+    from .pm import api as pm_api
+    return bool(s and (s.prompts or s.replies)) or pm_api.has_log(claude_id)
 
 
 def _find(sid: str):
@@ -217,7 +218,22 @@ def _ip(request: Request) -> str:
 def _signed_in(resp: JSONResponse, request: Request) -> JSONResponse:
     resp.set_cookie(auth.COOKIE, auth.make_token(), max_age=auth.MAX_AGE, httponly=True, samesite="lax",
                     secure=settings.secure_cookies or request.url.scheme == "https")
+    if not _device(request):
+        resp.set_cookie(auth.DEVICE_COOKIE, auth.make_device_token(), max_age=auth.DEVICE_AGE, httponly=True,
+                        samesite="lax", secure=_secure(request))
     return resp
+
+
+def _device(request: Request) -> str | None:
+    return auth.known_device(request.cookies.get(auth.DEVICE_COOKIE))
+
+
+def _allow_attempt(request: Request) -> bool:
+    return auth.allow_attempt(_ip(request), request.scope.get("sidus.proxied", False), _device(request))
+
+
+def _succeeded(request: Request) -> None:
+    auth.succeeded(request.scope.get("sidus.proxied", False), _device(request))
 
 
 @app.get("/api/auth/state")
@@ -240,11 +256,12 @@ class Setup(BaseModel):
 async def setup(body: Setup, request: Request):
     if not auth.setup_needed():
         raise HTTPException(409, "Sidus is already set up. Sign in instead.")
-    if not auth.allow_attempt(_ip(request)):
+    if not _allow_attempt(request):
         raise HTTPException(429, "Too many attempts. Wait a few minutes.")
     if not auth.check_setup_code(body.code):
         await asyncio.sleep(0.6)
         raise HTTPException(401, "Wrong setup code. Check Sidus's log for the current one.")
+    _succeeded(request)
     try:
         username = auth.check_username(body.username)
         auth.check_new_password(body.password)
@@ -270,11 +287,12 @@ async def login(body: Login, request: Request):
         raise HTTPException(409, "Sidus isn't set up yet.")
     if not oidc.password_login_enabled():
         raise HTTPException(403, f"Password sign-in is turned off. Use Sign in with {oidc.label()}.")
-    if not auth.allow_attempt(_ip(request)):
+    if not _allow_attempt(request):
         raise HTTPException(429, "Too many attempts. Wait a few minutes.")
     if not await asyncio.to_thread(auth.check_login, body.username, body.password):
         await asyncio.sleep(0.6)
         raise HTTPException(401, "Wrong username or password")
+    _succeeded(request)
     return _signed_in(JSONResponse({"ok": True}), request)
 
 
@@ -315,7 +333,7 @@ async def oidc_start(request: Request, here: str = ""):
         # The provider sends people back to the registered address, so start there (that's where the
         # state cookie must be, and where the sign-in cookie should end up).
         return RedirectResponse(f"{home}/api/auth/oidc/start?here=1", status_code=303)
-    if not auth.allow_attempt(_ip(request)):
+    if not auth.allow_attempt(_ip(request), device=_device(request)):
         return _to_app(request, oidc_error="Too many attempts. Wait a few minutes.")
     try:
         url, state = await asyncio.to_thread(oidc.start, "login")

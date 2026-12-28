@@ -13,6 +13,9 @@ If Sidus is useful to you, [star the repository](https://github.com/PresWiFi/sid
 ## Features
 
 - **Chats.** Message the project manager, who answers or hands work to other agents, or start a direct chat with Claude. Questions, permission requests and plans show up as cards you answer in the chat. Underneath, each chat is the real `claude` CLI in tmux, and its live terminal is one tab away.
+- **Pick what backs the project manager**: Claude Code, Codex, Gemini, a local model, OpenRouter or OpenCode. A local model's project manager is a live chat like Claude's, and only proposes unless you allow more. See [Install at work](docs/work-install.md).
+- **Industry presets**: setup asks what kind of work you do and can apply a team for systems administration, cybersecurity, managed IT services, a marketing agency or a local service business. See [Templates](docs/templates.md).
+- **Per-agent connections**: give one worker its own SSH key, account and API token for another system. Needs both sandboxes (Linux). See [Connections](docs/security.md#connections).
 - **Every session in a sidebar**, titled automatically and searchable. Send a message to a stopped one to continue it.
 - **Resume or fork** any past Claude Code or Codex conversation. Running sessions come back after a restart.
 - **Inbox**: what waits on you (approvals, merges, questions, blocked tasks) and what is running, in one list. The other pages are **Chats**, **Work** (projects, tasks, scheduled), **Team**, **Insights** and **Settings**.
@@ -98,11 +101,13 @@ Sidus was called Hangar until November 2026. Existing installs keep their data, 
 
 ## Connect your accounts
 
-Sidus asks after setup; you can also do it later in **Settings**.
+Sidus asks after setup; you can also do it later in **Settings**. Link only what you use. Setup then asks what backs the project manager; Claude isn't required. For Codex or a local model without Claude, see [Install at work](docs/work-install.md).
+
+**Not tested against the real services** as project manager: Codex (with a ChatGPT account), Gemini (`agy` with a Google account), local models (Ollama or llama.cpp servers) and OpenRouter. They were tested with stand-ins; the OpenCode program itself was real. See [what was not run](docs/work-install.md#what-was-not-run).
 
 - **Claude**: click **Sign in with Claude** and paste back the code claude.ai shows. Uses your Pro or Max plan.
 - **ChatGPT**: Sidus downloads Codex for you, then shows a device code to enter. First turn on **device code sign-in** in ChatGPT under **Settings > Security**.
-- **Gemini** (workers only): install Google's Antigravity CLI and run `agy login --no-browser`. [Details](docs/how-it-works.md#gemini-workers).
+- **Gemini**: install Google's Antigravity CLI and run `agy login --no-browser`. [Details](docs/how-it-works.md#gemini-workers).
 - **Local models**: Ollama and llama.cpp servers on this machine are found automatically. For another machine, pick the type and enter its address. Ollama must listen with `OLLAMA_HOST=0.0.0.0`; start `llama-server` with `--host 0.0.0.0` and at least 32k context (`-c 65536`).
 - **GitHub**: click **Sign in with GitHub** and enter the code on GitHub, or paste a token with the `repo`, `read:org`, and `workflow` scopes. To clone a repo, open **Direct chat with Claude**, then **More options > Clone from GitHub**.
 

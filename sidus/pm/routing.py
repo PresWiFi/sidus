@@ -6,7 +6,7 @@ from __future__ import annotations
 import json
 import time
 
-from . import adapters, access
+from . import adapters, access, connections
 from .db import reviewed_task
 from .adapters.base import folder_allowed
 
@@ -128,11 +128,12 @@ def unfit(a: dict, t: dict, authors=()) -> str | None:
 
 
 def pick(d, t: dict, role: str = "", platform: str = "", now: float | None = None) -> tuple[dict, str]:
-    """The cheapest worker for a task, and why that one. Of equals, the one with the least to do."""
+    """The cheapest worker for a task, and why that one. Of equals, the one with the least to do. One that would bring its
+    own connections is never picked: delegate() has to name its id as `worker`."""
     plans, fits = d.get_meta("plans"), []
     for a in d.agents():
         p = adapters.get(a["adapter"])
-        if (full_homelab(a["id"]) or a["release"] and not role or unfit(a, t) or unavailable(d, a, now)
+        if (full_homelab(a["id"]) or a["release"] and not role or connections.needs(d, a, t) or unfit(a, t) or unavailable(d, a, now)
                 or role and role.lower() not in (a["id"], a["nick"].lower()) and role.lower() not in a["role"].lower()
                 or platform and platform.lower() not in (p.id, p.label.lower())):
             continue
@@ -146,7 +147,8 @@ def pick(d, t: dict, role: str = "", platform: str = "", now: float | None = Non
     choice = strong or ([a for a in fits if a["tier"] in ("plan", "paid")] if level == "hard" else []) or fits
     if not choice:
         raise ValueError("No worker that is free to start fits this task. See workers() for limits and who is unavailable.")
-    if not role and not platform and level != "easy" and not strong and all(COST[a["tier"]] < 2 for a in choice):
+    if not role and not platform and level != "easy" and not strong and all(COST[a["tier"]] < 2 for a in choice) \
+            and any(COST[a["tier"]] >= 2 for a in d.agents() if a["enabled"] and not a["is_pm"]):   # a team without any uses what it has
         raise ValueError("Only small models are available for this now. Name one if it is simple enough, or wait.")
     open_ = d.tasks("open")
     key = lambda a: (COST[a["tier"]] + (0.5 if strained(a, plans, now) else 0),  # noqa: E731
@@ -166,10 +168,13 @@ def successor(d, t: dict, now: float, authors=()) -> dict | None:
     tried = [x["agent"] for x in t["attempts"]] or [t["agent"]]
     if any(full_homelab(i) or (d.agent(i) or {}).get("release") for i in (t["agent"], *tried)):
         return None   # it waits for its own worker
+    if any(connections.needs(d, d.agent(i), t) for i in (t["agent"], *tried)):
+        return None   # nobody else has that worker's connections
     first = d.agent(tried[0])
     for i in (first or {}).get("fallback") or []:
         a = d.agent(i)
-        if a and not full_homelab(i) and not a["release"] and i not in tried and i != t["agent"] and not unfit(a, t, authors) and not unavailable(d, a, now):
+        if a and not full_homelab(i) and not a["release"] and i not in tried and i != t["agent"] and not connections.needs(d, a, t) \
+                and not unfit(a, t, authors) and not unavailable(d, a, now):
             return a
     return None
 

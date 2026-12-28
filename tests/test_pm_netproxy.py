@@ -355,13 +355,13 @@ def test_only_the_proxy_leads_out(chain):
         echo "sidus: $(curl -s {chain.url})"
         echo "by-proxy: $(curl -s --noproxy '' http://{chain.at})"
         echo "refused: $(curl -s --noproxy '' http://127.0.0.2:1/)"
-        curl -s https://10.255.255.1/ || echo "tunnel: $?"
+        curl -s -w 'tunnel: %{{http_connect}}' https://10.255.255.1/ || echo " failed"
         {sys.executable} -I {netproxy.SCRIPT} connect 10.255.255.1 22 </dev/null || echo "ssh: $?"
         curl -s --noproxy '*' --max-time 3 http://{chain.at} && echo DIRECT
         exit 7""")
     out = r.stdout
     assert "sidus: sidus-here" in out and "by-proxy: sidus-here" in out, (out, r.stderr)
-    assert "refused: Sidus: 127.0.0.2:1 is blocked" in out and "tunnel: 56" in out and "ssh: 1" in out, out
+    assert "refused: Sidus: 127.0.0.2:1 is blocked" in out and "tunnel: 403 failed" in out and "ssh: 1" in out, out   # not curl's exit code: 56 up to 8.14 at least, 7 in 8.18
     assert "10.255.255.1:22 is blocked" in r.stderr and "Terminated" not in r.stderr
     assert r.returncode == 7 and not proxies(chain.name)   # the command's own exit code, and the proxy ends with it
     assert ("DIRECT" in out) != chain.cut                   # only with a network namespace is there no other way

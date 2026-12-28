@@ -49,11 +49,14 @@ def ended_task(d, agent, at, **more):
 
 # ---------- the files ----------
 
+PRESETS = {"software": 2, "content": 2, "shop": 2, "sysadmin": 1, "cybersecurity": 1, "msp": 1, "agency": 1, "local-service": 1}
+
+
 def test_shipped_templates():
     found = {t["id"]: t["name"] for t in templates.available()}
-    assert found == {"software": "Software project", "content": "Content publishing", "shop": "Small online shop"}
-    for t in templates.available():
-        assert 2 <= len(t["workers"]) <= 3 and len(t["goals"]) == 1 and 3 <= len(t["goals"][0]["milestones"]) <= 4
+    assert set(found) == set(PRESETS) and {t["id"]: t["version"] for t in templates.available()} == PRESETS
+    names = [w[k].casefold() for t in templates.available() for w in t["workers"] for k in ("role", "nick")]
+    assert len(set(names)) == len(names)
 
 
 def test_templates_are_in_the_image():
@@ -118,7 +121,7 @@ def test_other_bad_files(tmp_path, monkeypatch):
 
 # ---------- applying ----------
 
-@pytest.mark.parametrize("name", ["software", "content", "shop"])
+@pytest.mark.parametrize("name", PRESETS)
 def test_apply_adds_only_goals_and_workers_that_are_off(d, base, name):
     before, t = everything(d), templates.load(name)
     app = templates.apply(d, base, name)
@@ -126,22 +129,24 @@ def test_apply_adds_only_goals_and_workers_that_are_off(d, base, name):
     for table in ("tasks", "backlog", "schedules", "meta", "hire_requests", "team_changes"):
         assert after[table] == before[table]
     assert [a for a in after["agents"] if a["id"] not in ids(app, "worker")] == before["agents"]
-    assert (app["template"], app["version"], app["undone"], app["result"]) == (name, 1, None, None)
+    assert (app["template"], app["version"], app["undone"], app["result"]) == (name, PRESETS[name], None, None)
 
-    [g] = goals.goals(d)
-    assert (g["title"], g["note"], [g["id"]]) == (t["goals"][0]["title"], t["goals"][0]["note"], ids(app, "goal"))
-    ms = goals.milestones(d, g["id"])
-    assert [{"title": m["title"], "note": m["note"]} for m in ms] == t["goals"][0]["milestones"]
-    assert [m["position"] for m in ms] == list(range(1, len(ms) + 1)) and [m["id"] for m in ms] == ids(app, "milestone")
+    made = goals.goals(d)
+    assert sorted(g["id"] for g in made) == ids(app, "goal")
+    for g, want in zip(sorted(made, key=lambda g: g["id"]), t["goals"], strict=True):
+        assert (g["title"], g["note"]) == (want["title"], want["note"])
+        ms = goals.milestones(d, g["id"])
+        assert [{"title": m["title"], "note": m["note"]} for m in ms] == want["milestones"]
+        assert [m["position"] for m in ms] == list(range(1, len(ms) + 1))
 
     for w, i in zip(t["workers"], ids(app, "worker"), strict=True):
         a = d.agent(i)
-        assert {k: a[k] for k in w} == w
+        assert {k: a[k] for k in w if k != "about"} == {k: v for k, v in w.items() if k != "about"}
         assert (a["enabled"], a["auto"], a["adapter"], a["model"], a["tier"], a["homelab"], a["operator"], a["is_pm"]) == \
             (0, "ask", "claude", "sonnet", "plan", 0, 0, 0)
         assert {k: a[k] for k in hires.CAPS} == {k: hires.TEMPLATE[k] for k in hires.CAPS}
         assert a["folders"] == [str((base / i).resolve())]
-        assert (base / i / "SOUL.md").read_text() == souls.default_soul(a)
+        assert (base / i / "SOUL.md").read_text() == templates.soul_text(a, w["about"])
     assert "applied the template" in d.events(1)[0]["text"]
 
 

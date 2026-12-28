@@ -6,7 +6,7 @@ from __future__ import annotations
 
 import json
 
-from . import access, adapters, manager_box, mcp, routing, runner, sandbox
+from . import access, adapters, authority, connections, manager_box, mcp, routing, runner, sandbox
 
 # The kinds of task mcp.Server.tools() tells apart, as the task fields that make each one.
 CONTEXTS = {"tasks": {}, "scheduled tasks": {"scheduled": "x"}, "reviews": {"review_of": -1},
@@ -65,17 +65,22 @@ def _mcp(d, agent: dict) -> dict[str, dict]:
     return found
 
 
-def _cli(agent: dict, pm_boxed: bool) -> dict:
-    a = adapters.get("claude" if agent["is_pm"] else agent["adapter"])
+def _cli(agent: dict, pm_boxed: bool, limited: bool = False) -> dict:
+    a = adapters.get(agent["adapter"])
     cli = adapters.for_cli(a.cli)
-    why = ["The project manager's chat always runs on Claude Code." if agent["is_pm"] else f"Its platform is {a.label}."]
+    why = [f"The project manager's chat runs on {a.label}." if agent["is_pm"] else f"Its platform is {a.label}."]
     if a.stub:
         why.append("That platform isn't available yet.")
     boxed = sandbox.enabled()
     if agent["is_pm"]:
         boxed = pm_boxed
         why.append("The chat runs in the project manager's sandbox." if boxed else
-                   "The chat isn't sandboxed: it can open what the Sidus user can.")
+                   "The chat isn't sandboxed: it can open what the Sidus user can." if a.id == "claude" else
+                   "The chat isn't sandboxed. It can read files, and asks for anything else in its terminal." if a.id == "codex" else
+                   "The chat isn't sandboxed. It reads files in the workspace and asks you for the rest in the chat; shell commands are refused." if not limited else
+                   "The chat isn't sandboxed. It can read files in the workspace and use Sidus's tools, nothing else.")
+        if limited:
+            why.append("It only proposes: you start every task and merge.")
     elif not agent["operator"]:
         why.append("Runs in the worker sandbox." if boxed else
                    "The sandbox is off (SIDUS_SANDBOX): it can open what Sidus can.")
@@ -88,11 +93,13 @@ def _cli(agent: dict, pm_boxed: bool) -> dict:
     return {"name": cli.label if cli else a.label, "command": a.cli, "why": " ".join(why)}
 
 
-def _ssh(agent: dict, pm_boxed: bool) -> dict:
+def _ssh(agent: dict, pm_boxed: bool, limited: bool = False) -> dict:
     def no(why: str, denied: bool = False) -> dict:
         return {"access": "none", "why": why, "denied": denied}
 
     if agent["is_pm"]:
+        if not pm_boxed and adapters.get(agent["adapter"]).pm_proposes:   # OpenCode, which gets no shell there
+            return no("The chat has no commands and can't leave the workspace, so it can't use SSH.")
         if not pm_boxed:
             return {"access": "unrestricted", "denied": False,
                     "why": "The chat isn't sandboxed, so it can use any SSH key the Sidus user has."}
@@ -121,6 +128,15 @@ def _ssh(agent: dict, pm_boxed: bool) -> dict:
     return {"access": "full key" if full else "restricted key", "denied": False,
             "why": f"Homelab access is on{' and it is the homelab worker' if full else ''}: its homelab tasks, and only "
                    f"those, get the key in {key}."}
+
+
+def _own(d, agent: dict, ssh: dict) -> dict:
+    """The agent's own connections, next to its homelab access."""
+    if not (rows := connections.summary(d, agent["id"])) or connections.cannot_have(agent):
+        return ssh
+    names = ", ".join(f"{c['name']} ({c['account'] + ' at ' if c['account'] else ''}{c['host']})" for c in rows)
+    return {**ssh, "access": "own connections" if ssh["access"] == "none" else f"{ssh['access']}, own connections",
+            "denied": False, "why": f"{ssh['why']} Its own connections, in its other tasks: {names}."}
 
 
 def _operator(agent: dict) -> dict:
@@ -173,7 +189,7 @@ def overview(d) -> dict:
             if entry["when"]:
                 tool["agents"].append(a["nick"])
         agents.append({**{k: a[k] for k in ("id", "nick", "role", "color", "is_pm", "enabled")},
-                       "cli": _cli(a, pm_boxed), "ssh": _ssh(a, pm_boxed), "operator": _operator(a),
+                       "cli": _cli(a, pm_boxed, authority.limited(d)), "ssh": _own(d, a, _ssh(a, pm_boxed, authority.limited(d))), "operator": _operator(a),
                        "mcp": [{"name": n, **e, "last": mine.get(n)} for n, e in have.items()]})
     for name in overall:
         tools.setdefault(name, {"name": name, "mcp": False, "agents": []})

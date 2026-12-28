@@ -30,6 +30,10 @@ USERNAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._@-]{0,63}$")
 MIGRATED_USERNAME = "admin"
 
 _attempts: dict[str, deque] = defaultdict(deque)
+_proxied: deque = deque()        # failures through trusted proxies, from all the addresses they named
+PROXIED_MAX = 30
+DEVICE_COOKIE = "sidus_device"   # says this browser has signed in before
+DEVICE_AGE = 365 * 86400
 notices: list[str] = []          # printed once at startup (migrations and the like)
 setup_code: str | None = None    # one-time code for the setup page; None once an owner exists
 
@@ -200,15 +204,52 @@ def check_token(token: str | None) -> bool:
     return hmac.compare_digest(sig, good) and expires.isdigit() and int(expires) > time.time()
 
 
-def allow_attempt(ip: str) -> bool:
-    """At most 10 sign-in or setup attempts per 5 minutes from one address."""
-    q, now = _attempts[ip], time.time()
+def _device_sig(device: str) -> str:
+    return hmac.new(_key(), b"device:" + device.encode(), hashlib.sha256).hexdigest()
+
+
+def make_device_token() -> str:
+    device = secrets.token_hex(8)
+    return f"{device}.{_device_sig(device)}"
+
+
+def known_device(token: str | None) -> str | None:
+    """The device's id, if this cookie is one Sidus gave out. Changing the password voids them all."""
+    device, _, sig = (token or "").partition(".")
+    if not sig or _key() is None or not hmac.compare_digest(sig.encode(), _device_sig(device).encode()):
+        return None
+    return device
+
+
+def _recent(q: deque, now: float) -> int:
     while q and q[0] < now - 300:
         q.popleft()
-    if len(q) >= 10:
+    return len(q)
+
+
+def allow_attempt(ip: str, proxied: bool = False, device: str | None = None) -> bool:
+    """At most 10 sign-in or setup attempts per 5 minutes from one address.
+
+    `proxied`: the address is what a trusted proxy said. Anything that reaches Sidus from a proxy's address (a worker
+    on loopback) can make those up, so their failures also share one limit; call succeeded() if it wasn't one.
+    A browser that signed in before has a limit of its own instead, so others' guesses don't lock its owner out."""
+    now = time.time()
+    if device:
+        ip, proxied = f"device {device}", False
+    if proxied and _recent(_proxied, now) >= PROXIED_MAX:
+        return False
+    q = _attempts[ip]
+    if _recent(q, now) >= 10:
         return False
     q.append(now)
+    if proxied:
+        _proxied.append(now)   # counted before the password is checked, so parallel guesses can't all get through
     return True
+
+
+def succeeded(proxied: bool, device: str | None) -> None:
+    if proxied and not device and _proxied:
+        _proxied.pop()
 
 
 # ---------- migration from the password-only versions ----------

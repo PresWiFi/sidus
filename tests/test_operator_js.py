@@ -35,6 +35,7 @@ setTimeout(() => { console.log(pages.join("\\n")); process.exit(0); }, 50);
 def page(client, route, **more):
     data = {p: client.get(p).json() for p in ("/api/pm/agents", "/api/pm/automation")}
     data |= {f"/api/pm/agents/{i}/soul": {"text": "", "path": "", "custom": False} for i in ("operator", "engineer")}
+    data |= {(p := f"/api/pm/agents/{i}/connections"): client.get(p).json() for i in ("operator", "engineer")}
     data |= {"/api/agents": {}, "/api/pm/backlog": {"backlog": []}, "/api/pm/hires": {"hires": [], "options": {}},
              "/api/pm/deploy-request": {"request": None}, "/api/pm/tasks": {"tasks": []}} | more
     return subprocess.run(["node", "-e", HARNESS, str(JS), json.dumps(data), route], capture_output=True, text=True,

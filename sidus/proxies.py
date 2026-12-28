@@ -78,6 +78,8 @@ class ProxyHeaders:
             await trusted.refresh()
             if scope.get("client") and _ip(scope["client"][0]) in trusted:
                 scope = self._forwarded(scope, headers)
+                if "x-forwarded-for" in headers:
+                    scope["sidus.proxied"] = True   # the client address is the sender's word
             else:
                 scope = {**scope, "headers": [h for h in scope["headers"] if not h[0].lower().startswith(b"x-forwarded-")]}
         await self.app(scope, receive, send)

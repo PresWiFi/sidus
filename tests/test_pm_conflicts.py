@@ -163,6 +163,13 @@ def test_a_conflict_becomes_one_task(clashing):
     assert len(d.tasks()) == n
 
 
+def test_a_conflict_task_keeps_propose_only(clashing):
+    d, r, repo, two = clashing
+    d.set_task(two["id"], proposed=1)
+    release.conflicts(r, 1)
+    assert d.tasks()[0]["conflict_of"] == two["id"] and d.tasks()[0]["proposed"]
+
+
 def test_a_tick_makes_it(clashing):
     d, r, repo, two = clashing
     r.automate = True

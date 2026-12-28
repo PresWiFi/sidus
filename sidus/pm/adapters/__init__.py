@@ -7,7 +7,7 @@ from __future__ import annotations
 import importlib
 import pkgutil
 
-from .base import Adapter, Job, Launch, Started
+from .base import Adapter, Job, Launch, PMChat, Started, tab_platform, tab_status
 
 _all: dict[str, Adapter] = {}
 
@@ -32,4 +32,4 @@ def for_cli(cli: str | None) -> Adapter | None:
     return adapters().get(cli or "")
 
 
-__all__ = ["Adapter", "Job", "Launch", "Started", "adapters", "for_cli", "get"]
+__all__ = ["Adapter", "Job", "Launch", "PMChat", "Started", "adapters", "for_cli", "get", "tab_platform", "tab_status"]

@@ -1,4 +1,4 @@
-"""Gemini on the owner's Google plan, through Google's Antigravity CLI (`agy`). Workers only, and only in the sandbox.
+"""Gemini on the owner's Google plan, through Google's Antigravity CLI (`agy`). Only in a sandbox.
 
 `agy` runs headless and exits when the model stops. gemini_run.py starts it in the box and shows what it does."""
 from __future__ import annotations
@@ -9,14 +9,14 @@ import sys
 from pathlib import Path
 
 from ... import safe_open
-from .. import gemini_run
-from .base import Adapter, Job, Launch, Started, processes
+from .. import gemini_run, turns
+from .base import Job, Launch, PMChat, Started, processes
 
 USAGE_MAX = 8_000_000   # bytes; the worker can write to the file
 SETTINGS = {"useG1Credits": False}   # stop at the plan's limit instead of spending the owner's AI credits
 
 
-class Gemini(Adapter):
+class Gemini(turns.TurnAdapter):
     id = cli = "gemini"
     label = "Gemini"
     provider = "google"
@@ -24,11 +24,18 @@ class Gemini(Adapter):
     model_hint = "default, or a name from `agy models`"
     exits_when_done = True
     note = "Uses your Google plan through the Antigravity CLI (agy)."
+    pm = pm_needs_box = True
+    pm_note = ("Not tested with the real service as project manager. agy runs once for each message and Sidus gives it the "
+               "conversation again, so long chats use more of your plan. Needs the project manager's sandbox. Questions to you "
+               "arrive in the Inbox.")
+    pm_homes = (".gemini",)
     trouble_signs = (rf"^{gemini_run.STOPPED}",)
 
     def command(self, launch: Launch) -> Started:
         from ... import tmux
         from ...providers import gemini
+        if launch.pm:
+            return self.pm_command(launch)
         if launch.resume:
             raise tmux.TmuxError("Gemini sessions can't be resumed from Sidus.")
         if not launch.box:
@@ -38,13 +45,14 @@ class Gemini(Adapter):
             raise tmux.TmuxError(gemini.INSTALL)
         (self._folder(launch.box.state) / gemini_run.PROMPT).write_text(launch.prompt, encoding="utf-8")
         # The box is the sandbox; agy's own can't work inside it.
-        args = ["-I", gemini_run.__file__, launch.box.tool(exe), "--no-server", "--dangerously-skip-permissions",
-                "--settings", json.dumps(SETTINGS), *(["--model", launch.model] if launch.model else []), *launch.extra_args]
+        args = ["-I", gemini_run.__file__, *self._agy(launch.box, exe, launch.model), *launch.extra_args]
         return Started(tmux.cli_command(sys.executable, args, self.label, launch.box, launch.extra_env))
 
     def live(self, session: dict, pane_pid: int, scan: dict) -> None:
         """agy exits when it is done, so as long as it runs it is working."""
         import psutil
+        if session["launch"].get("pm"):
+            return super().live(session, pane_pid, scan)
         for p in processes(pane_pid, scan):
             try:
                 if gemini_run.__file__ in p.cmdline()[:4]:   # not the shell or bwrap, which have it further on
@@ -63,6 +71,28 @@ class Gemini(Adapter):
 
     def session(self, job: Job) -> dict:
         return {"model": job.agent["model"], "prompt": f"{job.soul}\n\n---\n\n{job.prompt}"}
+
+    @staticmethod
+    def _agy(box, exe: str, model: str) -> list[str]:
+        return [box.tool(exe), "--no-server", "--dangerously-skip-permissions", "--settings", json.dumps(SETTINGS),
+                *(["--model", model] if model else [])]
+
+    # ---------- the project manager's chat ----------
+    def pm_check(self, agent: dict, boxed: bool) -> None:
+        from ...providers import gemini
+        if not boxed:
+            raise ValueError("Gemini can only be the project manager in its sandbox: turn on Settings > Automation > Sandbox the "
+                             "project manager.")
+        if why := gemini.problem():
+            raise ValueError(why)
+
+    def pm_session(self, chat: PMChat) -> dict:
+        from ...providers import gemini
+        self.pm_check(chat.agent, bool(chat.box))
+        turns.prepare(chat, {
+            "cli": "gemini", "label": self.label, "title": f"{chat.agent['nick']} on {self.label}", "model": chat.agent["model"],
+            "argv": self._agy(chat.box, gemini.binary(), chat.agent["model"])})
+        return {}
 
     @staticmethod
     def _folder(state: Path) -> Path:

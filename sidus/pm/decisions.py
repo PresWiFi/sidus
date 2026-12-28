@@ -42,19 +42,11 @@ class Offer:
 
 def problem(r) -> str | None:
     """Buttons need every agent boxed in: outside its sandbox one could read the bot token or change the databases."""
-    from .runner import PM_SESSION
     if not sandbox.enabled():
         return "Turn on the worker sandbox (SIDUS_SANDBOX) first: without it a worker could read the bot token."
     if not manager_box.wanted(r.d):
         return "Turn on Settings > Automation > Sandbox the project manager first: without it the chat could read the bot token."
-    try:
-        tabs = r.list_sessions()
-    except (tmux.TmuxError, ValueError, OSError):
-        return "Can't check that the project manager's chat runs in its sandbox."
-    if any(not manager_box.boxed(x) for x in tabs
-           if x["name"] == PM_SESSION or x.get("claude_id") and r.d.chat(x["claude_id"])):
-        return "A project manager chat still runs without its sandbox. Restart or close it."
-    return None
+    return manager_box.unboxed(r.d, r.list_sessions)
 
 
 def exposed(r) -> list[dict]:

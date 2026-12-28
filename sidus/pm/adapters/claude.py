@@ -5,13 +5,14 @@ import hashlib
 import json
 import os
 import re
+import stat
 import time
 import uuid
 from pathlib import Path
 
 from ... import safe_open
 from .. import routing
-from .base import Adapter, Job, Launch, Started, box_dir, log_usage, processes
+from .base import Adapter, Job, Launch, PMChat, Started, box_dir, log_usage, processes
 
 CONFIG_MAX = 32_000_000   # bytes of a file Claude Code keeps in a sandbox
 # A worker has no agents of its own and no questions (nobody is watching the tab), and nothing that schedules work,
@@ -28,6 +29,9 @@ class Claude(Adapter):
     sort = 10
     model_hint = "default, or opus, sonnet, haiku"
     note = "Uses your Claude plan."
+    pm = pm_tested = True
+    pm_sidus_tools = False   # AskUserQuestion, and it can edit files
+    pm_homes = (".claude/projects", ".claude/sessions")
 
     def command(self, launch: Launch) -> Started:
         from ... import tmux
@@ -180,13 +184,19 @@ class Claude(Adapter):
         _write(conf, json.dumps(cfg))
         slug = re.sub(r"[^A-Za-z0-9]", "-", job.cwd)
         logs = settings.claude_dir / "projects" / slug
-        if routing.full_homelab(job.agent["id"]):
-            # Its own memory and transcripts: the folder above is writable by any worker with the same cwd, and whatever
-            # is in it would be loaded next to the full key. A slug of an absolute path never starts like this.
-            logs = settings.claude_dir / "projects" / f"sidus-full-{job.agent['id']}{slug}"
+        task = getattr(job, "task", None)   # None: the project manager's chat, which keeps the folder for its cwd
+        full = routing.full_homelab(job.agent["id"])
+        if task is not None:
+            # Its own memory and transcripts, never the folder for this cwd: that one is the owner's, and their
+            # unsandboxed chats load what is in it. A slug of an absolute path never starts like these names. No other
+            # worker's name starts like the full homelab worker's, so none can write what it loads next to its key.
+            kind = "full-" if full else "agent-" if job.agent["id"].startswith("full-") else ""
+            logs = settings.claude_dir / "projects" / f"sidus-{kind}{job.agent['id']}{slug}"
         status = box.state / "claude-sessions"
         for d in (logs, status):
             d.mkdir(parents=True, exist_ok=True)
+        if task is not None and not full:
+            _bring(logs.parent / slug, logs, task.get("conversation"))
         box.rw(logs, f"{home}/projects/{slug}")
         box.rw(status, f"{home}/sessions")
         if (settings.claude_dir / "CLAUDE.md").is_file():
@@ -207,9 +217,56 @@ class Claude(Adapter):
                     "the worker then carries on.")
         return None
 
+    def pm_check(self, agent: dict, boxed: bool) -> None:
+        if boxed:
+            self._login()
+
+    def pm_session(self, chat: PMChat) -> dict:
+        # Edit(//abs/**) also covers Write: the note gets written even with nobody around
+        allowed = " ".join(["mcp__sidus__*", *(f"Edit(/{p}/**)" for p in chat.edits)])
+        return {"extra_args": ["--mcp-config", json.dumps({"mcpServers": {"sidus": chat.mcp}}), "--allowedTools", allowed,
+                               "--append-system-prompt", chat.system]}
+
+    def pm_signed_in_until(self) -> float:
+        return (self.sign_in().get("expiresAt") or 0) / 1000
+
+    def chat_file(self, conversation: str) -> Path | None:
+        from ...config import settings
+        root = settings.claude_dir / "projects"
+        if not conversation:
+            return None
+        inside = os.path.join(os.path.realpath(root), "")
+        # The manager's box can write in there: a folder, pipe or link with the chat's name doesn't count.
+        return next((p for p in root.glob(f"*/{conversation}.jsonl")
+                     if p.is_file() and os.path.realpath(p).startswith(inside)), None)
+
+    def chat_items(self, conversation: str, limit: int) -> list[dict]:
+        from types import SimpleNamespace
+
+        from ...sessions import transcript
+        path = self.chat_file(conversation)
+        return transcript(SimpleNamespace(path=path), limit) if path else []
+
+    def chat_usage(self, conversation: str) -> dict | None:
+        from ...sessions import index
+        return log_usage(index.get(conversation))
+
     def usage(self, task: dict) -> dict | None:
         from ...sessions import index
         return log_usage(index.get(task["conversation"])) if task.get("conversation") else None
+
+
+def _bring(old: Path, new: Path, conversation: str | None) -> None:
+    """Move a task's conversation from the cwd's shared folder, where it was kept before, so that it can be resumed.
+    Only that conversation, not the memory. Links aren't taken: workers could write in the old folder."""
+    if not conversation or not re.fullmatch(r"[\w-]+", conversation):
+        return
+    for name, kind in ((f"{conversation}.jsonl", stat.S_ISREG), (conversation, stat.S_ISDIR)):
+        try:
+            if kind((old / name).lstat().st_mode) and not os.path.lexists(new / name):
+                os.rename(old / name, new / name)
+        except FileNotFoundError:
+            pass
 
 
 def _write(path: Path, text: str) -> None:

@@ -16,7 +16,7 @@ import time
 import urllib.error
 import urllib.request
 
-from . import access, hires, routing, teams, threads
+from . import access, adapters, authority, connections, hires, routing, teams, threads
 from .db import reviewed_task
 
 PROTOCOL = "2025-06-18"
@@ -140,6 +140,10 @@ TEAM_TOOLS = [
                id={**_int, "description": "Its id from team_changes()."}, why=_reason),
 ]
 
+# For the project manager's own chat on platforms other than Claude Code.
+HANDOFF_TOOL = {"name": "write_handoff", "description": "Save the handoff note for your next chat, when Sidus asks for it.",
+                "inputSchema": {"type": "object", "required": ["text"], "properties": {"text": {**_str, "description": "Markdown."}}}}
+
 TALK_TOOLS = [
     {"name": "ask_member", "description": "Ask a teammate a question. They answer in a short task of their own; nobody "
      "is interrupted. Only the project manager may ask 'owner'; others ask the project manager or a peer. Limited per "
@@ -158,7 +162,7 @@ TALK_TOOLS = [
 
 MANAGER_TOOLS = [
     {"name": "workers", "description": "The workers you can hand tasks to: name, role, platform, model, tier, what "
-     "they're good at, limits, which folders they may work in, their homelab access (full, look up or false), whether a task for "
+     "they're good at, limits, which folders they may work in, their homelab access (full, look up or false), their own connections to other systems (name them in worker for work there), whether a task for "
      "them needs the owner's approval right now, open tasks, and how much of the Claude and ChatGPT limits is used "
      "(percent).", "inputSchema": {"type": "object", "properties": {}}},
     {"name": "delegate", "description": "Hand a task to a worker. It must stand on its own: the worker hasn't seen "
@@ -247,6 +251,27 @@ RELEASE_TOOLS = [
          "note": {**_str, "description": "The deploy notes: what changes, how it was checked, what to look at afterwards."}}}},
     next(t for t in MANAGER_TOOLS if t["name"] == "host_status"),
 ]
+
+# For the project manager's own chat while the owner's templates setting is on. See templates.py and teams.tailor.
+_preset = {**_str, "description": "Preset id from list_presets()."}
+PRESET_TOOLS = [
+    _team_tool("list_presets", "The industry presets, which are applied, the workers they added, and what the owner said "
+               "about their work."),
+    _team_tool("preview_preset", "The goals, milestones and workers a preset adds.", ("id",), id=_preset),
+    _team_tool("apply_preset", "Add a preset's goals and turned-off workers. Needs Planning. It adds no tasks or "
+               "schedules and changes no existing agent.", ("id",), id=_preset),
+    _team_tool("undo_preset", "Undo a preset you applied: removes what nobody changed or used since.", ("application",),
+               application={**_int, "description": "The application number from list_presets()."}),
+    _team_tool("tailor_worker", "Adapt a worker that a preset added to the owner's work, or turn it on (only if the owner "
+               "lets you decide hires). What the owner changed stays theirs. Logged as your change, at most 10 a day with "
+               "your other team changes.", ("id", "why"), id=_worker_id, why=_reason, role=_str, nick=_str,
+               strengths={**_str, "description": "What it is good at, at most 300 characters."},
+               about={**_str, "description": "The 'About this role' text of its SOUL.md, at most 2000 characters."},
+               turn_on={"type": "boolean"}),
+    _team_tool("undo_tailoring", "Undo a tailor_worker change, if nothing it touched changed since.", ("id", "why"),
+               id={**_int, "description": "The change id that tailor_worker returned."}, why=_reason),
+]
+PRESET_NAMES = frozenset(t["name"] for t in PRESET_TOOLS)
 
 # For the project manager's own chat while planning is on. No delete: that is the owner's.
 _prio = {**_int, "enum": [1, 2, 3], "description": "1 is the most urgent; 2 if left out. It only orders the queue."}
@@ -377,17 +402,28 @@ class Server:
     def changes_team(self) -> bool:
         """The project manager's own chat, while the owner lets it change its team."""
         from . import policy
-        return self.role != "worker" and self.pm_chat and policy.get_settings(self.d)["pm_team"] is True
+        return self.role != "worker" and self.pm_chat and policy.get_settings(self.d)["pm_team"] is True and not self.limited
+
+    @property
+    def limited(self) -> bool:
+        """The project manager on a platform where it only proposes. Its token counts, not only the name it gives."""
+        return self.role != "worker" and (self.pm_chat or self.manager == "pm") and authority.limited(self.d)
 
     def tools(self) -> list[dict]:
-        from . import memory
+        from . import automation, memory
         tools = self._tools()
         if self.role != "worker":   # like its other tools, a denied one is listed and refuses the call
+            if self.pm_chat and self._writes_notes():
+                tools = tools + [HANDOFF_TOOL]
             if self.pm_chat:
                 tools = tools + [PROPOSE_TOOL]
+            if self.pm_chat and self.manager == "pm" and automation.templates(self.d):
+                tools = tools + PRESET_TOOLS
             if self.pm_chat and memory.reading(self.d):
                 tools = tools + MEMORY_TOOLS
-            return tools + [MEMORY_ADD_TOOL] if self.pm_chat and memory.writing(self.d) else tools
+            if self.pm_chat and memory.writing(self.d):
+                tools = tools + [MEMORY_ADD_TOOL]
+            return [t for t in tools if t["name"] not in authority.DECIDES] if self.limited else tools
         t = self.d.task(self.task_id or 0)
         a = self.d.agent(t["agent"]) if t else None
         if a and access.grants(a, t)["memory_read"] and memory.reading(self.d):
@@ -435,9 +471,20 @@ class Server:
             tool["inputSchema"]["required"].append("damage")
         return [tool, *hire, *talk]
 
+    def _writes_notes(self) -> bool:
+        """Whether its platform writes the handoff note with a tool of Sidus: it may have no way to write files. While a
+        note is awaited, that is the platform of the chat that ends, and not the one picked since."""
+        pm = self.d.pm()
+        platform = (self.d.get_meta("rotation") or {}).get("platform") or pm and pm["adapter"]
+        return bool(platform) and adapters.get(platform).pm_sidus_tools
+
     def call(self, name: str, a: dict):
+        if name in authority.DECIDES and self.limited:
+            raise ValueError(authority.REFUSED)
         if name not in {t["name"] for t in self.tools()}:
             raise ValueError(f"Unknown tool {name}")
+        if self.role == "worker" and (t := self.d.task(self.task_id or 0)):   # what it says is stored, and others read it
+            a = connections.clean(connections.hider(self.d, t["agent"]), a)
         return getattr(self, "t_" + name)(**a)
 
     # ---------- worker ----------
@@ -529,6 +576,8 @@ class Server:
         who, t = self._me()
         if not access.grants(self.d.agent(who) or {}, t)["ask_member"]:
             raise ValueError("This agent is not allowed to ask members.")
+        if self.limited and str(to).strip().casefold() != threads.OWNER:
+            raise ValueError("On this platform you can only ask the owner. A question to a teammate would start a task.")
         return threads.ask(self.d, who, t, to, question, context, wait is True, thread_id, difficulty,
                            folder=self.workspaces[0] if self.workspaces else "", notify=self.notify, options=options)
 
@@ -584,6 +633,8 @@ class Server:
             h = hires.pm_approve(self.d, id, agents_dir(), notes, proposed_config)
             return (f"Hire request #{h['id']} is approved as your decision. {h['config']['nick']} (id {h['agent']}) is on the "
                     "team and turned on. Its tasks start on their own.")
+        if self.limited and verdict != "forward":
+            raise ValueError("On this platform you can't decide hire requests. Forward it with your advice.")
         h = hires.review(self.d, id, verdict, notes, proposed_config)
         out = f"Hire request #{h['id']} " + ("is with the owner now." if h["status"] == "owner" else "is declined.")
         return out + (f" Ignored: {', '.join(h['ignored'])}." if h["ignored"] else "")
@@ -615,6 +666,38 @@ class Server:
     def t_undo_team_change(self, id: int, why: str):
         return teams.shown(teams.undo(self.runner(), id, why))
 
+    # ---------- presets, see PRESET_TOOLS ----------
+    def t_list_presets(self):
+        from . import templates   # not at the top: it reads Sidus's settings
+        return templates.presets(self.d) | {"tailoring": [c for c in teams.recent(self.d) if c["action"].startswith("tailor")]}
+
+    def t_preview_preset(self, id: str):
+        from . import templates   # not at the top: it reads Sidus's settings
+        return templates.preview(self.d, id)
+
+    def t_apply_preset(self, id: str):
+        from . import templates   # not at the top: it reads Sidus's settings
+        from .api import agents_dir
+        app = templates.apply(self.d, agents_dir(), id, by="pm")
+        return {"application": app["id"], "added": [{"kind": i["kind"], "id": i["id"]} for i in app["items"]]}
+
+    def t_undo_preset(self, application: int):
+        from . import templates   # not at the top: it reads Sidus's settings
+        from .api import agents_dir
+        return templates.undo(self.d, agents_dir(), application, by="pm")["result"]
+
+    def t_tailor_worker(self, id: str, why: str, role: str | None = None, nick: str | None = None,
+                        strengths: str | None = None, about: str | None = None, turn_on: bool = False):
+        from .api import agents_dir
+        return teams.shown(teams.tailor(self.d, agents_dir(), id, why, role=role, nick=nick, strengths=strengths,
+                                        about=about, turn_on=turn_on is True))
+
+    def t_undo_tailoring(self, id: int, why: str):
+        rows = self.d.q("SELECT action FROM team_changes WHERE id=?", (id,))
+        if not rows or not rows[0]["action"].startswith("tailor"):
+            raise ValueError(f"#{id} isn't a tailoring change.")
+        return teams.shown(teams.undo(self.runner(), id, why))
+
     def t_workers(self):
         from . import adapters, db as pmdb
         open_by: dict = {}
@@ -629,6 +712,7 @@ class Server:
                         "model": a["model"] or "(default)", "tier": a["tier"], "good_at": a["strengths"],
                         "limits": a["limits"], "only_in": a["folders"] or "any workspace folder",
                         "runs_at_once": a["max_tasks"], "homelab": "full" if a["homelab"] and routing.full_homelab(a["id"]) else "look up" if a["homelab"] else False, "operator": bool(a["operator"]),
+                        "connections": connections.summary(self.d, a["id"]),
                         "needs_approval_now": pmdb.needs_approval(a, self.claude_pct, self.d.get_meta("plans")),
                         "only_for_hard_work": routing.premium(a), "falls_back_to": [i for i in a["fallback"] if (self.d.agent(i) or {}).get("enabled")],
                         "unavailable": (routing.unavailable(self.d, a) or (None,))[0],
@@ -682,7 +766,7 @@ class Server:
         t = self.d.create_task(title, goal, worker, cwd, after or [], kind=kind, criteria=criteria, minutes=minutes,
                                token_budget=tokens, manager=self.manager, why=why, difficulty=difficulty, risk=risk,
                                private=private, homelab=homelab, review=review or tester, tester=tester, operator=operator,
-                               project_id=project_id, **plan)
+                               project_id=project_id, proposed=self.limited, **plan)
         if plan:
             self.d.log("plan", f"project manager: task #{t['id']}: " + ", ".join(f"{k}={t[k]!r}" for k in plan)
                        + (f" (from backlog item {backlog})" if backlog is not None else ""), task=t["id"], agent=worker)
@@ -690,8 +774,9 @@ class Server:
             self.d.remove_backlog(backlog)
         self.d.log("routing", f"#{t['id']}: {t['why']}" + (f" Hard: {t['risk']}" if t["risk"] else ""), task=t["id"], agent=worker)
         paused = " Sidus is paused, so it waits until the owner resumes." if self.d.limits()["paused"] else ""
-        return {"task": t["id"], "worker": worker, "why": t["why"],
-                "status": "handed off; Sidus starts it (or asks the owner) within a few seconds." + paused}
+        how = "proposed; it starts when the owner approves it." if t["proposed"] else \
+            "handed off; Sidus starts it (or asks the owner) within a few seconds."
+        return {"task": t["id"], "worker": worker, "why": t["why"], "status": how + paused}
 
     def _task(self, id) -> dict:
         t = self.d.task(int(id))
@@ -790,7 +875,8 @@ class Server:
         self._can_propose(t)
         if t["merge"] == "proposed" and t["sidus_check"].get("state") in ("failed", "timeout", "not_checked"):
             answer["sidus_check"] = {"state": "pending"}   # proposed again: so is the test
-        self.d.set_task(t["id"], merge="proposed", merge_note=why.strip()[:1000], **answer)
+        self.d.set_task(t["id"], merge="proposed", merge_note=why.strip()[:1000],
+                        proposed=int(authority.limited(self.d)), **answer)   # also if the release agent asks for it
         self.d.log("approval", f"#{t['id']} {t['title']}: merge proposed", task=t["id"], agent=t["agent"])
         return f"The owner has been asked to merge {t['branch']} into {t['base_branch']}. They decide on the Tasks page."
 
@@ -801,13 +887,21 @@ class Server:
         requester = self.d.pm()["nick"] if task is None else f"{self.d.agent(who)['nick']} (release agent)"
         if task is not None and (note or "").strip():   # an empty note stays empty, so it is refused
             note = f"{requester}: {note.strip()}"
-        if self.role != "worker" and self.pm_chat and self.runner and get_settings(self.d)["deploy_direct"]:
+        if self.role != "worker" and self.pm_chat and self.runner and get_settings(self.d)["deploy_direct"] and not self.limited:
             r = deploy_request.start(self.runner(), note)
             return (f"The deploy of Sidus {r['version']} ({r['commit'][:7]}, now live: {r['live_version']}) has started. Sidus "
                     "restarts and checks itself, and restores the backup if that fails. host_status() shows how it went.")
         r = deploy_request.request(self.d, note, requester=requester)
         return (f"The owner has been asked to deploy Sidus {r['version']} ({r['commit'][:7]}, now live: {r['live_version']}). "
                 "They decide on the Tasks page. host_status() shows how it went.")
+
+    def t_write_handoff(self, text: str):
+        from .runner import write_note
+        r = self.d.get_meta("rotation")
+        if not r or not r.get("path"):
+            raise ValueError("Sidus hasn't asked for a handoff note.")
+        write_note(r["path"], text)
+        return "Saved. Sidus starts the new chat next. Reply with one line: Handoff written."
 
     def t_host_status(self):
         from . import host

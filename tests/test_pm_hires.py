@@ -363,3 +363,10 @@ def test_pm_cannot_disable_special_workers(d, pm, monkeypatch):
     d.update_agent("refactorer", {"role": "Code reviewer"}, owner=True)
     with pytest.raises(ValueError, match="Ask the owner"):
         off("refactorer")
+
+
+@pytest.mark.parametrize("role", ["Reviewer", "QA Tester", "Re-viewer", "Operator", "Homelab helper"])
+def test_pm_cannot_hire_into_an_owners_role(d, pm, role):
+    worker(d).call("request_hire", {**ASK, "role": role})
+    with pytest.raises(ValueError, match="Only the owner"):
+        approve(pm)

@@ -1,0 +1,23 @@
+{
+  "id": "msp",
+  "version": 1,
+  "name": "Managed IT services",
+  "summary": "Support several clients: tickets, standard setups, onboarding and reports.",
+  "workers": [
+    {"role": "Service desk technician", "nick": "Tarazed", "strengths": "Ticket triage across clients, troubleshooting and replies within service levels.", "about": "Name the client on every note. Never carry one client's data or settings into another's. Sort by the client's service level, and record time and resolution."},
+    {"role": "Systems engineer", "nick": "Shaula", "strengths": "Standard client setups, Microsoft 365, endpoints, network, backups and automation scripts.", "about": "Prefer one standard per service and note where a client differs and why. Plan changes with a maintenance window and rollback, and take client credentials from where they are kept, never into notes."},
+    {"role": "Client documentation and reporting writer", "nick": "Sabik", "strengths": "Client documentation, onboarding checklists, monthly reports and proposals.", "about": "Write for the client's decision maker in plain words: what was done, what is at risk and what is recommended. Use only figures from real records."}
+  ],
+  "goals": [
+    {
+      "title": "Make client service repeatable",
+      "note": "The same request gets the same quality for every client.",
+      "milestones": [
+        {"title": "Services and service levels written", "note": "What is offered, response times, and what is out of scope."},
+        {"title": "Client records complete", "note": "Each client has contacts, assets, access notes and backup status."},
+        {"title": "Standard onboarding", "note": "A checklist takes a new client from signature to supported."},
+        {"title": "First monthly reports", "note": "Each client has a report with tickets, risks and recommendations."}
+      ]
+    }
+  ]
+}

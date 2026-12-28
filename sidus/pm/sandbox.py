@@ -19,7 +19,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 from ..config import env
-from . import netproxy
+from . import connections, netproxy
 
 SIDUS_ROOT = Path(__file__).resolve().parents[2]
 # From /etc, only what programs need to run. Not shadow, ssh host keys or anything else a service keeps there.
@@ -179,6 +179,7 @@ class Box:
     chat = False                                 # the project manager's chat: see manager_box.py
     scope: list[str] | None = None               # systemd-run arguments that limit the task, set by configure_limits
     net: Net | None = None                       # its only way out, set by limit_network; None: the machine's network
+    load_env: bool = False                       # it has tokens mounted that become environment variables: connections.py
 
     @property
     def net_socket(self) -> Path:
@@ -225,20 +226,24 @@ class Box:
     def prefix(self, names=()) -> str:
         """Shell text to put before the command. `names` are environment variables to pass on; their values come from
         the tab's environment, so keys never show up in the process list."""
-        # env -i, not bwrap --clearenv and --setenv, which would leave the values in bwrap's arguments.
+        # env -i, not bwrap --clearenv and --setenv, which would leave the values in bwrap's arguments. env -S expands
+        # ${NAME} itself; a shell expansion would put the values in env's arguments.
         plain = {"HOME": self.inner_home, "USER": os.environ.get("USER") or "root", "SHELL": "/bin/bash", "PATH": PATH,
                  "IS_SANDBOX": "1", **self.env, **{k: os.environ[k] for k in KEEP if os.environ.get(k)}}
         plain.setdefault("LANG", "C.UTF-8")
         sets = [shlex.quote(f"{k}={v}") for k, v in plain.items()]
-        sets += [f'{k}="${k}"' for k in dict.fromkeys(["TERM", "COLORTERM", *names]) if k not in plain]
+        passed = " ".join(f"{k}=${{{k}}}" for k in dict.fromkeys(["TERM", "COLORTERM", *names]) if k not in plain)
+        sets = (["-S", shlex.quote(passed)] if passed else []) + sets   # -S is an option, so it goes before NAME=value
         return " ".join(["env", "-i", *sets, *(shlex.quote(a) for a in self.args()), "--", *map(shlex.quote, self._inside())])
 
     def _inside(self) -> list[str]:
-        """What comes before the command in the box: the part of the proxy that offers it on 127.0.0.1."""
+        """What comes before the command in the box: the part of the proxy that offers it on 127.0.0.1, and what loads the
+        agent's tokens."""
+        load = ["/bin/sh", "-c", connections.LOAD_ENV, "sidus"] if self.load_env else []
         if not self.net:
-            return []
+            return load
         forward = [x for port, target in self.net.forward.items() for x in ("--forward", f"{port}={target}")]
-        return [sys.executable, "-I", netproxy.SCRIPT, "inside", *forward, "--"]
+        return [sys.executable, "-I", netproxy.SCRIPT, "inside", *forward, "--", *load]
 
     def with_proxy(self, command: str) -> str:
         """The whole shell command for the tab, with the proxy next to the box for as long as the box runs. It is the

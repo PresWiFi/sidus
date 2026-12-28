@@ -1,12 +1,12 @@
 {
   "id": "software",
-  "version": 1,
+  "version": 2,
   "name": "Software project",
   "summary": "Build a small app or tool and get a first version to its users.",
   "workers": [
-    {"role": "Software developer", "nick": "Pollux", "strengths": "Features and bug fixes with a clear goal, with automated checks for what it changes."},
-    {"role": "Interface designer", "nick": "Electra", "strengths": "Screens, layout and wording of the user interface, including accessibility."},
-    {"role": "Documentation writer", "nick": "Maia", "strengths": "README, setup guide, user help and release notes."}
+    {"role": "Software developer", "nick": "Pollux", "strengths": "Features and bug fixes with a clear goal, with automated checks for what it changes.", "about": "Read the code first and make the smallest change that does the job. Add a check for what you change, and say what you didn't cover."},
+    {"role": "Interface designer", "nick": "Electra", "strengths": "Screens, layout and wording of the user interface, including accessibility.", "about": "Design for the person using it: clear labels, readable contrast, keyboard and phone use. Say why a layout or wording changed."},
+    {"role": "Documentation writer", "nick": "Maia", "strengths": "README, setup guide, user help and release notes.", "about": "Write for a new user. Check each step against the software, and keep release notes to what changed for them."}
   ],
   "goals": [
     {
