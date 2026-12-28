@@ -220,7 +220,8 @@ def world(team, tmp_path, monkeypatch, client):  # noqa: F811
     d, _ = team
     if os.environ.get("SIDUS_BWRAP") == str(tmp_path / "bwrap"):
         script(tmp_path / "bwrap", STAND_IN)
-    seen = WORKSPACE / "seen" / tmp_path.name
+    # memory/ is one of the few folders the project manager's sandbox can write, and the stand-ins write their log there
+    seen = WORKSPACE / "memory" / "seen" / tmp_path.name
     seen.mkdir(parents=True)
     fake = {n: str(script(tmp_path / n, FAKE, seen=str(seen / "log"))) for n in ("codex", "opencode", "agy", "claude")}
     monkeypatch.setattr(settings, "data_dir", tmp_path / "data")
